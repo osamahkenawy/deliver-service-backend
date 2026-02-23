@@ -420,6 +420,23 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 
 -- ============================================================
+-- 19. SUPER ADMINS (platform-level administrators)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS super_admins (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  username VARCHAR(100) NOT NULL UNIQUE,
+  email VARCHAR(255) NOT NULL UNIQUE,
+  password VARCHAR(255) NOT NULL,
+  full_name VARCHAR(255),
+  role ENUM('super_admin','support') DEFAULT 'super_admin',
+  permissions JSON,
+  is_active BOOLEAN DEFAULT TRUE,
+  last_login TIMESTAMP NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+-- ============================================================
 -- INDEXES
 -- ============================================================
 CREATE INDEX idx_orders_tenant ON orders(tenant_id);
