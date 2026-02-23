@@ -36,15 +36,24 @@ router.get('/:id', async (req, res) => {
 // POST /api/zones
 router.post('/', async (req, res) => {
   try {
-    const { name, emirate, polygon, color, notes } = req.body;
+    const { name, emirate, city, polygon, radius, center_lat, center_lng, color, notes,
+            base_delivery_fee, extra_km_fee, max_weight_kg, estimated_minutes, is_active } = req.body;
     if (!name || !emirate) return res.status(400).json({ success: false, message: 'Name and emirate required' });
     const result = await execute(
-      'INSERT INTO zones (tenant_id, name, emirate, polygon, color, notes) VALUES (?, ?, ?, ?, ?, ?)',
-      [req.tenantId, name, emirate, polygon ? JSON.stringify(polygon) : null, color || '#3B82F6', notes || null]
+      `INSERT INTO zones (tenant_id, name, emirate, city, base_delivery_fee, extra_km_fee,
+        max_weight_kg, estimated_minutes, polygon, radius, center_lat, center_lng, color, notes, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, name, emirate, city || null,
+       base_delivery_fee || 0, extra_km_fee || 0,
+       max_weight_kg || null, estimated_minutes || null,
+       polygon ? JSON.stringify(polygon) : null,
+       radius || null, center_lat || null, center_lng || null,
+       color || '#3B82F6', notes || null, is_active !== false]
     );
     const [zone] = await query('SELECT * FROM zones WHERE id = ?', [result.insertId]);
     return res.status(201).json({ success: true, data: zone });
   } catch (err) {
+    console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to create zone' });
   }
 });
@@ -52,15 +61,24 @@ router.post('/', async (req, res) => {
 // PUT /api/zones/:id
 router.put('/:id', async (req, res) => {
   try {
-    const { name, emirate, polygon, color, notes, is_active } = req.body;
+    const { name, emirate, city, polygon, radius, center_lat, center_lng, color, notes,
+            base_delivery_fee, extra_km_fee, max_weight_kg, estimated_minutes, is_active } = req.body;
     await execute(
-      'UPDATE zones SET name=?, emirate=?, polygon=?, color=?, notes=?, is_active=? WHERE id = ? AND tenant_id = ?',
-      [name, emirate, polygon ? JSON.stringify(polygon) : null, color || '#3B82F6',
-       notes || null, is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
+      `UPDATE zones SET name=?, emirate=?, city=?, base_delivery_fee=?, extra_km_fee=?,
+        max_weight_kg=?, estimated_minutes=?, polygon=?, radius=?, center_lat=?, center_lng=?,
+        color=?, notes=?, is_active=? WHERE id = ? AND tenant_id = ?`,
+      [name, emirate, city || null,
+       base_delivery_fee || 0, extra_km_fee || 0,
+       max_weight_kg || null, estimated_minutes || null,
+       polygon ? JSON.stringify(polygon) : null,
+       radius || null, center_lat || null, center_lng || null,
+       color || '#3B82F6', notes || null,
+       is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
     );
     const [zone] = await query('SELECT * FROM zones WHERE id = ?', [req.params.id]);
     return res.json({ success: true, data: zone });
   } catch (err) {
+    console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to update zone' });
   }
 });
