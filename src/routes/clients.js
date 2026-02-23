@@ -39,6 +39,60 @@ router.get('/', async (req, res) => {
   }
 });
 
+// GET /api/clients/stats  — aggregate KPIs for the tenant
+router.get('/stats', async (req, res) => {
+  try {
+    const [counts] = await query(
+      `SELECT
+         COUNT(*) as total,
+         SUM(is_active = 1) as active,
+         SUM(is_active = 0) as inactive,
+         SUM(type = 'corporate')  as corporate,
+         SUM(type = 'ecommerce')  as ecommerce,
+         SUM(type = 'restaurant') as restaurant,
+         SUM(type = 'individual') as individual
+       FROM clients WHERE tenant_id = ?`,
+      [req.tenantId]
+    );
+    const [orderStats] = await query(
+      `SELECT COUNT(o.id) as total_orders,
+              SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) as delivered,
+              SUM(CASE WHEN o.status = 'failed'    THEN 1 ELSE 0 END) as failed
+       FROM orders o
+       INNER JOIN clients c ON o.client_id = c.id
+       WHERE c.tenant_id = ?`,
+      [req.tenantId]
+    );
+    const topClients = await query(
+      `SELECT c.id, c.full_name, c.company_name, c.type,
+              COUNT(o.id) as total_orders,
+              SUM(CASE WHEN o.status='delivered' THEN 1 ELSE 0 END) as delivered_orders
+       FROM clients c
+       LEFT JOIN orders o ON o.client_id = c.id
+       WHERE c.tenant_id = ? AND c.is_active = 1
+       GROUP BY c.id ORDER BY total_orders DESC LIMIT 5`,
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: { ...counts, ...orderStats, top_clients: topClients } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch stats' });
+  }
+});
+
+// PATCH /api/clients/:id/toggle — activate / deactivate
+router.patch('/:id/toggle', async (req, res) => {
+  try {
+    const [client] = await query('SELECT id, is_active FROM clients WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]);
+    if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
+    await execute('UPDATE clients SET is_active = ? WHERE id = ? AND tenant_id = ?',
+      [!client.is_active, req.params.id, req.tenantId]);
+    return res.json({ success: true, data: { is_active: !client.is_active } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to toggle client status' });
+  }
+});
+
 // GET /api/clients/:id
 router.get('/:id', async (req, res) => {
   try {
@@ -50,12 +104,20 @@ router.get('/:id', async (req, res) => {
     );
     if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
 
+    const [orderStats] = await query(
+      `SELECT COUNT(*) as total_orders,
+              SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END) as delivered_orders,
+              SUM(CASE WHEN status='failed'    THEN 1 ELSE 0 END) as failed_orders,
+              SUM(CASE WHEN payment_method='cod' AND status='delivered' THEN COALESCE(cod_amount,0) ELSE 0 END) as credit_used
+       FROM orders WHERE client_id = ?`,
+      [req.params.id]
+    );
     const orders = await query(
-      `SELECT id, order_number, status, delivery_fee, total_amount, created_at
+      `SELECT id, order_number, status, delivery_fee, total_amount, cod_amount, payment_method, created_at
        FROM orders WHERE client_id = ? ORDER BY created_at DESC LIMIT 20`,
       [req.params.id]
     );
-    return res.json({ success: true, data: { ...client, orders } });
+    return res.json({ success: true, data: { ...client, ...orderStats, orders } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch client' });
   }
