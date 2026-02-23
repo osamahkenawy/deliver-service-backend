@@ -101,9 +101,15 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Recipient name, phone and address required' });
     }
 
+    // Coerce numeric fields — empty strings from forms must become numbers/null
+    const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0   : parseFloat(cod_amount)   || 0;
+    const _delivery_fee = delivery_fee === '' || delivery_fee == null ? 0   : parseFloat(delivery_fee) || 0;
+    const _discount     = discount     === '' || discount     == null ? 0   : parseFloat(discount)     || 0;
+    const _weight_kg    = weight_kg    === '' || weight_kg    == null ? null : parseFloat(weight_kg)   || null;
+    const total_amount  = _delivery_fee - _discount;
+
     const order_number = genOrderNumber();
     const tracking_token = crypto.randomBytes(6).toString('hex').toUpperCase();
-    const total_amount = parseFloat(delivery_fee) - parseFloat(discount);
 
     const result = await execute(
       `INSERT INTO orders (tenant_id, order_number, client_id, zone_id, order_type, category,
@@ -116,9 +122,9 @@ router.post('/', async (req, res) => {
       [req.tenantId, order_number, client_id || null, zone_id || null, order_type, category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, recipient_address, recipient_area || null, recipient_emirate,
-       recipient_lat || null, recipient_lng || null, weight_kg || null, dimensions || null,
+       recipient_lat || null, recipient_lng || null, _weight_kg, dimensions || null,
        description || null, special_instructions || null, scheduled_at || null,
-       payment_method, cod_amount, delivery_fee, discount, total_amount, tracking_token]
+       payment_method, _cod_amount, _delivery_fee, _discount, total_amount, tracking_token]
     );
     const orderId = result.insertId;
 
