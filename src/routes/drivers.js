@@ -27,13 +27,18 @@ router.get('/', async (req, res) => {
     );
     const drivers = await query(
       `SELECT d.*, z.name as zone_name,
-              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id) as total_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as delivered_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND DATE(o.created_at) = CURDATE()) as orders_today,
+              (SELECT SUM(o.delivery_fee) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as total_earned,
+              (SELECT recorded_at FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_ping
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
-       ${where} ORDER BY d.full_name ASC LIMIT ${lim} OFFSET ${offset}`,
+       ${where} ORDER BY d.status = 'available' DESC, d.full_name ASC LIMIT ${lim} OFFSET ${offset}`,
       params
     );
-    return res.json({ success: true, data: drivers, total, page: pg, limit: lim });
+    return res.json({ success: true, data: drivers, pagination: { total: parseInt(total), page: pg, limit: lim } });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to fetch drivers' });
@@ -44,7 +49,16 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const [driver] = await query(
-      `SELECT d.*, z.name as zone_name FROM drivers d
+      `SELECT d.*, z.name as zone_name,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id) as total_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as delivered_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND DATE(o.created_at) = CURDATE()) as orders_today,
+              (SELECT COALESCE(SUM(o.delivery_fee),0) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as total_earned,
+              (SELECT recorded_at FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_ping,
+              (SELECT lat FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_lat,
+              (SELECT lng FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_lng
+       FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
        WHERE d.id = ? AND d.tenant_id = ?`,
       [req.params.id, req.tenantId]
@@ -52,8 +66,8 @@ router.get('/:id', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
 
     const recentOrders = await query(
-      `SELECT id, order_number, status, recipient_name, delivery_fee, created_at
-       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 10`,
+      `SELECT id, order_number, status, recipient_name, recipient_emirate, delivery_fee, created_at
+       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 15`,
       [req.params.id, req.tenantId]
     );
     return res.json({ success: true, data: { ...driver, recent_orders: recentOrders } });
