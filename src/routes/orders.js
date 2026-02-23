@@ -18,7 +18,9 @@ router.get('/', async (req, res) => {
   try {
     const { status, driver_id, client_id, zone_id, date_from, date_to,
             order_type, payment_method, search, page = 1, limit = 50 } = req.query;
-    const offset = (page - 1) * limit;
+    const pg = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    const offset = (pg - 1) * lim;
 
     let where = 'WHERE o.tenant_id = ?';
     const params = [req.tenantId];
@@ -44,10 +46,10 @@ router.get('/', async (req, res) => {
        LEFT JOIN drivers d ON o.driver_id = d.id
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
-       ${where} ORDER BY o.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, Number(limit), Number(offset)]
+       ${where} ORDER BY o.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
+      params
     );
-    return res.json({ success: true, data: orders, total, page: Number(page), limit: Number(limit) });
+    return res.json({ success: true, data: orders, pagination: { total, page: pg, limit: lim } });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to fetch orders' });
@@ -94,7 +96,7 @@ router.post('/', async (req, res) => {
       recipient_emirate = 'Dubai', recipient_lat, recipient_lng,
       weight_kg, dimensions, description, special_instructions, scheduled_at,
       payment_method = 'cod', cod_amount = 0, delivery_fee = 0,
-      discount = 0, items = []
+      discount = 0, items = [], notes
     } = req.body;
 
     if (!recipient_name || !recipient_phone || !recipient_address) {
@@ -117,14 +119,14 @@ router.post('/', async (req, res) => {
         recipient_name, recipient_phone, recipient_address, recipient_area, recipient_emirate,
         recipient_lat, recipient_lng, weight_kg, dimensions, description, special_instructions,
         scheduled_at, payment_method, cod_amount, delivery_fee, discount, total_amount,
-        status, tracking_token)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        status, tracking_token, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       [req.tenantId, order_number, client_id || null, zone_id || null, order_type, category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, recipient_address, recipient_area || null, recipient_emirate,
        recipient_lat || null, recipient_lng || null, _weight_kg, dimensions || null,
        description || null, special_instructions || null, scheduled_at || null,
-       payment_method, _cod_amount, _delivery_fee, _discount, total_amount, tracking_token]
+       payment_method, _cod_amount, _delivery_fee, _discount, total_amount, tracking_token, notes || null]
     );
     const orderId = result.insertId;
 
@@ -191,20 +193,23 @@ router.put('/:id', async (req, res) => {
   try {
     const {
       zone_id, order_type, category, recipient_name, recipient_phone, recipient_address,
-      recipient_area, recipient_emirate, weight_kg, description, special_instructions,
-      payment_method, cod_amount, delivery_fee, discount, scheduled_at
+      recipient_area, recipient_emirate, recipient_lat, recipient_lng, weight_kg, description,
+      special_instructions, payment_method, cod_amount, delivery_fee, discount, scheduled_at, notes
     } = req.body;
     const total_amount = parseFloat(delivery_fee || 0) - parseFloat(discount || 0);
     await execute(
       `UPDATE orders SET zone_id=?, order_type=?, category=?, recipient_name=?, recipient_phone=?,
-       recipient_address=?, recipient_area=?, recipient_emirate=?, weight_kg=?, description=?,
+       recipient_address=?, recipient_area=?, recipient_emirate=?, recipient_lat=?, recipient_lng=?,
+       weight_kg=?, description=?,
        special_instructions=?, payment_method=?, cod_amount=?, delivery_fee=?, discount=?,
-       total_amount=?, scheduled_at=? WHERE id = ? AND tenant_id = ?`,
+       total_amount=?, scheduled_at=?, notes=? WHERE id = ? AND tenant_id = ?`,
       [zone_id || null, order_type || 'standard', category || 'parcel', recipient_name, recipient_phone,
-       recipient_address, recipient_area || null, recipient_emirate || 'Dubai', weight_kg || null,
+       recipient_address, recipient_area || null, recipient_emirate || 'Dubai',
+       recipient_lat || null, recipient_lng || null,
+       weight_kg || null,
        description || null, special_instructions || null, payment_method || 'cod',
        cod_amount || 0, delivery_fee || 0, discount || 0, total_amount, scheduled_at || null,
-       req.params.id, req.tenantId]
+       notes || null, req.params.id, req.tenantId]
     );
     const [order] = await query('SELECT * FROM orders WHERE id = ?', [req.params.id]);
     return res.json({ success: true, data: order });
