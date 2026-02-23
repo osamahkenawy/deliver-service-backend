@@ -9,7 +9,9 @@ router.use(authMiddleware);
 router.get('/', async (req, res) => {
   try {
     const { search, type, emirate, page = 1, limit = 50 } = req.query;
-    const offset = (page - 1) * limit;
+    const pg = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    const offset = (pg - 1) * lim;
     let where = 'WHERE c.tenant_id = ?';
     const params = [req.tenantId];
 
@@ -28,10 +30,10 @@ router.get('/', async (req, res) => {
        FROM clients c
        LEFT JOIN zones z ON c.zone_id = z.id
        LEFT JOIN orders o ON o.client_id = c.id
-       ${where} GROUP BY c.id ORDER BY c.full_name ASC LIMIT ? OFFSET ?`,
-      [...params, Number(limit), Number(offset)]
+       ${where} GROUP BY c.id ORDER BY c.full_name ASC LIMIT ${lim} OFFSET ${offset}`,
+      params
     );
-    return res.json({ success: true, data: clients, total, page: Number(page), limit: Number(limit) });
+    return res.json({ success: true, data: clients, pagination: { total, page: pg, limit: lim } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch clients' });
   }

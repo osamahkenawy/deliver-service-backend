@@ -9,7 +9,9 @@ router.use(authMiddleware);
 router.get('/', async (req, res) => {
   try {
     const { type, status, page = 1, limit = 50 } = req.query;
-    const offset = (page - 1) * limit;
+    const pg = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    const offset = (pg - 1) * lim;
     let where = 'WHERE n.tenant_id = ?';
     const params = [req.tenantId];
     if (type) { where += ' AND n.type = ?'; params.push(type); }
@@ -19,8 +21,8 @@ router.get('/', async (req, res) => {
     const notifications = await query(
       `SELECT n.*, o.order_number FROM notifications n
        LEFT JOIN orders o ON n.order_id = o.id
-       ${where} ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, Number(limit), Number(offset)]
+       ${where} ORDER BY n.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
+      params
     );
     return res.json({ success: true, data: notifications, total });
   } catch (err) {

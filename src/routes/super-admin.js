@@ -132,7 +132,9 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
 router.get('/tenants', verifySuperAdmin, async (req, res) => {
   try {
     const { status, search, page = 1, limit = 20 } = req.query;
-    const offset = (page - 1) * limit;
+    const pg = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 20;
+    const offset = (pg - 1) * lim;
 
     let sql = `
       SELECT t.*, 
@@ -152,8 +154,7 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
       params.push(`%${search}%`, `%${search}%`);
     }
 
-    sql += ' ORDER BY t.created_at DESC LIMIT ? OFFSET ?';
-    params.push(parseInt(limit), parseInt(offset));
+    sql += ` ORDER BY t.created_at DESC LIMIT ${lim} OFFSET ${offset}`;
 
     const tenants = await query(sql, params);
     const countResult = await query('SELECT COUNT(*) as total FROM tenants');
@@ -161,8 +162,8 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
     res.json({
       tenants: tenants || [],
       pagination: {
-        page: parseInt(page),
-        limit: parseInt(limit),
+        page: pg,
+        limit: lim,
         total: countResult[0]?.total || 0
       }
     });

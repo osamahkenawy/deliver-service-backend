@@ -53,7 +53,9 @@ router.post('/topup', async (req, res) => {
 router.get('/transactions', async (req, res) => {
   try {
     const { type, page = 1, limit = 50 } = req.query;
-    const offset = (page - 1) * limit;
+    const pg = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    const offset = (pg - 1) * lim;
     let where = 'WHERE wt.tenant_id = ?';
     const params = [req.tenantId];
     if (type) { where += ' AND wt.type = ?'; params.push(type); }
@@ -64,8 +66,8 @@ router.get('/transactions', async (req, res) => {
     const txns = await query(
       `SELECT wt.*, o.order_number FROM wallet_transactions wt
        LEFT JOIN orders o ON wt.order_id = o.id
-       ${where} ORDER BY wt.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, Number(limit), Number(offset)]
+       ${where} ORDER BY wt.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
+      params
     );
     return res.json({ success: true, data: txns, total });
   } catch (err) {

@@ -9,14 +9,16 @@ router.use(authMiddleware);
 router.get('/', async (req, res) => {
   try {
     const { status, page = 1, limit = 50 } = req.query;
-    const offset = (page - 1) * limit;
+    const pg = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    const offset = (pg - 1) * lim;
     let where = 'WHERE tenant_id = ?';
     const params = [req.tenantId];
     if (status) { where += ' AND status = ?'; params.push(status); }
     const [{ total }] = await query(`SELECT COUNT(*) as total FROM invoices ${where}`, params);
     const invoices = await query(
-      `SELECT * FROM invoices ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-      [...params, Number(limit), Number(offset)]
+      `SELECT * FROM invoices ${where} ORDER BY created_at DESC LIMIT ${lim} OFFSET ${offset}`,
+      params
     );
     return res.json({ success: true, data: invoices, total });
   } catch (err) {
