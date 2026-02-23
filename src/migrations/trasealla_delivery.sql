@@ -451,3 +451,22 @@ CREATE INDEX idx_status_logs_order ON order_status_logs(order_id);
 CREATE INDEX idx_driver_locations_driver ON driver_locations(driver_id);
 CREATE INDEX idx_notifications_tenant ON notifications(tenant_id);
 CREATE INDEX idx_wallet_txn_tenant ON wallet_transactions(tenant_id);
+
+-- ============================================================
+-- ORDER SCAN LOGS (driver/warehouse QR scan events)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS order_scan_logs (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  order_id INT NOT NULL,
+  tenant_id INT NOT NULL,
+  scanned_by INT NULL,
+  scan_type ENUM('driver_scan','warehouse_in','warehouse_out','pickup_scan','delivery_scan') DEFAULT 'driver_scan',
+  lat DECIMAL(10,8) NULL,
+  lng DECIMAL(11,8) NULL,
+  note TEXT NULL,
+  scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX idx_scan_logs_order  ON order_scan_logs(order_id);
+CREATE INDEX idx_scan_logs_tenant ON order_scan_logs(tenant_id);

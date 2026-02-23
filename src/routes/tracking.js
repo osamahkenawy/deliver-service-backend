@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { sendSMS, interpolate } from '../lib/sms.js';
 
 const router = express.Router();
 
@@ -56,6 +57,155 @@ router.get('/', authMiddleware, async (req, res) => {
     return res.json({ success: true, data: order });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Search failed' });
+  }
+});
+
+// GET /api/tracking/:token/order — DRIVER: full order data (authenticated)
+router.get('/:token/order', authMiddleware, async (req, res) => {
+  try {
+    const [order] = await query(
+      `SELECT o.*,
+              d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.vehicle_plate,
+              z.name as zone_name,
+              c.full_name as client_name
+       FROM orders o
+       LEFT JOIN drivers d  ON o.driver_id  = d.id
+       LEFT JOIN zones   z  ON o.zone_id    = z.id
+       LEFT JOIN clients c  ON o.client_id  = c.id
+       WHERE o.tracking_token = ? AND o.tenant_id = ?`,
+      [req.params.token, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const items = await query('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
+    const statusLogs = await query(
+      'SELECT sl.*, u.full_name as changed_by_name FROM order_status_logs sl LEFT JOIN users u ON sl.changed_by = u.id WHERE sl.order_id = ? ORDER BY sl.created_at ASC',
+      [order.id]
+    );
+    const scanLogs = await query(
+      'SELECT * FROM order_scan_logs WHERE order_id = ? ORDER BY scanned_at DESC LIMIT 20',
+      [order.id]
+    ).catch(() => []);
+
+    return res.json({ success: true, data: { ...order, items, status_logs: statusLogs, scan_logs: scanLogs } });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch order' });
+  }
+});
+
+// POST /api/tracking/:token/scan — log a scan event (driver/warehouse)
+router.post('/:token/scan', authMiddleware, async (req, res) => {
+  try {
+    const { scan_type = 'driver_scan', lat, lng, note } = req.body;
+    // Valid scan_types: driver_scan, warehouse_in, warehouse_out, pickup_scan, delivery_scan
+    const [order] = await query(
+      'SELECT id, tenant_id, order_number, status, recipient_phone, recipient_name FROM orders WHERE tracking_token = ? AND tenant_id = ?',
+      [req.params.token, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Log the scan (table created if exists, silently skip if not)
+    await execute(
+      `INSERT INTO order_scan_logs (order_id, tenant_id, scanned_by, scan_type, lat, lng, note, scanned_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [order.id, req.tenantId, req.user?.id || null, scan_type, lat || null, lng || null, note || null]
+    ).catch(() => {}); // non-blocking if table missing
+
+    // Auto-status transitions on certain scan types
+    let newStatus = null;
+    const autoTransitions = {
+      warehouse_in:   { from: ['pending'],           to: 'confirmed'  },
+      pickup_scan:    { from: ['assigned','confirmed'], to: 'picked_up' },
+      delivery_scan:  { from: ['picked_up','in_transit'], to: 'delivered' },
+    };
+    if (autoTransitions[scan_type]) {
+      const t = autoTransitions[scan_type];
+      if (t.from.includes(order.status)) {
+        newStatus = t.to;
+      }
+    }
+
+    if (newStatus) {
+      const timestamps = {};
+      if (newStatus === 'picked_up') timestamps.picked_up_at = new Date();
+      if (newStatus === 'delivered') timestamps.delivered_at = new Date();
+      const setClause = ['status = ?', ...Object.keys(timestamps).map(k => `${k} = ?`)].join(', ');
+      const vals = [newStatus, ...Object.values(timestamps), order.id, req.tenantId];
+      await execute(`UPDATE orders SET ${setClause} WHERE id = ? AND tenant_id = ?`, vals);
+      await execute(
+        'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
+        [order.id, newStatus, req.user?.id || null, `Auto-updated via ${scan_type}`]
+      );
+    }
+
+    return res.json({
+      success: true,
+      data: { order_id: order.id, order_number: order.order_number, scan_type, new_status: newStatus },
+      message: newStatus ? `Scanned – status updated to ${newStatus}` : 'Scan logged',
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Scan failed' });
+  }
+});
+
+// PATCH /api/tracking/:token/status — DRIVER: update status by token (authenticated)
+router.patch('/:token/status', authMiddleware, async (req, res) => {
+  try {
+    const { status, note, lat, lng, cod_collected_amount } = req.body;
+    const validStatuses = ['confirmed','assigned','picked_up','in_transit','delivered','failed','returned','cancelled'];
+    if (!validStatuses.includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid status' });
+    }
+    const [order] = await query(
+      'SELECT * FROM orders WHERE tracking_token = ? AND tenant_id = ?',
+      [req.params.token, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const timestamps = {};
+    if (status === 'picked_up')  timestamps.picked_up_at  = new Date();
+    if (status === 'delivered')  timestamps.delivered_at  = new Date();
+    if (status === 'failed')     timestamps.failed_at     = new Date();
+    if (status === 'in_transit') timestamps.in_transit_at = new Date();
+
+    const setClause = ['status = ?', ...Object.keys(timestamps).map(k => `${k} = ?`)].join(', ');
+    await execute(
+      `UPDATE orders SET ${setClause} WHERE id = ? AND tenant_id = ?`,
+      [status, ...Object.values(timestamps), order.id, req.tenantId]
+    );
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, status, req.user?.id || null, note || null, lat || null, lng || null]
+    );
+
+    // If delivered, increment driver delivery count
+    if (status === 'delivered' && order.driver_id) {
+      await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
+    }
+
+    // SMS notification on key status changes
+    const smsTemplates = {
+      picked_up:   'Your order {order_number} has been picked up and is on its way!',
+      in_transit:  'Your order {order_number} is out for delivery. Expected shortly.',
+      delivered:   'Hi {recipient_name}, your order {order_number} has been delivered. Thank you!',
+      failed:      'We were unable to deliver order {order_number}. We will contact you to reschedule.',
+    };
+    if (smsTemplates[status] && order.recipient_phone) {
+      const body = interpolate(smsTemplates[status], { recipient_name: order.recipient_name, order_number: order.order_number });
+      const smsResult = await sendSMS(order.recipient_phone, body);
+      await execute(
+        `INSERT INTO notifications (tenant_id, type, recipient_phone, message, order_id, status, sent_at)
+         VALUES (?, 'sms', ?, ?, ?, ?, NOW())`,
+        [req.tenantId, order.recipient_phone, body, order.id, smsResult.success ? 'sent' : 'failed']
+      ).catch(() => {});
+    }
+
+    return res.json({ success: true, message: `Order marked as ${status}`, new_status: status });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Status update failed' });
   }
 });
 
