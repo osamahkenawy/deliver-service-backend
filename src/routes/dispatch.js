@@ -124,4 +124,173 @@ router.post('/unassign', async (req, res) => {
   }
 });
 
+/* ─────────────────────────────────────────────────────────────────
+   Haversine distance (km) between two lat/lng points
+───────────────────────────────────────────────────────────────── */
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat/2)**2 +
+            Math.cos(lat1 * Math.PI/180) * Math.cos(lat2 * Math.PI/180) * Math.sin(dLng/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+// POST /api/dispatch/auto-assign
+// Assigns the nearest available driver to a single order
+router.post('/auto-assign', async (req, res) => {
+  try {
+    const { order_id } = req.body;
+    if (!order_id) return res.status(400).json({ success: false, message: 'order_id required' });
+
+    const [order] = await query(
+      'SELECT * FROM orders WHERE id = ? AND tenant_id = ? AND status IN (\'pending\',\'confirmed\') AND driver_id IS NULL',
+      [order_id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found or already assigned' });
+
+    // Get available drivers with their last known GPS location
+    const drivers = await query(
+      `SELECT d.id, d.full_name, d.zone_id,
+              dl.lat as last_lat, dl.lng as last_lng,
+              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','picked_up','in_transit')) as active_orders
+       FROM drivers d
+       LEFT JOIN (
+         SELECT driver_id, lat, lng FROM driver_locations
+         WHERE id IN (SELECT MAX(id) FROM driver_locations GROUP BY driver_id)
+       ) dl ON dl.driver_id = d.id
+       WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status = 'available'`,
+      [req.tenantId]
+    );
+
+    if (!drivers.length) {
+      return res.status(409).json({ success: false, message: 'No available drivers at this time' });
+    }
+
+    const orderLat = parseFloat(order.recipient_lat);
+    const orderLng = parseFloat(order.recipient_lng);
+    const hasCoords = !isNaN(orderLat) && !isNaN(orderLng);
+
+    // Score each driver: primary = active_orders (lower = better), secondary = distance if GPS available
+    const scored = drivers.map(d => {
+      let distKm = 999;
+      if (hasCoords && d.last_lat && d.last_lng) {
+        distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), orderLat, orderLng);
+      } else if (order.zone_id && d.zone_id === order.zone_id) {
+        distKm = 0; // same zone — prefer this driver
+      }
+      return { ...d, distKm, score: d.active_orders * 10 + distKm };
+    });
+
+    scored.sort((a, b) => a.score - b.score);
+    const best = scored[0];
+
+    // Assign
+    await execute('UPDATE order_assignments SET is_current = FALSE WHERE order_id = ?', [order_id]);
+    await execute(
+      'INSERT INTO order_assignments (order_id, driver_id, assigned_by, assigned_at, is_current) VALUES (?, ?, ?, NOW(), TRUE)',
+      [order_id, best.id, req.user.id]
+    );
+    await execute(
+      "UPDATE orders SET driver_id = ?, status = 'assigned' WHERE id = ? AND tenant_id = ?",
+      [best.id, order_id, req.tenantId]
+    );
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
+      [order_id, 'assigned', req.user.id, `Auto-assigned to ${best.full_name} (${best.distKm < 999 ? best.distKm.toFixed(1) + ' km away' : 'same zone'})`]
+    );
+    await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [best.id]);
+
+    return res.json({
+      success: true,
+      message: `Auto-assigned to ${best.full_name}`,
+      data: { driver_id: best.id, driver_name: best.full_name, distance_km: best.distKm < 999 ? best.distKm.toFixed(2) : null }
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Auto-assign failed' });
+  }
+});
+
+// POST /api/dispatch/auto-assign-all
+// Auto-assigns all unassigned pending/confirmed orders to nearest available drivers
+router.post('/auto-assign-all', async (req, res) => {
+  try {
+    const unassigned = await query(
+      "SELECT * FROM orders WHERE tenant_id = ? AND status IN ('pending','confirmed') AND driver_id IS NULL ORDER BY created_at ASC",
+      [req.tenantId]
+    );
+    if (!unassigned.length) return res.json({ success: true, message: 'No unassigned orders', assigned: 0 });
+
+    const drivers = await query(
+      `SELECT d.id, d.full_name, d.zone_id,
+              dl.lat as last_lat, dl.lng as last_lng
+       FROM drivers d
+       LEFT JOIN (
+         SELECT driver_id, lat, lng FROM driver_locations
+         WHERE id IN (SELECT MAX(id) FROM driver_locations GROUP BY driver_id)
+       ) dl ON dl.driver_id = d.id
+       WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status = 'available'`,
+      [req.tenantId]
+    );
+    if (!drivers.length) return res.status(409).json({ success: false, message: 'No available drivers' });
+
+    // Track active orders per driver in-memory during batch
+    const driverLoad = {};
+    drivers.forEach(d => { driverLoad[d.id] = 0; });
+
+    let assigned = 0;
+    const results = [];
+
+    for (const order of unassigned) {
+      const oLat = parseFloat(order.recipient_lat);
+      const oLng = parseFloat(order.recipient_lng);
+      const hasCoords = !isNaN(oLat) && !isNaN(oLng);
+
+      const available = drivers.filter(d => driverLoad[d.id] < 5); // max 5 per driver in batch
+      if (!available.length) break;
+
+      const scored = available.map(d => {
+        let distKm = 999;
+        if (hasCoords && d.last_lat && d.last_lng) {
+          distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), oLat, oLng);
+        } else if (order.zone_id && d.zone_id === order.zone_id) {
+          distKm = 0;
+        }
+        return { ...d, distKm, score: driverLoad[d.id] * 10 + distKm };
+      });
+      scored.sort((a, b) => a.score - b.score);
+      const best = scored[0];
+
+      await execute('UPDATE order_assignments SET is_current = FALSE WHERE order_id = ?', [order.id]);
+      await execute(
+        'INSERT INTO order_assignments (order_id, driver_id, assigned_by, assigned_at, is_current) VALUES (?, ?, ?, NOW(), TRUE)',
+        [order.id, best.id, req.user.id]
+      );
+      await execute(
+        "UPDATE orders SET driver_id = ?, status = 'assigned' WHERE id = ?",
+        [best.id, order.id]
+      );
+      await execute(
+        'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
+        [order.id, 'assigned', req.user.id, `Batch auto-assigned to ${best.full_name}`]
+      );
+
+      driverLoad[best.id]++;
+      assigned++;
+      results.push({ order_id: order.id, order_number: order.order_number, driver: best.full_name });
+    }
+
+    // Mark loaded drivers as busy
+    for (const [driverId, load] of Object.entries(driverLoad)) {
+      if (load > 0) await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [driverId]);
+    }
+
+    return res.json({ success: true, message: `Auto-assigned ${assigned} orders`, assigned, results });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Batch auto-assign failed' });
+  }
+});
+
 export default router;
