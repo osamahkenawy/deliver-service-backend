@@ -9,7 +9,8 @@ router.use(authMiddleware);
 router.get('/', async (req, res) => {
   try {
     const unassigned = await query(
-      `SELECT o.*, c.full_name as client_name, z.name as zone_name
+      `SELECT o.*, o.recipient_lat, o.recipient_lng,
+              c.full_name as client_name, z.name as zone_name
        FROM orders o
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
@@ -19,15 +20,21 @@ router.get('/', async (req, res) => {
     );
     const drivers = await query(
       `SELECT d.*, z.name as zone_name,
+              dl.lat as last_lat, dl.lng as last_lng,
               (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','picked_up','in_transit')) as active_orders
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
+       LEFT JOIN (
+         SELECT driver_id, lat, lng FROM driver_locations
+         WHERE id IN (SELECT MAX(id) FROM driver_locations GROUP BY driver_id)
+       ) dl ON dl.driver_id = d.id
        WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status = 'available'
        ORDER BY d.full_name`,
       [req.tenantId]
     );
     const active = await query(
-      `SELECT o.*, d.full_name as driver_name, d.phone as driver_phone
+      `SELECT o.*, o.recipient_lat, o.recipient_lng,
+              d.full_name as driver_name, d.phone as driver_phone
        FROM orders o
        JOIN drivers d ON o.driver_id = d.id
        WHERE o.tenant_id = ? AND o.status IN ('assigned','picked_up','in_transit')
