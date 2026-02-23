@@ -39,7 +39,12 @@ router.post('/', async (req, res) => {
     const { name, emirate, city, polygon, radius, center_lat, center_lng, color, notes,
             base_delivery_fee, extra_km_fee, max_weight_kg, estimated_minutes, is_active } = req.body;
     if (!name || !emirate) return res.status(400).json({ success: false, message: 'Name and emirate required' });
-    if (!center_lat || !center_lng) return res.status(400).json({ success: false, message: 'Zone center coordinates are required. Set a location on the map.' });
+    const lat = center_lat !== undefined && center_lat !== null && center_lat !== '' ? parseFloat(center_lat) : null;
+    const lng = center_lng !== undefined && center_lng !== null && center_lng !== '' ? parseFloat(center_lng) : null;
+    if (lat === null || lng === null || isNaN(lat) || isNaN(lng)) {
+      return res.status(400).json({ success: false, message: 'Zone center coordinates are required. Set a location on the map.' });
+    }
+    const rad = radius ? parseFloat(radius) : 5000;
     const result = await execute(
       `INSERT INTO zones (tenant_id, name, emirate, city, base_delivery_fee, extra_km_fee,
         max_weight_kg, estimated_minutes, polygon, radius, center_lat, center_lng, color, notes, is_active)
@@ -48,7 +53,7 @@ router.post('/', async (req, res) => {
        base_delivery_fee || 0, extra_km_fee || 0,
        max_weight_kg || null, estimated_minutes || null,
        polygon ? JSON.stringify(polygon) : null,
-       radius || null, center_lat || null, center_lng || null,
+       rad, lat, lng,
        color || '#3B82F6', notes || null, is_active !== false]
     );
     const [zone] = await query('SELECT * FROM zones WHERE id = ?', [result.insertId]);
@@ -64,6 +69,9 @@ router.put('/:id', async (req, res) => {
   try {
     const { name, emirate, city, polygon, radius, center_lat, center_lng, color, notes,
             base_delivery_fee, extra_km_fee, max_weight_kg, estimated_minutes, is_active } = req.body;
+    const lat = center_lat !== undefined && center_lat !== null && center_lat !== '' ? parseFloat(center_lat) : null;
+    const lng = center_lng !== undefined && center_lng !== null && center_lng !== '' ? parseFloat(center_lng) : null;
+    const rad = radius ? parseFloat(radius) : 5000;
     await execute(
       `UPDATE zones SET name=?, emirate=?, city=?, base_delivery_fee=?, extra_km_fee=?,
         max_weight_kg=?, estimated_minutes=?, polygon=?, radius=?, center_lat=?, center_lng=?,
@@ -72,7 +80,7 @@ router.put('/:id', async (req, res) => {
        base_delivery_fee || 0, extra_km_fee || 0,
        max_weight_kg || null, estimated_minutes || null,
        polygon ? JSON.stringify(polygon) : null,
-       radius || null, center_lat || null, center_lng || null,
+       rad, lat, lng,
        color || '#3B82F6', notes || null,
        is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
     );
