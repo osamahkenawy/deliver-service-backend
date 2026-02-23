@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { sendSMS, interpolate } from '../lib/sms.js';
 import crypto from 'crypto';
 
 const router = express.Router();
@@ -180,6 +181,28 @@ router.patch('/:id/status', async (req, res) => {
     // If delivered, increment driver total
     if (status === 'delivered' && order.driver_id) {
       await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
+    }
+
+    // SMS triggers for key status changes
+    const smsTemplates = {
+      confirmed:     'Hi {recipient_name}, your order {order_number} is confirmed and will be delivered soon.',
+      out_for_delivery: 'Your order {order_number} is out for delivery. Expected shortly!',
+      picked_up:     'Your order {order_number} has been picked up by the driver and is on its way.',
+      delivered:     'Hi {recipient_name}, your order {order_number} has been delivered. Thank you!',
+      failed:        'We were unable to deliver order {order_number}. Please contact us to reschedule.',
+    };
+    if (smsTemplates[status] && order.recipient_phone) {
+      const body = interpolate(smsTemplates[status], {
+        recipient_name: order.recipient_name,
+        order_number:   order.order_number,
+      });
+      const smsResult = await sendSMS(order.recipient_phone, body);
+      // Log notification regardless of SMS send outcome
+      await execute(
+        `INSERT INTO notifications (tenant_id, type, recipient_phone, message, order_id, status, sent_at)
+         VALUES (?, 'sms', ?, ?, ?, ?, NOW())`,
+        [req.tenantId, order.recipient_phone, body, order.id, smsResult.success ? 'sent' : 'failed']
+      ).catch(() => {}); // non-blocking
     }
 
     return res.json({ success: true, message: `Order ${status}` });
