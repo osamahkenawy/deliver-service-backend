@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { getIO } from '../lib/socket.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -42,6 +43,30 @@ router.get('/', async (req, res) => {
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to fetch drivers' });
+  }
+});
+
+// GET /api/drivers/live-locations — all active drivers with latest GPS (for live map)
+router.get('/live-locations', async (req, res) => {
+  try {
+    const drivers = await query(
+      `SELECT d.id, d.full_name, d.phone, d.vehicle_type, d.status, d.zone_id,
+              z.name as zone_name,
+              dl.lat as last_lat, dl.lng as last_lng, dl.speed, dl.heading, dl.recorded_at as last_ping,
+              (SELECT order_number FROM orders o WHERE o.driver_id = d.id AND o.status IN ('assigned','picked_up','in_transit') ORDER BY o.created_at DESC LIMIT 1) as current_order
+       FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       LEFT JOIN (
+         SELECT driver_id, lat, lng, speed, heading, recorded_at
+         FROM driver_locations
+         WHERE id IN (SELECT MAX(id) FROM driver_locations GROUP BY driver_id)
+       ) dl ON dl.driver_id = d.id
+       WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'`,
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: drivers });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch live locations' });
   }
 });
 
@@ -143,10 +168,28 @@ router.patch('/:id/status', async (req, res) => {
 router.patch('/:id/location', async (req, res) => {
   try {
     const { lat, lng, speed, heading, order_id } = req.body;
+    if (lat == null || lng == null) return res.status(400).json({ success: false, message: 'lat and lng required' });
+
     await execute(
       'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading) VALUES (?, ?, ?, ?, ?, ?)',
       [req.params.id, order_id || null, lat, lng, speed || null, heading || null]
     );
+
+    // Emit real-time location update
+    try {
+      const io = getIO();
+      // Emit to tenant-specific room so only relevant admins see it
+      io.to(`tenant:${req.tenantId}`).emit('driver:location', {
+        driver_id: parseInt(req.params.id),
+        lat: parseFloat(lat),
+        lng: parseFloat(lng),
+        speed: speed || null,
+        heading: heading || null,
+        order_id: order_id || null,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (_) { /* socket not critical */ }
+
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to update location' });

@@ -1,9 +1,11 @@
 import 'dotenv/config';
+import http from 'http';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
 import { initDatabase } from './lib/database.js';
+import { initSocket } from './lib/socket.js';
 
 // Middleware
 import { tenantMiddleware } from './middleware/tenant.js';
@@ -99,7 +101,9 @@ app.use((err, _req, res, _next) => {
 async function start() {
   try {
     await initDatabase();
-    app.listen(config.port, () => {
+    const httpServer = http.createServer(app);
+    initSocket(httpServer);
+    httpServer.listen(config.port, () => {
       console.log(`
 ╔══════════════════════════════════════════════════════════════╗
 ║        TRASEALLA DELIVERY PLATFORM — BACKEND                 ║

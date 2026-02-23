@@ -1,0 +1,43 @@
+import { Server } from 'socket.io';
+
+let io = null;
+
+export function initSocket(httpServer) {
+  io = new Server(httpServer, {
+    cors: {
+      origin: function (origin, callback) {
+        const allowed = [
+          /^http:\/\/localhost:\d+$/,
+          /^http:\/\/127\.0\.0\.1:\d+$/,
+          /^https?:\/\/.*\.trasealla\.com$/,
+          /^https?:\/\/trasealla\.com$/,
+        ];
+        if (!origin || allowed.some(p => p.test(origin))) callback(null, true);
+        else callback(null, true); // Allow all in dev
+      },
+      methods: ['GET', 'POST'],
+      credentials: true,
+    },
+  });
+
+  io.on('connection', (socket) => {
+    console.log(`[Socket.io] Client connected: ${socket.id}`);
+
+    // Admin dashboard joins a tenant room to receive driver locations
+    socket.on('join-tenant', (tenantId) => {
+      socket.join(`tenant:${tenantId}`);
+      console.log(`[Socket.io] Socket ${socket.id} joined tenant:${tenantId}`);
+    });
+
+    socket.on('disconnect', () => {
+      console.log(`[Socket.io] Client disconnected: ${socket.id}`);
+    });
+  });
+
+  return io;
+}
+
+export function getIO() {
+  if (!io) throw new Error('Socket.io not initialized. Call initSocket first.');
+  return io;
+}
