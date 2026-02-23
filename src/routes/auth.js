@@ -17,7 +17,7 @@ router.post('/login', async (req, res) => {
       SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.full_name,
              u.role, u.is_active, u.is_owner, u.avatar_url,
              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
-             t.logo_url as tenant_logo, t.type as tenant_type
+             t.logo_url as tenant_logo, t.industry as tenant_type
       FROM users u
       LEFT JOIN tenants t ON u.tenant_id = t.id
       WHERE (u.username = ? OR u.email = ?)
@@ -71,7 +71,7 @@ router.get('/session', authMiddleware, async (req, res) => {
     const [user] = await query(
       `SELECT u.id, u.tenant_id, u.username, u.email, u.full_name, u.role,
               u.is_active, u.is_owner, u.avatar_url,
-              t.name as tenant_name, t.slug as tenant_slug, t.type as tenant_type,
+              t.name as tenant_name, t.slug as tenant_slug, t.industry as tenant_type,
               t.status as tenant_status, t.logo_url as tenant_logo
        FROM users u
        LEFT JOIN tenants t ON u.tenant_id = t.id
@@ -107,8 +107,8 @@ router.post('/register-tenant', async (req, res) => {
     const hashed = await bcrypt.hash(password, 12);
 
     const tenantResult = await execute(
-      `INSERT INTO tenants (name, slug, type, status, trial_ends_at) VALUES (?, ?, ?, 'trial', DATE_ADD(NOW(), INTERVAL 14 DAY))`,
-      [tenant_name, slug, tenant_type || 'other']
+      `INSERT INTO tenants (name, slug, industry, status, trial_ends_at) VALUES (?, ?, ?, 'trial', DATE_ADD(NOW(), INTERVAL 14 DAY))`,
+      [tenant_name, slug, tenant_type || 'delivery']
     );
     const tenantId = tenantResult.insertId;
 
@@ -121,7 +121,7 @@ router.post('/register-tenant', async (req, res) => {
     );
 
     const [newUser] = await query(
-      `SELECT u.*, t.name as tenant_name, t.slug as tenant_slug, t.type as tenant_type
+      `SELECT u.*, t.name as tenant_name, t.slug as tenant_slug, t.industry as tenant_type
        FROM users u JOIN tenants t ON u.tenant_id = t.id WHERE u.id = ?`,
       [userResult.insertId]
     );
