@@ -1,0 +1,128 @@
+import express from 'express';
+import { query, execute } from '../lib/database.js';
+import { authMiddleware } from '../middleware/auth.js';
+
+const router = express.Router();
+router.use(authMiddleware);
+
+// GET /api/clients
+router.get('/', async (req, res) => {
+  try {
+    const { search, type, emirate, page = 1, limit = 50 } = req.query;
+    const offset = (page - 1) * limit;
+    let where = 'WHERE c.tenant_id = ?';
+    const params = [req.tenantId];
+
+    if (type) { where += ' AND c.client_category = ?'; params.push(type); }
+    if (emirate) { where += ' AND c.emirate = ?'; params.push(emirate); }
+    if (search) {
+      where += ' AND (c.full_name LIKE ? OR c.phone LIKE ? OR c.company_name LIKE ? OR c.email LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const [{ total }] = await query(`SELECT COUNT(*) as total FROM clients c ${where}`, params);
+    const clients = await query(
+      `SELECT c.*, z.name as zone_name,
+              COUNT(o.id) as total_orders,
+              SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) as delivered_orders
+       FROM clients c
+       LEFT JOIN zones z ON c.zone_id = z.id
+       LEFT JOIN orders o ON o.client_id = c.id
+       ${where} GROUP BY c.id ORDER BY c.full_name ASC LIMIT ? OFFSET ?`,
+      [...params, Number(limit), Number(offset)]
+    );
+    return res.json({ success: true, data: clients, total, page: Number(page), limit: Number(limit) });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch clients' });
+  }
+});
+
+// GET /api/clients/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const [client] = await query(
+      `SELECT c.*, z.name as zone_name FROM clients c
+       LEFT JOIN zones z ON c.zone_id = z.id
+       WHERE c.id = ? AND c.tenant_id = ?`,
+      [req.params.id, req.tenantId]
+    );
+    if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
+
+    const orders = await query(
+      `SELECT id, order_number, status, delivery_fee, total_amount, created_at
+       FROM orders WHERE client_id = ? ORDER BY created_at DESC LIMIT 20`,
+      [req.params.id]
+    );
+    return res.json({ success: true, data: { ...client, orders } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch client' });
+  }
+});
+
+// POST /api/clients
+router.post('/', async (req, res) => {
+  try {
+    const {
+      full_name, company_name, email, phone, phone_alt, type = 'individual',
+      client_category = 'other', address_line1, address_line2, area, city,
+      emirate = 'Dubai', zone_id, latitude, longitude, credit_limit, notes
+    } = req.body;
+    if (!full_name || !phone) {
+      return res.status(400).json({ success: false, message: 'Name and phone required' });
+    }
+    const result = await execute(
+      `INSERT INTO clients (tenant_id, full_name, company_name, email, phone, phone_alt, type,
+        client_category, address_line1, address_line2, area, city, emirate, zone_id,
+        latitude, longitude, credit_limit, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, full_name, company_name || null, email || null, phone, phone_alt || null,
+       type, client_category, address_line1 || null, address_line2 || null, area || null,
+       city || null, emirate, zone_id || null, latitude || null, longitude || null,
+       credit_limit || 0, notes || null]
+    );
+    const [client] = await query('SELECT * FROM clients WHERE id = ?', [result.insertId]);
+    return res.status(201).json({ success: true, data: client });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to create client' });
+  }
+});
+
+// PUT /api/clients/:id
+router.put('/:id', async (req, res) => {
+  try {
+    const {
+      full_name, company_name, email, phone, phone_alt, type, client_category,
+      address_line1, address_line2, area, city, emirate, zone_id,
+      latitude, longitude, credit_limit, notes, is_active
+    } = req.body;
+    await execute(
+      `UPDATE clients SET full_name=?, company_name=?, email=?, phone=?, phone_alt=?, type=?,
+       client_category=?, address_line1=?, address_line2=?, area=?, city=?, emirate=?, zone_id=?,
+       latitude=?, longitude=?, credit_limit=?, notes=?, is_active=?
+       WHERE id = ? AND tenant_id = ?`,
+      [full_name, company_name || null, email || null, phone, phone_alt || null,
+       type || 'individual', client_category || 'other', address_line1 || null,
+       address_line2 || null, area || null, city || null, emirate || 'Dubai',
+       zone_id || null, latitude || null, longitude || null, credit_limit || 0,
+       notes || null, is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
+    );
+    const [client] = await query('SELECT * FROM clients WHERE id = ?', [req.params.id]);
+    return res.json({ success: true, data: client });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update client' });
+  }
+});
+
+// DELETE /api/clients/:id
+router.delete('/:id', async (req, res) => {
+  try {
+    await execute('UPDATE clients SET is_active = FALSE WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]);
+    return res.json({ success: true, message: 'Client deactivated' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to deactivate client' });
+  }
+});
+
+export default router;

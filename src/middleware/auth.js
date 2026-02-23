@@ -49,7 +49,7 @@ export async function authMiddleware(req, res, next) {
     
     // Load fresh user data from database
     const [user] = await query(
-      'SELECT id, tenant_id, username, email, full_name, role, permissions, is_active, is_owner FROM staff WHERE id = ?',
+      'SELECT id, tenant_id, username, email, full_name, role, is_active, is_owner FROM users WHERE id = ?',
       [decoded.id]
     );
     

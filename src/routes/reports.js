@@ -4,88 +4,103 @@ import { authMiddleware } from '../middleware/auth.js';
 
 const router = express.Router();
 
+// GET /api/reports — delivery platform reports
 router.get('/', authMiddleware, async (req, res) => {
   try {
-    const { type = 'overview', period = '30' } = req.query;
+    const { type = 'overview', period = '30', date_from, date_to } = req.query;
     const days = parseInt(period);
-    
+    const tenantId = req.tenantId;
+    const dateFilter = date_from && date_to
+      ? `DATE(created_at) BETWEEN '${date_from}' AND '${date_to}'`
+      : `created_at >= DATE_SUB(NOW(), INTERVAL ${days} DAY)`;
+
     let data = {};
-    
-    if (type === 'overview' || type === 'all') {
-      // Lead stats
-      const [leadsTotal] = await query('SELECT COUNT(*) as count FROM leads');
-      const [leadsNew] = await query(`SELECT COUNT(*) as count FROM leads WHERE created_at >= DATE_SUB(NOW(), INTERVAL ${days} DAY)`);
-      const [leadsConverted] = await query(`SELECT COUNT(*) as count FROM leads WHERE status = 'converted' AND created_at >= DATE_SUB(NOW(), INTERVAL ${days} DAY)`);
-      
-      // Deal stats  
-      const [dealsTotal] = await query('SELECT COUNT(*) as count FROM deals');
-      const [dealsWon] = await query(`SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as value FROM deals WHERE status = 'won' AND created_at >= DATE_SUB(NOW(), INTERVAL ${days} DAY)`);
-      const [pipelineValue] = await query(`SELECT COALESCE(SUM(amount), 0) as value FROM deals WHERE status = 'open'`);
-      
-      // Activity stats
-      const [activitiesCompleted] = await query(`SELECT COUNT(*) as count FROM activities WHERE status = 'completed' AND created_at >= DATE_SUB(NOW(), INTERVAL ${days} DAY)`);
-      const [activitiesOverdue] = await query(`SELECT COUNT(*) as count FROM activities WHERE due_date < CURDATE() AND status NOT IN ('completed', 'cancelled')`);
-      
-      data.overview = {
-        leads: { total: leadsTotal?.count || 0, new: leadsNew?.count || 0, converted: leadsConverted?.count || 0 },
-        deals: { total: dealsTotal?.count || 0, won: dealsWon?.count || 0, wonValue: parseFloat(dealsWon?.value) || 0, pipelineValue: parseFloat(pipelineValue?.value) || 0 },
-        activities: { completed: activitiesCompleted?.count || 0, overdue: activitiesOverdue?.count || 0 }
-      };
-    }
-    
-    if (type === 'sales' || type === 'all') {
-      // Sales by month
-      const salesByMonth = await query(`
-        SELECT DATE_FORMAT(created_at, '%Y-%m') as month, COUNT(*) as deals, COALESCE(SUM(amount), 0) as revenue
-        FROM deals WHERE status = 'won' AND created_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
-        GROUP BY month ORDER BY month
-      `);
-      
-      // Sales by stage
-      const salesByStage = await query(`
-        SELECT ps.name, ps.color, COUNT(d.id) as count, COALESCE(SUM(d.amount), 0) as value
-        FROM pipeline_stages ps LEFT JOIN deals d ON d.stage_id = ps.id
-        GROUP BY ps.id, ps.name, ps.color ORDER BY ps.sort_order
-      `);
-      
-      data.sales = { byMonth: salesByMonth, byStage: salesByStage };
-    }
-    
-    if (type === 'leads' || type === 'all') {
-      // Leads by source
-      const leadsBySource = await query(`
-        SELECT COALESCE(source, 'Unknown') as source, COUNT(*) as count
-        FROM leads GROUP BY source ORDER BY count DESC
-      `);
-      
-      // Leads by status
-      const leadsByStatus = await query(`
-        SELECT status, COUNT(*) as count FROM leads GROUP BY status
-      `);
-      
-      data.leads = { bySource: leadsBySource, byStatus: leadsByStatus };
-    }
-    
-    if (type === 'performance' || type === 'all') {
-      // Top performers
-      const topPerformers = await query(`
-        SELECT s.full_name, s.id, 
-          (SELECT COUNT(*) FROM deals WHERE owner_id = s.id AND status = 'won') as deals_won,
-          (SELECT COALESCE(SUM(amount), 0) FROM deals WHERE owner_id = s.id AND status = 'won') as revenue
-        FROM staff s WHERE s.is_active = 1
-        ORDER BY revenue DESC LIMIT 10
-      `);
-      
-      data.performance = { topPerformers };
-    }
-    
-    res.json({ success: true, data });
+
+    // Overview stats
+    const [totalOrders] = await query(`SELECT COUNT(*) as count FROM orders WHERE tenant_id = ? AND ${dateFilter}`, [tenantId]);
+    const [deliveredOrders] = await query(`SELECT COUNT(*) as count FROM orders WHERE tenant_id = ? AND status = 'delivered' AND ${dateFilter}`, [tenantId]);
+    const [failedOrders] = await query(`SELECT COUNT(*) as count FROM orders WHERE tenant_id = ? AND status = 'failed' AND ${dateFilter}`, [tenantId]);
+    const [totalRevenue] = await query(`SELECT COALESCE(SUM(delivery_fee - discount), 0) as total FROM orders WHERE tenant_id = ? AND status = 'delivered' AND ${dateFilter}`, [tenantId]);
+    const [codCollected] = await query(`SELECT COALESCE(SUM(cod_amount), 0) as total FROM orders WHERE tenant_id = ? AND payment_method = 'cod' AND status = 'delivered' AND ${dateFilter}`, [tenantId]);
+
+    data.overview = {
+      total_orders: totalOrders.count || 0,
+      delivered: deliveredOrders.count || 0,
+      failed: failedOrders.count || 0,
+      success_rate: totalOrders.count > 0 ? ((deliveredOrders.count / totalOrders.count) * 100).toFixed(1) : 0,
+      total_revenue: parseFloat(totalRevenue.total) || 0,
+      cod_collected: parseFloat(codCollected.total) || 0,
+    };
+
+    // Delivery volume by day
+    const volumeByDay = await query(
+      `SELECT DATE(created_at) as date, COUNT(*) as total,
+              SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
+       FROM orders WHERE tenant_id = ? AND ${dateFilter}
+       GROUP BY DATE(created_at) ORDER BY date`,
+      [tenantId]
+    );
+    data.volume_by_day = volumeByDay;
+
+    // Orders by zone
+    const byZone = await query(
+      `SELECT z.name as zone, COUNT(o.id) as orders,
+              SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) as delivered,
+              COALESCE(SUM(o.delivery_fee - o.discount), 0) as revenue
+       FROM orders o JOIN zones z ON o.zone_id = z.id
+       WHERE o.tenant_id = ? AND ${dateFilter.replace('created_at', 'o.created_at')}
+       GROUP BY z.id ORDER BY orders DESC`,
+      [tenantId]
+    );
+    data.by_zone = byZone;
+
+    // Orders by emirate
+    const byEmirate = await query(
+      `SELECT recipient_emirate as emirate, COUNT(*) as orders,
+              SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered
+       FROM orders WHERE tenant_id = ? AND ${dateFilter}
+       GROUP BY recipient_emirate ORDER BY orders DESC`,
+      [tenantId]
+    );
+    data.by_emirate = byEmirate;
+
+    // Driver performance
+    const driverPerformance = await query(
+      `SELECT d.full_name, d.vehicle_type,
+              COUNT(o.id) as total_assigned,
+              SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) as delivered,
+              SUM(CASE WHEN o.status = 'failed' THEN 1 ELSE 0 END) as failed,
+              COALESCE(SUM(o.delivery_fee - o.discount), 0) as revenue,
+              d.rating
+       FROM orders o JOIN drivers d ON o.driver_id = d.id
+       WHERE o.tenant_id = ? AND ${dateFilter.replace('created_at', 'o.created_at')}
+       GROUP BY d.id ORDER BY delivered DESC LIMIT 20`,
+      [tenantId]
+    );
+    data.driver_performance = driverPerformance;
+
+    // Orders by type
+    const byType = await query(
+      `SELECT order_type, COUNT(*) as count FROM orders WHERE tenant_id = ? AND ${dateFilter} GROUP BY order_type`,
+      [tenantId]
+    );
+    data.by_order_type = byType;
+
+    // Orders by payment method
+    const byPayment = await query(
+      `SELECT payment_method, COUNT(*) as count, COALESCE(SUM(delivery_fee), 0) as revenue
+       FROM orders WHERE tenant_id = ? AND status = 'delivered' AND ${dateFilter}
+       GROUP BY payment_method`,
+      [tenantId]
+    );
+    data.by_payment_method = byPayment;
+
+    return res.json({ success: true, data });
   } catch (error) {
     console.error('Reports error:', error);
-    res.status(500).json({ success: false, message: 'Failed to generate report' });
+    return res.status(500).json({ success: false, message: 'Failed to generate report' });
   }
 });
 
 export default router;
-
-

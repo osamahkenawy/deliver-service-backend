@@ -1,0 +1,210 @@
+import express from 'express';
+import { query, execute } from '../lib/database.js';
+import { authMiddleware } from '../middleware/auth.js';
+import crypto from 'crypto';
+
+const router = express.Router();
+router.use(authMiddleware);
+
+function genOrderNumber() {
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+  const rand = Math.floor(Math.random() * 9000) + 1000;
+  return `TRS-${stamp}-${rand}`;
+}
+
+// GET /api/orders
+router.get('/', async (req, res) => {
+  try {
+    const { status, driver_id, client_id, zone_id, date_from, date_to,
+            order_type, payment_method, search, page = 1, limit = 50 } = req.query;
+    const offset = (page - 1) * limit;
+
+    let where = 'WHERE o.tenant_id = ?';
+    const params = [req.tenantId];
+
+    if (status) { where += ' AND o.status = ?'; params.push(status); }
+    if (driver_id) { where += ' AND o.driver_id = ?'; params.push(driver_id); }
+    if (client_id) { where += ' AND o.client_id = ?'; params.push(client_id); }
+    if (zone_id) { where += ' AND o.zone_id = ?'; params.push(zone_id); }
+    if (order_type) { where += ' AND o.order_type = ?'; params.push(order_type); }
+    if (payment_method) { where += ' AND o.payment_method = ?'; params.push(payment_method); }
+    if (date_from) { where += ' AND DATE(o.created_at) >= ?'; params.push(date_from); }
+    if (date_to) { where += ' AND DATE(o.created_at) <= ?'; params.push(date_to); }
+    if (search) {
+      where += ' AND (o.order_number LIKE ? OR o.recipient_name LIKE ? OR o.recipient_phone LIKE ? OR o.tracking_token LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const [{ total }] = await query(`SELECT COUNT(*) as total FROM orders o ${where}`, params);
+    const orders = await query(
+      `SELECT o.*, d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type,
+              c.full_name as client_name, z.name as zone_name
+       FROM orders o
+       LEFT JOIN drivers d ON o.driver_id = d.id
+       LEFT JOIN clients c ON o.client_id = c.id
+       LEFT JOIN zones z ON o.zone_id = z.id
+       ${where} ORDER BY o.created_at DESC LIMIT ? OFFSET ?`,
+      [...params, Number(limit), Number(offset)]
+    );
+    return res.json({ success: true, data: orders, total, page: Number(page), limit: Number(limit) });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch orders' });
+  }
+});
+
+// GET /api/orders/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const [order] = await query(
+      `SELECT o.*, d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.vehicle_plate,
+              c.full_name as client_name, c.phone as client_phone, c.company_name,
+              z.name as zone_name
+       FROM orders o
+       LEFT JOIN drivers d ON o.driver_id = d.id
+       LEFT JOIN clients c ON o.client_id = c.id
+       LEFT JOIN zones z ON o.zone_id = z.id
+       WHERE o.id = ? AND o.tenant_id = ?`,
+      [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const items = await query('SELECT * FROM order_items WHERE order_id = ?', [req.params.id]);
+    const statusLogs = await query(
+      `SELECT sl.*, u.full_name as changed_by_name
+       FROM order_status_logs sl
+       LEFT JOIN users u ON sl.changed_by = u.id
+       WHERE sl.order_id = ? ORDER BY sl.created_at ASC`,
+      [req.params.id]
+    );
+    return res.json({ success: true, data: { ...order, items, status_logs: statusLogs } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch order' });
+  }
+});
+
+// POST /api/orders
+router.post('/', async (req, res) => {
+  try {
+    const {
+      client_id, zone_id, order_type = 'standard', category = 'parcel',
+      sender_name, sender_phone, sender_address, sender_lat, sender_lng,
+      recipient_name, recipient_phone, recipient_address, recipient_area,
+      recipient_emirate = 'Dubai', recipient_lat, recipient_lng,
+      weight_kg, dimensions, description, special_instructions, scheduled_at,
+      payment_method = 'cod', cod_amount = 0, delivery_fee = 0,
+      discount = 0, items = []
+    } = req.body;
+
+    if (!recipient_name || !recipient_phone || !recipient_address) {
+      return res.status(400).json({ success: false, message: 'Recipient name, phone and address required' });
+    }
+
+    const order_number = genOrderNumber();
+    const tracking_token = crypto.randomBytes(6).toString('hex').toUpperCase();
+    const total_amount = parseFloat(delivery_fee) - parseFloat(discount);
+
+    const result = await execute(
+      `INSERT INTO orders (tenant_id, order_number, client_id, zone_id, order_type, category,
+        sender_name, sender_phone, sender_address, sender_lat, sender_lng,
+        recipient_name, recipient_phone, recipient_address, recipient_area, recipient_emirate,
+        recipient_lat, recipient_lng, weight_kg, dimensions, description, special_instructions,
+        scheduled_at, payment_method, cod_amount, delivery_fee, discount, total_amount,
+        status, tracking_token)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      [req.tenantId, order_number, client_id || null, zone_id || null, order_type, category,
+       sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
+       recipient_name, recipient_phone, recipient_address, recipient_area || null, recipient_emirate,
+       recipient_lat || null, recipient_lng || null, weight_kg || null, dimensions || null,
+       description || null, special_instructions || null, scheduled_at || null,
+       payment_method, cod_amount, delivery_fee, discount, total_amount, tracking_token]
+    );
+    const orderId = result.insertId;
+
+    // Insert items
+    for (const item of items) {
+      await execute(
+        'INSERT INTO order_items (order_id, name, quantity, weight_kg, unit_price, notes) VALUES (?, ?, ?, ?, ?, ?)',
+        [orderId, item.name, item.quantity || 1, item.weight_kg || null, item.unit_price || 0, item.notes || null]
+      );
+    }
+
+    // Insert initial status log
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
+      [orderId, 'pending', req.user.id, 'Order created']
+    );
+
+    const [order] = await query('SELECT * FROM orders WHERE id = ?', [orderId]);
+    return res.status(201).json({ success: true, data: order });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to create order' });
+  }
+});
+
+// PATCH /api/orders/:id/status — update order status
+router.patch('/:id/status', async (req, res) => {
+  try {
+    const { status, note, lat, lng } = req.body;
+    const validStatuses = ['pending','confirmed','assigned','picked_up','in_transit','delivered','failed','returned','cancelled'];
+    if (!validStatuses.includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid status' });
+    }
+    const [order] = await query('SELECT * FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const timestamps = {};
+    if (status === 'picked_up') timestamps.picked_up_at = new Date();
+    if (status === 'delivered') timestamps.delivered_at = new Date();
+    if (status === 'failed') timestamps.failed_at = new Date();
+
+    const setClause = ['status = ?', ...Object.keys(timestamps).map(k => `${k} = ?`)].join(', ');
+    const setValues = [status, ...Object.values(timestamps), req.params.id, req.tenantId];
+
+    await execute(`UPDATE orders SET ${setClause} WHERE id = ? AND tenant_id = ?`, setValues);
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.params.id, status, req.user.id, note || null, lat || null, lng || null]
+    );
+
+    // If delivered, increment driver total
+    if (status === 'delivered' && order.driver_id) {
+      await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
+    }
+
+    return res.json({ success: true, message: `Order ${status}` });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update status' });
+  }
+});
+
+// PUT /api/orders/:id
+router.put('/:id', async (req, res) => {
+  try {
+    const {
+      zone_id, order_type, category, recipient_name, recipient_phone, recipient_address,
+      recipient_area, recipient_emirate, weight_kg, description, special_instructions,
+      payment_method, cod_amount, delivery_fee, discount, scheduled_at
+    } = req.body;
+    const total_amount = parseFloat(delivery_fee || 0) - parseFloat(discount || 0);
+    await execute(
+      `UPDATE orders SET zone_id=?, order_type=?, category=?, recipient_name=?, recipient_phone=?,
+       recipient_address=?, recipient_area=?, recipient_emirate=?, weight_kg=?, description=?,
+       special_instructions=?, payment_method=?, cod_amount=?, delivery_fee=?, discount=?,
+       total_amount=?, scheduled_at=? WHERE id = ? AND tenant_id = ?`,
+      [zone_id || null, order_type || 'standard', category || 'parcel', recipient_name, recipient_phone,
+       recipient_address, recipient_area || null, recipient_emirate || 'Dubai', weight_kg || null,
+       description || null, special_instructions || null, payment_method || 'cod',
+       cod_amount || 0, delivery_fee || 0, discount || 0, total_amount, scheduled_at || null,
+       req.params.id, req.tenantId]
+    );
+    const [order] = await query('SELECT * FROM orders WHERE id = ?', [req.params.id]);
+    return res.json({ success: true, data: order });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update order' });
+  }
+});
+
+export default router;

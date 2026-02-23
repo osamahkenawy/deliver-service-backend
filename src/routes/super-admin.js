@@ -101,7 +101,10 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
     `);
 
     const userStats = await query(`
-      SELECT COUNT(*) as total_users FROM staff WHERE is_active = 1
+      SELECT COUNT(*) as total_users FROM users WHERE is_active = 1
+    `);
+    const orderStats = await query(`
+      SELECT COUNT(*) as total_orders FROM orders
     `);
 
     const recentTenants = await query(`
@@ -114,7 +117,8 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
     res.json({
       stats: {
         ...(tenantStats[0] || {}),
-        total_users: userStats[0]?.total_users || 0
+        total_users: userStats[0]?.total_users || 0,
+        total_orders: orderStats[0]?.total_orders || 0
       },
       recentTenants: recentTenants || []
     });
@@ -132,7 +136,7 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
 
     let sql = `
       SELECT t.*, 
-        (SELECT COUNT(*) FROM staff WHERE tenant_id = t.id) as user_count
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count
       FROM tenants t
       WHERE 1=1
     `;
@@ -173,8 +177,8 @@ router.get('/tenants/:id', verifySuperAdmin, async (req, res) => {
   try {
     const tenants = await query(
       `SELECT t.*, 
-        (SELECT COUNT(*) FROM staff WHERE tenant_id = t.id) as user_count,
-        (SELECT COUNT(*) FROM staff WHERE tenant_id = t.id AND is_active = 1) as active_users
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count,
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id AND is_active = 1) as active_users
       FROM tenants t WHERE t.id = ?`,
       [req.params.id]
     );
@@ -184,7 +188,7 @@ router.get('/tenants/:id', verifySuperAdmin, async (req, res) => {
     }
 
     const users = await query(
-      'SELECT id, username, email, full_name, role, is_active, last_login, created_at FROM staff WHERE tenant_id = ?',
+      'SELECT id, username, email, full_name, role, is_active, last_login, created_at FROM users WHERE tenant_id = ?',
       [req.params.id]
     );
 
@@ -240,7 +244,7 @@ router.post('/tenants/:id/toggle-status', verifySuperAdmin, async (req, res) => 
 
     // If suspending, also deactivate all users
     if (status === 'suspended') {
-      await execute('UPDATE staff SET is_active = 0 WHERE tenant_id = ?', [req.params.id]);
+      await execute('UPDATE users SET is_active = 0 WHERE tenant_id = ?', [req.params.id]);
     }
 
     res.json({ success: true, message: `Tenant ${status === 'active' ? 'activated' : 'suspended'}` });
@@ -284,28 +288,20 @@ router.post('/tenants/:id/modules', verifySuperAdmin, async (req, res) => {
 // Get available modules list
 router.get('/modules', verifySuperAdmin, (req, res) => {
   const modules = [
-    { id: 'accounts', name: 'Accounts', nameAr: 'الحسابات', category: 'CRM' },
-    { id: 'contacts', name: 'Contacts', nameAr: 'جهات الاتصال', category: 'CRM' },
-    { id: 'leads', name: 'Leads', nameAr: 'العملاء المحتملين', category: 'CRM' },
-    { id: 'deals', name: 'Deals', nameAr: 'الصفقات', category: 'CRM' },
-    { id: 'pipelines', name: 'Pipelines', nameAr: 'خطوط الأنابيب', category: 'CRM' },
-    { id: 'activities', name: 'Activities', nameAr: 'الأنشطة', category: 'CRM' },
-    { id: 'calendar', name: 'Calendar', nameAr: 'التقويم', category: 'CRM' },
-    { id: 'notes', name: 'Notes', nameAr: 'الملاحظات', category: 'CRM' },
-    { id: 'tags', name: 'Tags', nameAr: 'العلامات', category: 'CRM' },
-    { id: 'products', name: 'Products', nameAr: 'المنتجات', category: 'Sales' },
-    { id: 'quotes', name: 'Quotes', nameAr: 'عروض الأسعار', category: 'Sales' },
-    { id: 'documents', name: 'Documents', nameAr: 'المستندات', category: 'Sales' },
-    { id: 'campaigns', name: 'Campaigns', nameAr: 'الحملات', category: 'Marketing' },
-    { id: 'audiences', name: 'Audiences', nameAr: 'الجماهير', category: 'Marketing' },
-    { id: 'email_templates', name: 'Email Templates', nameAr: 'قوالب البريد', category: 'Marketing' },
-    { id: 'integrations', name: 'Integrations', nameAr: 'التكاملات', category: 'Marketing' },
-    { id: 'inbox', name: 'Inbox', nameAr: 'صندوق الوارد', category: 'Communication' },
-    { id: 'branches', name: 'Branches', nameAr: 'الفروع', category: 'Settings' },
-    { id: 'custom_fields', name: 'Custom Fields', nameAr: 'الحقول المخصصة', category: 'Settings' },
-    { id: 'workflows', name: 'Workflows', nameAr: 'سير العمل', category: 'Settings' },
-    { id: 'reports', name: 'Reports', nameAr: 'التقارير', category: 'Analytics' },
-    { id: 'audit_logs', name: 'Audit Logs', nameAr: 'سجلات التدقيق', category: 'Settings' }
+    { id: 'dashboard',      name: 'Dashboard',      nameAr: 'لوحة التحكم',     category: 'Core' },
+    { id: 'orders',         name: 'Orders',          nameAr: 'الطلبات',          category: 'Operations' },
+    { id: 'drivers',        name: 'Drivers',         nameAr: 'السائقين',         category: 'Operations' },
+    { id: 'dispatch',       name: 'Dispatch',        nameAr: 'الإرسال',          category: 'Operations' },
+    { id: 'clients',        name: 'Clients',         nameAr: 'العملاء',          category: 'Operations' },
+    { id: 'zones',          name: 'Zones',           nameAr: 'المناطق',          category: 'Configuration' },
+    { id: 'pricing',        name: 'Pricing',         nameAr: 'التسعير',          category: 'Configuration' },
+    { id: 'tracking',       name: 'Tracking',        nameAr: 'التتبع',           category: 'Operations' },
+    { id: 'notifications',  name: 'Notifications',   nameAr: 'الإشعارات',        category: 'Communication' },
+    { id: 'wallet',         name: 'Wallet',          nameAr: 'المحفظة',          category: 'Finance' },
+    { id: 'invoices',       name: 'Invoices',        nameAr: 'الفواتير',         category: 'Finance' },
+    { id: 'reports',        name: 'Reports',         nameAr: 'التقارير',         category: 'Analytics' },
+    { id: 'settings',       name: 'Settings',        nameAr: 'الإعدادات',        category: 'Configuration' },
+    { id: 'integrations',   name: 'API Keys',        nameAr: 'مفاتيح API',       category: 'Configuration' }
   ];
 
   res.json(modules);
@@ -318,12 +314,12 @@ router.get('/tenants/:id/usage', verifySuperAdmin, async (req, res) => {
 
     const stats = await query(`
       SELECT 
-        (SELECT COUNT(*) FROM accounts WHERE tenant_id = ?) as accounts,
-        (SELECT COUNT(*) FROM contacts WHERE tenant_id = ?) as contacts,
-        (SELECT COUNT(*) FROM leads WHERE tenant_id = ?) as leads,
-        (SELECT COUNT(*) FROM deals WHERE tenant_id = ?) as deals,
-        (SELECT COUNT(*) FROM activities WHERE tenant_id = ?) as activities,
-        (SELECT COUNT(*) FROM staff WHERE tenant_id = ?) as users
+        (SELECT COUNT(*) FROM orders WHERE tenant_id = ?) as orders,
+        (SELECT COUNT(*) FROM orders WHERE tenant_id = ? AND status = 'delivered') as delivered_orders,
+        (SELECT COUNT(*) FROM drivers WHERE tenant_id = ?) as drivers,
+        (SELECT COUNT(*) FROM clients WHERE tenant_id = ?) as clients,
+        (SELECT COUNT(*) FROM zones WHERE tenant_id = ?) as zones,
+        (SELECT COUNT(*) FROM users WHERE tenant_id = ?) as users
     `, [tenantId, tenantId, tenantId, tenantId, tenantId, tenantId]);
 
     res.json(stats[0] || {});
@@ -337,7 +333,7 @@ router.get('/tenants/:id/usage', verifySuperAdmin, async (req, res) => {
 router.post('/tenants/:id/impersonate', verifySuperAdmin, async (req, res) => {
   try {
     const admins = await query(
-      "SELECT * FROM staff WHERE tenant_id = ? AND role = 'admin' AND is_active = 1 LIMIT 1",
+      "SELECT * FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1 LIMIT 1",
       [req.params.id]
     );
 

@@ -1,27 +1,27 @@
 // Configuration - Copy to .env for production
 export const config = {
-  port: process.env.PORT || 4000,
+  port: process.env.PORT || 4001,
   nodeEnv: process.env.NODE_ENV || 'development',
   env: process.env.NODE_ENV || 'development',
-  
+
   // Database
   db: {
     host: process.env.DB_HOST || '127.0.0.1',
     port: parseInt(process.env.DB_PORT || '3306'),
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || 'RootPassword123!',
-    database: process.env.DB_NAME || 'trasealla_crm',
+    database: process.env.DB_NAME || 'trasealla_delivery',
   },
-  
+
   // JWT
   jwt: {
-    secret: process.env.JWT_SECRET || 'trasealla_crm_secret_key_2024',
+    secret: process.env.JWT_SECRET || 'trasealla_delivery_secret_2026',
     expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   },
-  
+
   // CORS
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
-  
+
   // Email
   smtp: {
     host: process.env.SMTP_HOST || 'smtp.gmail.com',
@@ -29,11 +29,18 @@ export const config = {
     user: process.env.SMTP_USER || '',
     pass: process.env.SMTP_PASS || '',
   },
-  
-  // OpenAI (for AI Chatbot)
-  openai: {
-    apiKey: process.env.OPENAI_API_KEY || '',
-    model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
-  }
+
+  // WhatsApp / SMS (Twilio)
+  twilio: {
+    accountSid: process.env.TWILIO_ACCOUNT_SID || '',
+    authToken: process.env.TWILIO_AUTH_TOKEN || '',
+    whatsappFrom: process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+14155238886',
+    smsFrom: process.env.TWILIO_SMS_FROM || '',
+  },
+
+  // Google Maps
+  googleMaps: {
+    apiKey: process.env.GOOGLE_MAPS_API_KEY || '',
+  },
 };
 

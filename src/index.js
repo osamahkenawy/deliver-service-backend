@@ -5,40 +5,27 @@ import cookieParser from 'cookie-parser';
 import { config } from './config.js';
 import { initDatabase } from './lib/database.js';
 
-// Import middleware
+// Middleware
 import { tenantMiddleware } from './middleware/tenant.js';
 
-// Import routes
+// Routes
 import authRoutes from './routes/auth.js';
 import tenantsRoutes from './routes/tenants.js';
-import staffRoutes from './routes/staff.js';
-import accountsRoutes from './routes/accounts.js';
-import contactsRoutes from './routes/contacts.js';
-import leadsRoutes from './routes/leads.js';
-import dealsRoutes from './routes/deals.js';
-import activitiesRoutes from './routes/activities.js';
-import pipelinesRoutes from './routes/pipelines.js';
-import statsRoutes from './routes/stats.js';
-import notesRoutes from './routes/notes.js';
-import tagsRoutes from './routes/tags.js';
-import reportsRoutes from './routes/reports.js';
-import productsRoutes from './routes/products.js';
-import quotesRoutes from './routes/quotes.js';
-import branchesRoutes from './routes/branches.js';
-import customFieldsRoutes from './routes/custom-fields.js';
-import workflowsRoutes from './routes/workflows.js';
-import campaignsRoutes from './routes/campaigns.js';
-import documentsRoutes from './routes/documents.js';
-import auditLogsRoutes from './routes/audit-logs.js';
-import emailTemplatesRoutes from './routes/email-templates.js';
-import inboxRoutes from './routes/inbox.js';
-import audiencesRoutes from './routes/audiences.js';
-import integrationsRoutes from './routes/integrations.js';
-import aiChatRoutes from './routes/ai-chat.js';
 import superAdminRoutes from './routes/super-admin.js';
-import appointmentsRoutes from './routes/appointments.js';
-import loyaltyRoutes from './routes/loyalty.js';
-import staffScheduleRoutes from './routes/staff-schedule.js';
+import driversRoutes from './routes/drivers.js';
+import clientsRoutes from './routes/clients.js';
+import ordersRoutes from './routes/orders.js';
+import zonesRoutes from './routes/zones.js';
+import pricingRoutes from './routes/pricing.js';
+import trackingRoutes from './routes/tracking.js';
+import dispatchRoutes from './routes/dispatch.js';
+import notificationsRoutes from './routes/notifications.js';
+import walletRoutes from './routes/wallet.js';
+import invoicesRoutes from './routes/invoices.js';
+import reportsRoutes from './routes/reports.js';
+import integrationsRoutes from './routes/integrations.js';
+import settingsRoutes from './routes/settings.js';
+import statsRoutes from './routes/stats.js';
 
 const app = express();
 
@@ -64,93 +51,66 @@ app.use(cors({
 app.use(express.json());
 app.use(cookieParser());
 
-// Health check (no auth required)
-app.get('/api/health', (req, res) => {
-  res.json({ 
-    success: true, 
-    message: 'Trasealla CRM API is running', 
+// ── Health ────────────────────────────────────────────────────
+app.get('/api/health', (_req, res) => {
+  res.json({
+    success: true,
+    message: 'Trasealla Delivery API is running',
     version: '1.0.0',
     environment: config.env,
-    timestamp: new Date().toISOString()
+    timestamp: new Date().toISOString(),
   });
 });
 
-// Public routes (no tenant context required)
+// ── Public routes (no tenant needed) ─────────────────────────
 app.use('/api/auth', authRoutes);
 app.use('/api/tenants', tenantsRoutes);
-
-// Super Admin routes (Trasealla platform management)
+app.use('/api/tracking', trackingRoutes);
 app.use('/api/super-admin', superAdminRoutes);
 
-// Apply tenant middleware to all other routes
+// ── Tenant-scoped routes ──────────────────────────────────────
 app.use(tenantMiddleware);
 
-// CRM Core routes (require tenant context)
-app.use('/api/staff', staffRoutes);
-app.use('/api/accounts', accountsRoutes);
-app.use('/api/contacts', contactsRoutes);
-app.use('/api/leads', leadsRoutes);
-app.use('/api/deals', dealsRoutes);
-app.use('/api/activities', activitiesRoutes);
-app.use('/api/pipelines', pipelinesRoutes);
-app.use('/api/stats', statsRoutes);
-app.use('/api/notes', notesRoutes);
-app.use('/api/tags', tagsRoutes);
+app.use('/api/drivers', driversRoutes);
+app.use('/api/clients', clientsRoutes);
+app.use('/api/orders', ordersRoutes);
+app.use('/api/zones', zonesRoutes);
+app.use('/api/pricing', pricingRoutes);
+app.use('/api/dispatch', dispatchRoutes);
+app.use('/api/notifications', notificationsRoutes);
+app.use('/api/wallet', walletRoutes);
+app.use('/api/invoices', invoicesRoutes);
 app.use('/api/reports', reportsRoutes);
-app.use('/api/products', productsRoutes);
-app.use('/api/quotes', quotesRoutes);
-app.use('/api/branches', branchesRoutes);
-app.use('/api/custom-fields', customFieldsRoutes);
-app.use('/api/workflows', workflowsRoutes);
-app.use('/api/campaigns', campaignsRoutes);
-app.use('/api/documents', documentsRoutes);
-app.use('/api/audit-logs', auditLogsRoutes);
-app.use('/api/email-templates', emailTemplatesRoutes);
-app.use('/api/inbox', inboxRoutes);
-app.use('/api/audiences', audiencesRoutes);
 app.use('/api/integrations', integrationsRoutes);
-app.use('/api/ai', aiChatRoutes);
-app.use('/api/appointments', appointmentsRoutes);
-app.use('/api/loyalty', loyaltyRoutes);
-app.use('/api/staff-schedule', staffScheduleRoutes);
+app.use('/api/settings', settingsRoutes);
+app.use('/api/stats', statsRoutes);
 
-// 404 handler
-app.use((req, res) => {
+// ── 404 / Error ───────────────────────────────────────────────
+app.use((_req, res) => {
   res.status(404).json({ success: false, message: 'Endpoint not found' });
 });
 
-// Error handler
-app.use((err, req, res, next) => {
-  console.error('Error:', err);
+app.use((err, _req, res, _next) => {
+  console.error('Server error:', err);
   res.status(500).json({ success: false, message: 'Internal server error' });
 });
 
-// Start server
+// ── Start ─────────────────────────────────────────────────────
 async function start() {
   try {
     await initDatabase();
-    
     app.listen(config.port, () => {
       console.log(`
-╔════════════════════════════════════════════════════════════════╗
-║               TRASEALLA CRM BACKEND SERVER                     ║
-╠════════════════════════════════════════════════════════════════╣
-║  🚀 Server:    http://localhost:${config.port}                        ║
-║  📊 Health:    http://localhost:${config.port}/api/health             ║
-║  🏢 Tenants:   http://localhost:${config.port}/api/tenants            ║
-╠════════════════════════════════════════════════════════════════╣
-║  🔑 SUPER ADMIN (Trasealla Platform Management):               ║
-║  👤 Username:  trasealla_admin                                 ║
-║  📧 Email:     admin@trasealla.com                             ║
-║  🔐 Password:  Trasealla@2025!                                 ║
-║  🌐 Portal:    http://localhost:5173/super-admin               ║
-╠════════════════════════════════════════════════════════════════╣
-║  DEMO TENANT LOGIN:                                            ║
-║  👤 Username:  admin                                           ║
-║  🔐 Password:  Trasealla123                                    ║
-║  👤 Username:  demo                                            ║
-║  🔐 Password:  demo123                                         ║
-╚════════════════════════════════════════════════════════════════╝
+╔══════════════════════════════════════════════════════════════╗
+║        TRASEALLA DELIVERY PLATFORM — BACKEND                 ║
+╠══════════════════════════════════════════════════════════════╣
+║  🚀 Server:  http://localhost:${config.port}                       ║
+║  📊 Health:  http://localhost:${config.port}/api/health            ║
+║  🗄️  DB:     trasealla_delivery                              ║
+╠══════════════════════════════════════════════════════════════╣
+║  SUPER ADMIN                                                 ║
+║  👤 admin@trasealla.com  /  Trasealla@2026!                  ║
+╚══════════════════════════════════════════════════════════════╝
       `);
     });
   } catch (error) {

@@ -1,0 +1,78 @@
+import express from 'express';
+import { query, execute } from '../lib/database.js';
+import { authMiddleware } from '../middleware/auth.js';
+
+const router = express.Router();
+router.use(authMiddleware);
+
+// GET /api/zones
+router.get('/', async (req, res) => {
+  try {
+    const zones = await query(
+      `SELECT z.*, COUNT(d.id) as driver_count
+       FROM zones z
+       LEFT JOIN drivers d ON d.zone_id = z.id
+       WHERE z.tenant_id = ?
+       GROUP BY z.id ORDER BY z.emirate, z.name`,
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: zones });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch zones' });
+  }
+});
+
+// GET /api/zones/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const [zone] = await query('SELECT * FROM zones WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!zone) return res.status(404).json({ success: false, message: 'Zone not found' });
+    return res.json({ success: true, data: zone });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch zone' });
+  }
+});
+
+// POST /api/zones
+router.post('/', async (req, res) => {
+  try {
+    const { name, emirate, polygon, color, notes } = req.body;
+    if (!name || !emirate) return res.status(400).json({ success: false, message: 'Name and emirate required' });
+    const result = await execute(
+      'INSERT INTO zones (tenant_id, name, emirate, polygon, color, notes) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.tenantId, name, emirate, polygon ? JSON.stringify(polygon) : null, color || '#3B82F6', notes || null]
+    );
+    const [zone] = await query('SELECT * FROM zones WHERE id = ?', [result.insertId]);
+    return res.status(201).json({ success: true, data: zone });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to create zone' });
+  }
+});
+
+// PUT /api/zones/:id
+router.put('/:id', async (req, res) => {
+  try {
+    const { name, emirate, polygon, color, notes, is_active } = req.body;
+    await execute(
+      'UPDATE zones SET name=?, emirate=?, polygon=?, color=?, notes=?, is_active=? WHERE id = ? AND tenant_id = ?',
+      [name, emirate, polygon ? JSON.stringify(polygon) : null, color || '#3B82F6',
+       notes || null, is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
+    );
+    const [zone] = await query('SELECT * FROM zones WHERE id = ?', [req.params.id]);
+    return res.json({ success: true, data: zone });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update zone' });
+  }
+});
+
+// DELETE /api/zones/:id
+router.delete('/:id', async (req, res) => {
+  try {
+    await execute('DELETE FROM zones WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    return res.json({ success: true, message: 'Zone deleted' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to delete zone' });
+  }
+});
+
+export default router;

@@ -66,23 +66,21 @@ router.post('/register', async (req, res) => {
     const username = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
     
     const userResult = await execute(
-      `INSERT INTO staff (tenant_id, username, email, password, full_name, role, permissions, is_owner) 
+      `INSERT INTO users (tenant_id, username, email, password, full_name, role, permissions, is_owner) 
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [tenantId, username, email, hashedPassword, full_name || company_name, 'admin', JSON.stringify({ all: true }), 1]
     );
     
-    // Create industry-specific pipeline
-    const pipelineConfig = getIndustryPipeline(industry);
-    const pipelineResult = await execute(
-      "INSERT INTO pipelines (tenant_id, name, description, is_default) VALUES (?, ?, ?, ?)",
-      [tenantId, pipelineConfig.name, pipelineConfig.description, 1]
-    );
-    const pipelineId = pipelineResult.insertId;
-    
-    for (const stage of pipelineConfig.stages) {
+    // Create default UAE delivery zones
+    const defaultZones = [
+      { name: 'Dubai', city: 'Dubai', emirate: 'Dubai', base_fee: 15.00 },
+      { name: 'Abu Dhabi', city: 'Abu Dhabi', emirate: 'Abu Dhabi', base_fee: 20.00 },
+      { name: 'Sharjah', city: 'Sharjah', emirate: 'Sharjah', base_fee: 18.00 }
+    ];
+    for (const zone of defaultZones) {
       await execute(
-        'INSERT INTO pipeline_stages (pipeline_id, name, color, probability, sort_order, is_won, is_lost) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [pipelineId, stage.name, stage.color, stage.probability, stage.order, stage.is_won || 0, stage.is_lost || 0]
+        'INSERT INTO zones (tenant_id, name, city, emirate, base_delivery_fee, is_active) VALUES (?, ?, ?, ?, ?, 1)',
+        [tenantId, zone.name, zone.city, zone.emirate, zone.base_fee]
       );
     }
     
@@ -178,7 +176,7 @@ router.get('/current', authMiddleware, async (req, res) => {
     }
     
     // Get user count
-    const [userCount] = await query('SELECT COUNT(*) as count FROM staff WHERE tenant_id = ? AND is_active = 1', [req.tenantId]);
+    const [userCount] = await query('SELECT COUNT(*) as count FROM users WHERE tenant_id = ? AND is_active = 1', [req.tenantId]);
     tenant.current_users = userCount?.count || 0;
     
     res.json({ success: true, data: tenant });
@@ -258,19 +256,19 @@ router.get('/usage', authMiddleware, async (req, res) => {
   try {
     const tenantId = req.tenantId;
     
-    const [users] = await query('SELECT COUNT(*) as count FROM staff WHERE tenant_id = ? AND is_active = 1', [tenantId]);
-    const [contacts] = await query('SELECT COUNT(*) as count FROM contacts WHERE tenant_id = ?', [tenantId]);
-    const [leads] = await query('SELECT COUNT(*) as count FROM leads WHERE tenant_id = ?', [tenantId]);
-    const [deals] = await query('SELECT COUNT(*) as count FROM deals WHERE tenant_id = ?', [tenantId]);
+    const [users] = await query('SELECT COUNT(*) as count FROM users WHERE tenant_id = ? AND is_active = 1', [tenantId]);
+    const [orders] = await query('SELECT COUNT(*) as count FROM orders WHERE tenant_id = ?', [tenantId]);
+    const [drivers] = await query('SELECT COUNT(*) as count FROM drivers WHERE tenant_id = ?', [tenantId]);
+    const [clients] = await query('SELECT COUNT(*) as count FROM clients WHERE tenant_id = ?', [tenantId]);
     const [subscription] = await query('SELECT max_users FROM subscriptions WHERE tenant_id = ?', [tenantId]);
     
     res.json({
       success: true,
       data: {
         users: { current: users?.count || 0, max: subscription?.max_users || 5 },
-        contacts: contacts?.count || 0,
-        leads: leads?.count || 0,
-        deals: deals?.count || 0
+        orders: orders?.count || 0,
+        drivers: drivers?.count || 0,
+        clients: clients?.count || 0
       }
     });
   } catch (error) {
@@ -292,7 +290,7 @@ router.get('/', authMiddleware, platformOwnerOnly, async (req, res) => {
     
     let sql = `
       SELECT t.*, s.plan, s.max_users, s.current_users, s.status as subscription_status,
-             (SELECT COUNT(*) FROM staff WHERE tenant_id = t.id) as user_count
+             (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count
       FROM tenants t
       LEFT JOIN subscriptions s ON t.id = s.tenant_id
       WHERE 1=1
@@ -351,7 +349,7 @@ router.get('/:id', authMiddleware, platformOwnerOnly, async (req, res) => {
     }
     
     // Get users
-    const users = await query('SELECT id, username, email, full_name, role, is_active FROM staff WHERE tenant_id = ?', [tenant.id]);
+    const users = await query('SELECT id, username, email, full_name, role, is_active FROM users WHERE tenant_id = ?', [tenant.id]);
     tenant.users = users;
     
     res.json({ success: true, data: tenant });
@@ -422,7 +420,7 @@ router.delete('/:id', authMiddleware, platformOwnerOnly, async (req, res) => {
     
     // Delete in order due to foreign keys
     await execute('DELETE FROM subscriptions WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM staff WHERE tenant_id = ?', [tenantId]);
+    await execute('DELETE FROM users WHERE tenant_id = ?', [tenantId]);
     await execute('DELETE FROM tenants WHERE id = ?', [tenantId]);
     
     res.json({ success: true, message: 'Tenant deleted' });
@@ -563,7 +561,7 @@ router.post('/licenses/activate', async (req, res) => {
     const username = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
     
     const userResult = await execute(
-      `INSERT INTO staff (tenant_id, username, email, password, full_name, role, permissions, is_owner) 
+      `INSERT INTO users (tenant_id, username, email, password, full_name, role, permissions, is_owner) 
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [tenantId, username, email, hashedPassword, full_name || company_name, 'admin', JSON.stringify({ all: true }), 1]
     );

@@ -1,0 +1,166 @@
+import express from 'express';
+import { query, execute } from '../lib/database.js';
+import { authMiddleware } from '../middleware/auth.js';
+
+const router = express.Router();
+router.use(authMiddleware);
+
+// GET /api/drivers — list all drivers for the tenant
+router.get('/', async (req, res) => {
+  try {
+    const { status, zone_id, search, page = 1, limit = 50 } = req.query;
+    const offset = (page - 1) * limit;
+    let where = 'WHERE d.tenant_id = ?';
+    const params = [req.tenantId];
+
+    if (status) { where += ' AND d.status = ?'; params.push(status); }
+    if (zone_id) { where += ' AND d.zone_id = ?'; params.push(zone_id); }
+    if (search) {
+      where += ' AND (d.full_name LIKE ? OR d.phone LIKE ? OR d.vehicle_plate LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const [{ total }] = await query(
+      `SELECT COUNT(*) as total FROM drivers d ${where}`, params
+    );
+    const drivers = await query(
+      `SELECT d.*, z.name as zone_name,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders
+       FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       ${where} ORDER BY d.full_name ASC LIMIT ? OFFSET ?`,
+      [...params, Number(limit), Number(offset)]
+    );
+    return res.json({ success: true, data: drivers, total, page: Number(page), limit: Number(limit) });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch drivers' });
+  }
+});
+
+// GET /api/drivers/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const [driver] = await query(
+      `SELECT d.*, z.name as zone_name FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       WHERE d.id = ? AND d.tenant_id = ?`,
+      [req.params.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    const recentOrders = await query(
+      `SELECT id, order_number, status, recipient_name, delivery_fee, created_at
+       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 10`,
+      [req.params.id, req.tenantId]
+    );
+    return res.json({ success: true, data: { ...driver, recent_orders: recentOrders } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch driver' });
+  }
+});
+
+// POST /api/drivers
+router.post('/', async (req, res) => {
+  try {
+    const {
+      full_name, phone, email, vehicle_type, vehicle_plate, vehicle_model,
+      vehicle_color, zone_id, national_id, license_number, notes, joined_at
+    } = req.body;
+    if (!full_name || !phone) {
+      return res.status(400).json({ success: false, message: 'Name and phone required' });
+    }
+    const result = await execute(
+      `INSERT INTO drivers (tenant_id, full_name, phone, email, vehicle_type, vehicle_plate,
+        vehicle_model, vehicle_color, zone_id, national_id, license_number, notes, joined_at, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline')`,
+      [req.tenantId, full_name, phone, email || null, vehicle_type || 'motorcycle',
+       vehicle_plate || null, vehicle_model || null, vehicle_color || null,
+       zone_id || null, national_id || null, license_number || null, notes || null, joined_at || null]
+    );
+    const [driver] = await query('SELECT * FROM drivers WHERE id = ?', [result.insertId]);
+    return res.status(201).json({ success: true, data: driver });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to create driver' });
+  }
+});
+
+// PUT /api/drivers/:id
+router.put('/:id', async (req, res) => {
+  try {
+    const {
+      full_name, phone, email, vehicle_type, vehicle_plate, vehicle_model,
+      vehicle_color, zone_id, status, national_id, license_number, notes, is_active
+    } = req.body;
+    await execute(
+      `UPDATE drivers SET full_name=?, phone=?, email=?, vehicle_type=?, vehicle_plate=?,
+       vehicle_model=?, vehicle_color=?, zone_id=?, status=?, national_id=?, license_number=?,
+       notes=?, is_active=? WHERE id = ? AND tenant_id = ?`,
+      [full_name, phone, email || null, vehicle_type || 'motorcycle', vehicle_plate || null,
+       vehicle_model || null, vehicle_color || null, zone_id || null, status || 'offline',
+       national_id || null, license_number || null, notes || null,
+       is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
+    );
+    const [driver] = await query('SELECT * FROM drivers WHERE id = ?', [req.params.id]);
+    return res.json({ success: true, data: driver });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update driver' });
+  }
+});
+
+// PATCH /api/drivers/:id/status
+router.patch('/:id/status', async (req, res) => {
+  try {
+    const { status } = req.body;
+    await execute(
+      'UPDATE drivers SET status = ? WHERE id = ? AND tenant_id = ?',
+      [status, req.params.id, req.tenantId]
+    );
+    return res.json({ success: true, message: 'Status updated' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update status' });
+  }
+});
+
+// PATCH /api/drivers/:id/location — driver GPS ping
+router.patch('/:id/location', async (req, res) => {
+  try {
+    const { lat, lng, speed, heading, order_id } = req.body;
+    await execute(
+      'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.params.id, order_id || null, lat, lng, speed || null, heading || null]
+    );
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update location' });
+  }
+});
+
+// GET /api/drivers/:id/location — latest location
+router.get('/:id/location', async (req, res) => {
+  try {
+    const [loc] = await query(
+      'SELECT * FROM driver_locations WHERE driver_id = ? ORDER BY recorded_at DESC LIMIT 1',
+      [req.params.id]
+    );
+    return res.json({ success: true, data: loc || null });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to get location' });
+  }
+});
+
+// DELETE /api/drivers/:id
+router.delete('/:id', async (req, res) => {
+  try {
+    await execute(
+      'UPDATE drivers SET is_active = FALSE WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    return res.json({ success: true, message: 'Driver deactivated' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to deactivate driver' });
+  }
+});
+
+export default router;
