@@ -39,6 +39,7 @@ router.post('/', async (req, res) => {
     const { name, emirate, city, polygon, radius, center_lat, center_lng, color, notes,
             base_delivery_fee, extra_km_fee, max_weight_kg, estimated_minutes, is_active } = req.body;
     if (!name || !emirate) return res.status(400).json({ success: false, message: 'Name and emirate required' });
+    if (!center_lat || !center_lng) return res.status(400).json({ success: false, message: 'Zone center coordinates are required. Set a location on the map.' });
     const result = await execute(
       `INSERT INTO zones (tenant_id, name, emirate, city, base_delivery_fee, extra_km_fee,
         max_weight_kg, estimated_minutes, polygon, radius, center_lat, center_lng, color, notes, is_active)
