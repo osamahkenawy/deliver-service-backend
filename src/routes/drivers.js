@@ -1,4 +1,5 @@
 import express from 'express';
+import bcrypt from 'bcryptjs';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { getIO } from '../lib/socket.js';
@@ -125,6 +126,25 @@ router.get('/:id', async (req, res) => {
   }
 });
 
+/* ── Helper: create a user account for a driver ── */
+async function createDriverAccount(tenantId, { full_name, phone, email }) {
+  // Generate username from name: lowercase, no spaces, + random suffix
+  const base = full_name.toLowerCase().replace(/[^a-z0-9]/g, '').substring(0, 15);
+  const suffix = Math.floor(1000 + Math.random() * 9000);
+  const username = `${base}${suffix}`;
+  // Always use unique email to avoid duplicate constraint
+  const driverEmail = email ? `${base}${suffix}+${email}` : `${username}@driver.local`;
+  const rawPassword = `Driver@${suffix}`;
+  const hashed = await bcrypt.hash(rawPassword, 12);
+
+  const result = await execute(
+    `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role)
+     VALUES (?, ?, ?, ?, ?, ?, 'driver')`,
+    [tenantId, full_name, username, driverEmail, phone || null, hashed]
+  );
+  return { userId: result.insertId, username, password: rawPassword, email: driverEmail };
+}
+
 // POST /api/drivers
 router.post('/', async (req, res) => {
   try {
@@ -135,16 +155,33 @@ router.post('/', async (req, res) => {
     if (!full_name || !phone) {
       return res.status(400).json({ success: false, message: 'Name and phone required' });
     }
+
+    // 1. Auto-create a user account for the driver
+    let account = null;
+    try {
+      account = await createDriverAccount(req.tenantId, { full_name, phone, email });
+    } catch (accErr) {
+      console.error('[Driver] Failed to create user account:', accErr.message);
+    }
+
+    // 2. Create the driver record with user_id link
     const result = await execute(
       `INSERT INTO drivers (tenant_id, full_name, phone, email, vehicle_type, vehicle_plate,
-        vehicle_model, vehicle_color, zone_id, national_id, license_number, notes, joined_at, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline')`,
+        vehicle_model, vehicle_color, zone_id, national_id, license_number, notes, joined_at, status, user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', ?)`,
       [req.tenantId, full_name, phone, email || null, vehicle_type || 'motorcycle',
        vehicle_plate || null, vehicle_model || null, vehicle_color || null,
-       zone_id || null, national_id || null, license_number || null, notes || null, joined_at || null]
+       zone_id || null, national_id || null, license_number || null, notes || null, joined_at || null,
+       account?.userId || null]
     );
     const [driver] = await query('SELECT * FROM drivers WHERE id = ?', [result.insertId]);
-    return res.status(201).json({ success: true, data: driver });
+    return res.status(201).json({
+      success: true, data: driver,
+      account: account ? { username: account.username, password: account.password, email: account.email } : null,
+      message: account
+        ? `Driver created! Login: ${account.username} / ${account.password}`
+        : 'Driver created (no account — create manually in Settings)',
+    });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to create driver' });
@@ -286,9 +323,48 @@ router.patch('/:id/toggle-active', async (req, res) => {
   }
 });
 
+// POST /api/drivers/sync-accounts — create user accounts for all drivers that don't have one
+router.post('/sync-accounts', async (req, res) => {
+  try {
+    const driversWithoutAccount = await query(
+      'SELECT id, full_name, phone, email FROM drivers WHERE tenant_id = ? AND user_id IS NULL AND is_active = TRUE',
+      [req.tenantId]
+    );
+    if (!driversWithoutAccount.length) {
+      return res.json({ success: true, message: 'All drivers already have accounts', created: 0, accounts: [] });
+    }
+
+    const created = [];
+    for (const d of driversWithoutAccount) {
+      try {
+        const account = await createDriverAccount(req.tenantId, d);
+        await execute('UPDATE drivers SET user_id = ? WHERE id = ?', [account.userId, d.id]);
+        created.push({ driver_id: d.id, driver_name: d.full_name, username: account.username, password: account.password, email: account.email });
+      } catch (e) {
+        console.error(`Failed to create account for driver ${d.id}:`, e.message);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: `Created ${created.length} account(s)`,
+      created: created.length,
+      accounts: created,
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to sync accounts' });
+  }
+});
+
 // DELETE /api/drivers/:id
 router.delete('/:id', async (req, res) => {
   try {
+    // Also deactivate the linked user account
+    const [driver] = await query('SELECT user_id FROM drivers WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (driver?.user_id) {
+      await execute('UPDATE users SET is_active = FALSE WHERE id = ?', [driver.user_id]);
+    }
     await execute(
       'UPDATE drivers SET is_active = FALSE WHERE id = ? AND tenant_id = ?',
       [req.params.id, req.tenantId]
