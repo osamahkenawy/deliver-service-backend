@@ -1,7 +1,10 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
 import { generateToken, authMiddleware } from '../middleware/auth.js';
+import { sendNotificationEmail } from '../lib/email.js';
+import { config } from '../config.js';
 
 const router = express.Router();
 
@@ -133,6 +136,91 @@ router.post('/register-tenant', async (req, res) => {
   } catch (err) {
     console.error('Register tenant error:', err);
     return res.status(500).json({ success: false, message: 'Registration failed' });
+  }
+});
+
+// POST /api/auth/forgot-password  (PUBLIC — no auth required)
+router.post('/forgot-password', async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ success: false, message: 'Email required' });
+
+    // Always respond with success to prevent email enumeration
+    const users = await query(
+      'SELECT id, full_name, email, tenant_id FROM users WHERE email = ? AND is_active = 1',
+      [email]
+    );
+
+    if (users.length) {
+      const user = users[0];
+      const token   = crypto.randomBytes(32).toString('hex');
+      const expires = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+
+      await execute(
+        'UPDATE users SET password_reset_token = ?, password_reset_expires = ? WHERE id = ?',
+        [token, expires, user.id]
+      );
+
+      const resetUrl = `${config.frontendUrl}/reset-password?token=${token}`;
+
+      // Fire-and-forget (don't block response on email delivery)
+      sendNotificationEmail({
+        to: user.email,
+        tenantId: user.tenant_id,
+        subject: 'Reset your password',
+        title: 'Reset Your Password',
+        body: `
+          <p>Hi <strong>${user.full_name || 'there'}</strong>,</p>
+          <p>We received a request to reset the password for your account.</p>
+          <p>Click the button below to set a new password. This link will expire in <strong>1 hour</strong>.</p>
+          <p>If you didn't request this, you can safely ignore this email — your password will not change.</p>
+        `,
+        ctaText: 'Reset Password',
+        ctaUrl: resetUrl,
+        copyLink: resetUrl,
+        expiryNote: '1 hour',
+      }).catch(err => console.error('[ForgotPassword] Email error:', err.message));
+    }
+
+    return res.json({
+      success: true,
+      message: "If that email is registered, you'll receive a reset link shortly.",
+    });
+  } catch (err) {
+    console.error('Forgot password error:', err);
+    return res.status(500).json({ success: false, message: 'Request failed' });
+  }
+});
+
+// POST /api/auth/reset-password  (PUBLIC — no auth required)
+router.post('/reset-password', async (req, res) => {
+  try {
+    const { token, new_password } = req.body;
+    if (!token || !new_password) {
+      return res.status(400).json({ success: false, message: 'Token and new password required' });
+    }
+    if (new_password.length < 6) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    }
+
+    const users = await query(
+      'SELECT id FROM users WHERE password_reset_token = ? AND password_reset_expires > NOW() AND is_active = 1',
+      [token]
+    );
+    if (!users.length) {
+      return res.status(400).json({ success: false, message: 'This link is invalid or has expired.' });
+    }
+
+    const hashed = await bcrypt.hash(new_password, 12);
+    await execute(
+      'UPDATE users SET password = ?, password_reset_token = NULL, password_reset_expires = NULL WHERE id = ?',
+      [hashed, users[0].id]
+    );
+
+    return res.json({ success: true, message: 'Password updated successfully. You can now log in.' });
+  } catch (err) {
+    console.error('Reset password error:', err);
+    return res.status(500).json({ success: false, message: 'Reset failed' });
   }
 });
 

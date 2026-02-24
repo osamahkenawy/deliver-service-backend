@@ -3,6 +3,8 @@ import bcrypt from 'bcryptjs';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { getIO } from '../lib/socket.js';
+import { sendNotificationEmail } from '../lib/email.js';
+import { config } from '../config.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -175,6 +177,35 @@ router.post('/', async (req, res) => {
        account?.userId || null]
     );
     const [driver] = await query('SELECT * FROM drivers WHERE id = ?', [result.insertId]);
+
+    // Send welcome email with credentials
+    if (account && email) {
+      const loginUrl = `${config.frontendUrl}/login`;
+      sendNotificationEmail({
+        to: email,
+        tenantId: req.tenantId,
+        subject: 'Your Driver Account is Ready',
+        title: 'Welcome to the Team! 🚚',
+        body: `
+          <p>Hi <strong>${full_name}</strong>,</p>
+          <p>Your driver account has been created. Use the credentials below to access the Driver Portal:</p>
+          <table style="width:100%;border-collapse:collapse;margin:16px 0;">
+            <tr>
+              <td style="padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px 0 0 0;font-weight:600;color:#374151;width:120px;">Username</td>
+              <td style="padding:10px 14px;background:#fff;border:1px solid #e2e8f0;font-family:monospace;color:#1e293b;">${account.username}</td>
+            </tr>
+            <tr>
+              <td style="padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:0 0 0 8px;font-weight:600;color:#374151;">Password</td>
+              <td style="padding:10px 14px;background:#fff;border:1px solid #e2e8f0;font-family:monospace;color:#1e293b;">${account.password}</td>
+            </tr>
+          </table>
+          <p style="color:#f97316;font-weight:600;">&#9888; Please change your password after your first login.</p>
+        `,
+        ctaText: 'Login to Driver Portal',
+        ctaUrl: loginUrl,
+      }).catch(err => console.error('[Driver] Welcome email error:', err.message));
+    }
+
     return res.status(201).json({
       success: true, data: driver,
       account: account ? { username: account.username, password: account.password, email: account.email } : null,
