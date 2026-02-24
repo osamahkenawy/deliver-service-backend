@@ -259,8 +259,8 @@ router.patch('/:id/status', async (req, res) => {
   }
 });
 
-// PATCH /api/drivers/:id/location — driver GPS ping
-router.patch('/:id/location', async (req, res) => {
+// PATCH /api/drivers/:id/location — driver GPS ping (auth needed for tenant-scoped Socket.IO broadcast)
+router.patch('/:id/location', authMiddleware, async (req, res) => {
   try {
     const { lat, lng, speed, heading, order_id } = req.body;
     if (lat == null || lng == null) return res.status(400).json({ success: false, message: 'lat and lng required' });
@@ -316,12 +316,23 @@ router.post('/:id/location', async (req, res) => {
 
     try {
       const io = getIO();
-      io.to(`tenant:${req.tenantId}`).emit('driver:location', {
+      const locationData = {
         driver_id: parseInt(req.params.id),
         lat: parseFloat(dLat), lng: parseFloat(dLng),
         speed: speed || null, heading: heading || null,
         order_id: order_id || null, timestamp: new Date().toISOString(),
-      });
+      };
+      // Emit to admin dashboard
+      io.to(`tenant:${req.tenantId}`).emit('driver:location', locationData);
+
+      // Also emit to public tracking rooms for customers watching their order
+      const activeOrders = await query(
+        "SELECT tracking_token FROM orders WHERE driver_id = ? AND tenant_id = ? AND status IN ('picked_up','in_transit')",
+        [req.params.id, req.tenantId]
+      );
+      for (const o of activeOrders) {
+        io.to(`track:${o.tracking_token}`).emit('driver:location', locationData);
+      }
     } catch (_) { /* socket not critical */ }
 
     return res.json({ success: true });
