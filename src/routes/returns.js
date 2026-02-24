@@ -109,6 +109,7 @@ router.post('/', async (req, res) => {
     res.status(201).json({
       success: true,
       message: 'Return request created',
+      data: { id: result.insertId, order_id, order_number: order.order_number, reason },
       returnId: result.insertId,
     });
   } catch (err) {

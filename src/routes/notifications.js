@@ -270,6 +270,24 @@ router.post('/push/test', async (req, res) => {
   }
 });
 
+// POST /api/notifications/subscribe — shorthand alias (accepts flat or wrapped subscription)
+router.post('/subscribe', async (req, res) => {
+  try {
+    // Accept both { endpoint, keys } and { subscription: { endpoint, keys } }
+    const sub = req.body.subscription ?? req.body;
+    if (!sub?.endpoint || !sub?.keys) {
+      return res.status(400).json({ success: false, message: 'endpoint and keys required' });
+    }
+    await saveSubscription(
+      req.tenantId, req.user.id, sub,
+      req.headers['user-agent'] || null
+    );
+    return res.json({ success: true, message: 'Push subscription saved' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to save subscription' });
+  }
+});
+
 // POST /api/notifications/push/broadcast — push to all tenant users
 router.post('/push/broadcast', async (req, res) => {
   try {

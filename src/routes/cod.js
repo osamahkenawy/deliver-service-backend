@@ -33,6 +33,49 @@ async function ensureCodCollectedColumn() {
   } catch (e) { /* ignore if column already exists */ }
 }
 
+/* ── GET /api/cod — list COD orders ──────────────────────── */
+router.get('/', async (req, res) => {
+  try {
+    await ensureCodCollectedColumn();
+    const { status, driver_id, page = 1, limit = 50 } = req.query;
+    let where = 'o.tenant_id = ? AND o.payment_method = \'cod\'';
+    const params = [req.tenantId];
+
+    if (status === 'pending') {
+      where += ' AND (o.cod_collected = 0 OR o.cod_collected IS NULL)';
+    } else if (status === 'collected') {
+      where += ' AND o.cod_collected = 1';
+    } else if (status === 'settled') {
+      where += ' AND o.cod_collected = 2';
+    }
+
+    if (driver_id) {
+      where += ' AND o.driver_id = ?';
+      params.push(driver_id);
+    }
+
+    const pg = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    const offset = (pg - 1) * lim;
+    const rows = await query(
+      `SELECT o.id, o.order_number, o.tracking_token, o.cod_amount, o.cod_collected,
+              o.status, o.recipient_name, o.recipient_phone, o.recipient_emirate,
+              o.created_at, o.delivered_at,
+              d.full_name AS driver_name, d.phone AS driver_phone
+       FROM orders o
+       LEFT JOIN drivers d ON o.driver_id = d.id
+       WHERE ${where}
+       ORDER BY o.created_at DESC
+       LIMIT ${lim} OFFSET ${offset}`,
+      params
+    );
+    res.json({ success: true, data: rows });
+  } catch (err) {
+    console.error('GET /cod error:', err);
+    res.status(500).json({ success: false, message: 'Failed to fetch COD orders' });
+  }
+});
+
 /* ── GET /api/cod/summary — COD overview per driver ───────── */
 router.get('/summary', async (req, res) => {
   try {
@@ -142,6 +185,54 @@ router.post('/settle', async (req, res) => {
   } catch (err) {
     console.error('POST /cod/settle error:', err);
     res.status(500).json({ success: false, message: 'Failed to settle COD' });
+  }
+});
+
+/* ── POST /api/cod/:id/settle — settle a single COD order ─── */
+router.post('/:id/settle', async (req, res) => {
+  try {
+    await ensureCODTable(req.tenantId);
+    await ensureCodCollectedColumn();
+    const { settlement_method, notes } = req.body;
+    const orderId = req.params.id;
+
+    const [order] = await query(
+      `SELECT id, cod_amount, driver_id, payment_method, cod_collected
+       FROM orders WHERE id = ? AND tenant_id = ? AND payment_method = 'cod'`,
+      [orderId, req.tenantId]
+    );
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'COD order not found' });
+    }
+    if (order.cod_collected >= 2) {
+      return res.status(409).json({ success: false, message: 'Order already settled' });
+    }
+
+    // Mark as collected (1) then settled (2)
+    await execute(
+      'UPDATE orders SET cod_collected = 2 WHERE id = ? AND tenant_id = ?',
+      [orderId, req.tenantId]
+    );
+
+    // Log settlement record
+    await execute(
+      `INSERT INTO cod_settlements (tenant_id, driver_id, amount, order_ids, notes, settled_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, order.driver_id || null, order.cod_amount || 0,
+       JSON.stringify([parseInt(orderId)]),
+       notes ? `${settlement_method || ''}: ${notes}` : (settlement_method || null),
+       req.user?.id || null]
+    );
+
+    res.json({
+      success: true,
+      message: `Order #${orderId} COD settled`,
+      order_id: parseInt(orderId),
+      amount: order.cod_amount,
+    });
+  } catch (err) {
+    console.error('POST /cod/:id/settle error:', err);
+    res.status(500).json({ success: false, message: 'Failed to settle COD order' });
   }
 });
 

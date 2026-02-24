@@ -70,6 +70,30 @@ router.get('/live-locations', async (req, res) => {
   }
 });
 
+// GET /api/drivers/locations/live — alias for /live-locations
+router.get('/locations/live', async (req, res) => {
+  try {
+    const drivers = await query(
+      `SELECT d.id, d.full_name, d.phone, d.vehicle_type, d.status, d.zone_id,
+              z.name as zone_name,
+              dl.lat as last_lat, dl.lng as last_lng, dl.speed, dl.heading, dl.recorded_at as last_ping,
+              (SELECT order_number FROM orders o WHERE o.driver_id = d.id AND o.status IN ('assigned','picked_up','in_transit') ORDER BY o.created_at DESC LIMIT 1) as current_order
+       FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       LEFT JOIN (
+         SELECT driver_id, lat, lng, speed, heading, recorded_at
+         FROM driver_locations
+         WHERE id IN (SELECT MAX(id) FROM driver_locations GROUP BY driver_id)
+       ) dl ON dl.driver_id = d.id
+       WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'`,
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: drivers });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch live locations' });
+  }
+});
+
 // GET /api/drivers/:id
 router.get('/:id', async (req, res) => {
   try {
@@ -196,6 +220,35 @@ router.patch('/:id/location', async (req, res) => {
   }
 });
 
+// POST /api/drivers/:id/location — alias so mobile apps can use POST
+router.post('/:id/location', async (req, res) => {
+  try {
+    const { latitude, longitude, lat, lng, accuracy, speed, heading, order_id } = req.body;
+    const dLat = lat ?? latitude;
+    const dLng = lng ?? longitude;
+    if (dLat == null || dLng == null) return res.status(400).json({ success: false, message: 'lat/latitude and lng/longitude required' });
+
+    await execute(
+      'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.params.id, order_id || null, dLat, dLng, speed || null, heading || null]
+    );
+
+    try {
+      const io = getIO();
+      io.to(`tenant:${req.tenantId}`).emit('driver:location', {
+        driver_id: parseInt(req.params.id),
+        lat: parseFloat(dLat), lng: parseFloat(dLng),
+        speed: speed || null, heading: heading || null,
+        order_id: order_id || null, timestamp: new Date().toISOString(),
+      });
+    } catch (_) { /* socket not critical */ }
+
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update location' });
+  }
+});
+
 // GET /api/drivers/:id/location — latest location
 router.get('/:id/location', async (req, res) => {
   try {
@@ -206,6 +259,30 @@ router.get('/:id/location', async (req, res) => {
     return res.json({ success: true, data: loc || null });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to get location' });
+  }
+});
+
+// PATCH /api/drivers/:id/toggle-active — flip is_active boolean
+router.patch('/:id/toggle-active', async (req, res) => {
+  try {
+    const [driver] = await query(
+      'SELECT id, is_active, full_name FROM drivers WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    const newState = driver.is_active ? 0 : 1;
+    await execute(
+      'UPDATE drivers SET is_active = ? WHERE id = ? AND tenant_id = ?',
+      [newState, req.params.id, req.tenantId]
+    );
+    return res.json({
+      success: true,
+      message: `Driver ${driver.full_name} ${newState ? 'activated' : 'deactivated'}`,
+      is_active: Boolean(newState),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to toggle driver status' });
   }
 });
 

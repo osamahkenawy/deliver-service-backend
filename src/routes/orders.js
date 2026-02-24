@@ -298,6 +298,87 @@ router.patch('/:id/status', async (req, res) => {
   }
 });
 
+// GET /api/orders/:id/barcode — generate barcode SVG for the order
+router.get('/:id/barcode', async (req, res) => {
+  try {
+    const [order] = await query(
+      'SELECT id, order_number, tracking_token FROM orders WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Generate a simple visual barcode SVG (Code-like pattern from tracking token bytes)
+    const text = order.tracking_token || order.order_number;
+    const barWidth = 2;
+    const barCount = text.length * 8;
+    const width = barCount * barWidth + 20;
+    const height = 80;
+
+    let bars = '';
+    let x = 10;
+    for (let i = 0; i < text.length; i++) {
+      const byte = text.charCodeAt(i);
+      for (let bit = 7; bit >= 0; bit--) {
+        const fill = (byte >> bit) & 1 ? '#000' : '#fff';
+        bars += `<rect x="${x}" y="5" width="${barWidth}" height="60" fill="${fill}"/>`;
+        x += barWidth;
+      }
+    }
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+  <rect width="${width}" height="${height}" fill="#fff"/>
+  ${bars}
+  <text x="${width / 2}" y="${height - 6}" font-family="monospace" font-size="10" text-anchor="middle" fill="#000">${text}</text>
+</svg>`;
+
+    res.set('Content-Type', 'image/svg+xml');
+    res.send(svg);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to generate barcode' });
+  }
+});
+
+// PATCH /api/orders/:id/assign-driver — assign a driver to an order
+router.patch('/:id/assign-driver', async (req, res) => {
+  try {
+    const { driver_id } = req.body;
+    if (!driver_id) return res.status(400).json({ success: false, message: 'driver_id required' });
+
+    const [order] = await query(
+      'SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const [driver] = await query(
+      'SELECT id, full_name FROM drivers WHERE id = ? AND tenant_id = ?',
+      [driver_id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    await execute(
+      'UPDATE orders SET driver_id = ?, status = IF(status = \'pending\', \'confirmed\', status) WHERE id = ? AND tenant_id = ?',
+      [driver_id, req.params.id, req.tenantId]
+    );
+
+    // Mark driver as busy (now has an active order)
+    await execute(
+      "UPDATE drivers SET status = 'busy' WHERE id = ?",
+      [driver_id]
+    );
+
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
+      [req.params.id, 'assigned', req.user.id, `Assigned to driver: ${driver.full_name}`]
+    );
+
+    return res.json({ success: true, message: `Order assigned to ${driver.full_name}`, driver_id });
+  } catch (err) {
+    console.error('[assign-driver]', err.message, err.stack?.split('\n')[1]);
+    return res.status(500).json({ success: false, message: 'Failed to assign driver' });
+  }
+});
+
 // PUT /api/orders/:id
 router.put('/:id', async (req, res) => {
   try {
