@@ -68,6 +68,7 @@ const STATUS_META = {
 
 // ─── SMS templates per status ─────────────────────────────────
 const SMS_TEMPLATES = {
+  pending:    'Hi {recipient_name}, your order {order_number} has been placed. You can track it here: {tracking_url}',
   confirmed:  'Hi {recipient_name}, your order {order_number} is confirmed and will be delivered soon.',
   assigned:   'Your order {order_number} has been assigned to driver {driver_name}. Tracking: {tracking_url}',
   picked_up:  'Your order {order_number} has been picked up and is on its way!',
@@ -79,6 +80,7 @@ const SMS_TEMPLATES = {
 
 // ─── Email subjects per status ────────────────────────────────
 const EMAIL_SUBJECTS = {
+  pending:    'Order {order_number} — Placed Successfully',
   confirmed:  'Order {order_number} Confirmed',
   assigned:   'Driver Assigned to Order {order_number}',
   picked_up:  'Order {order_number} Picked Up',
@@ -93,6 +95,7 @@ const EMAIL_SUBJECTS = {
 const PUSH_TEMPLATES = {
   // For recipient/client
   customer: {
+    pending:    { title: 'Order Placed',             body: 'Your order {order_number} has been placed. Track it online!' },
     confirmed:  { title: 'Order Confirmed',         body: 'Your order {order_number} is confirmed.' },
     assigned:   { title: 'Driver Assigned',          body: 'Your order {order_number} has been assigned to {driver_name}.' },
     picked_up:  { title: 'Order Picked Up',          body: '{order_number} has been picked up.' },

@@ -145,12 +145,19 @@ router.post('/', async (req, res) => {
     const {
       client_id, zone_id, order_type = 'standard', category = 'parcel',
       sender_name, sender_phone, sender_address, sender_lat, sender_lng,
-      recipient_name, recipient_phone, recipient_address, recipient_area,
+      recipient_name, recipient_phone, recipient_email, recipient_address, recipient_area,
       recipient_emirate = 'Dubai', recipient_lat, recipient_lng,
       weight_kg, dimensions, description, special_instructions, scheduled_at,
       payment_method = 'cod', cod_amount = 0, delivery_fee = 0,
       discount = 0, items = [], notes
     } = req.body;
+
+    // If no recipient_email provided but client has email, use that
+    let resolvedEmail = recipient_email || '';
+    if (!resolvedEmail && client_id) {
+      const [client] = await query('SELECT email FROM clients WHERE id = ?', [client_id]);
+      if (client?.email) resolvedEmail = client.email;
+    }
 
     if (!recipient_name || !recipient_phone || !recipient_address) {
       return res.status(400).json({ success: false, message: 'Recipient name, phone and address required' });
@@ -169,14 +176,14 @@ router.post('/', async (req, res) => {
     const result = await execute(
       `INSERT INTO orders (tenant_id, order_number, client_id, zone_id, order_type, category,
         sender_name, sender_phone, sender_address, sender_lat, sender_lng,
-        recipient_name, recipient_phone, recipient_address, recipient_area, recipient_emirate,
+        recipient_name, recipient_phone, recipient_email, recipient_address, recipient_area, recipient_emirate,
         recipient_lat, recipient_lng, weight_kg, dimensions, description, special_instructions,
         scheduled_at, payment_method, cod_amount, delivery_fee, discount, total_amount,
         status, tracking_token, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       [req.tenantId, order_number, client_id || null, zone_id || null, order_type, category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
-       recipient_name, recipient_phone, recipient_address, recipient_area || null, recipient_emirate,
+       recipient_name, recipient_phone, resolvedEmail || null, recipient_address, recipient_area || null, recipient_emirate,
        recipient_lat || null, recipient_lng || null, _weight_kg, dimensions || null,
        description || null, special_instructions || null, scheduled_at || null,
        payment_method, _cod_amount, _delivery_fee, _discount, total_amount, tracking_token, notes || null]
@@ -198,6 +205,12 @@ router.post('/', async (req, res) => {
     );
 
     const [order] = await query('SELECT * FROM orders WHERE id = ?', [orderId]);
+
+    // Send email notification for new order (non-blocking)
+    notifyOrderStatus({
+      order, status: 'pending', tenantId: req.tenantId, changedBy: req.user.id,
+    }).catch(e => console.error('[Notify] New order email error:', e.message));
+
     return res.status(201).json({ success: true, data: order });
   } catch (err) {
     console.error(err);
@@ -226,7 +239,13 @@ router.patch('/:id/status', async (req, res) => {
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
-    const [order] = await query('SELECT * FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    const [order] = await query(
+      `SELECT o.*, c.email AS client_email
+       FROM orders o
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE o.id = ? AND o.tenant_id = ?`,
+      [req.params.id, req.tenantId]
+    );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
     // Validate status transition
@@ -383,19 +402,20 @@ router.patch('/:id/assign-driver', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const {
-      zone_id, order_type, category, recipient_name, recipient_phone, recipient_address,
-      recipient_area, recipient_emirate, recipient_lat, recipient_lng, weight_kg, description,
-      special_instructions, payment_method, cod_amount, delivery_fee, discount, scheduled_at, notes
+      zone_id, order_type, category, recipient_name, recipient_phone, recipient_email,
+      recipient_address, recipient_area, recipient_emirate, recipient_lat, recipient_lng,
+      weight_kg, description, special_instructions, payment_method, cod_amount, delivery_fee,
+      discount, scheduled_at, notes
     } = req.body;
     const total_amount = parseFloat(delivery_fee || 0) - parseFloat(discount || 0);
     await execute(
       `UPDATE orders SET zone_id=?, order_type=?, category=?, recipient_name=?, recipient_phone=?,
-       recipient_address=?, recipient_area=?, recipient_emirate=?, recipient_lat=?, recipient_lng=?,
+       recipient_email=?, recipient_address=?, recipient_area=?, recipient_emirate=?, recipient_lat=?, recipient_lng=?,
        weight_kg=?, description=?,
        special_instructions=?, payment_method=?, cod_amount=?, delivery_fee=?, discount=?,
        total_amount=?, scheduled_at=?, notes=? WHERE id = ? AND tenant_id = ?`,
       [zone_id || null, order_type || 'standard', category || 'parcel', recipient_name, recipient_phone,
-       recipient_address, recipient_area || null, recipient_emirate || 'Dubai',
+       recipient_email || null, recipient_address, recipient_area || null, recipient_emirate || 'Dubai',
        recipient_lat || null, recipient_lng || null,
        weight_kg || null,
        description || null, special_instructions || null, payment_method || 'cod',
