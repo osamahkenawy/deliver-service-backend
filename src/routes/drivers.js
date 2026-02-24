@@ -259,8 +259,8 @@ router.patch('/:id/status', async (req, res) => {
   }
 });
 
-// PATCH /api/drivers/:id/location — driver GPS ping (auth needed for tenant-scoped Socket.IO broadcast)
-router.patch('/:id/location', authMiddleware, async (req, res) => {
+// PATCH /api/drivers/:id/location — driver GPS ping
+router.patch('/:id/location', async (req, res) => {
   try {
     const { lat, lng, speed, heading, order_id } = req.body;
     if (lat == null || lng == null) return res.status(400).json({ success: false, message: 'lat and lng required' });
