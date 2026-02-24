@@ -14,6 +14,56 @@ function genOrderNumber() {
   return `TRS-${stamp}-${rand}`;
 }
 
+// GET /api/orders/stats — aggregate KPIs for the tenant
+router.get('/stats', async (req, res) => {
+  try {
+    const [counts] = await query(
+      `SELECT
+         COUNT(*) as total,
+         SUM(status = 'pending')    as pending,
+         SUM(status = 'confirmed')  as confirmed,
+         SUM(status = 'assigned')   as assigned,
+         SUM(status = 'picked_up')  as picked_up,
+         SUM(status = 'in_transit') as in_transit,
+         SUM(status = 'delivered')  as delivered,
+         SUM(status = 'failed')     as failed,
+         SUM(status = 'returned')   as returned,
+         SUM(status = 'cancelled')  as cancelled,
+         COALESCE(SUM(delivery_fee), 0)   as total_revenue,
+         COALESCE(SUM(cod_amount), 0)     as total_cod,
+         COALESCE(SUM(total_amount), 0)   as total_amount,
+         SUM(DATE(created_at) = CURDATE()) as today,
+         SUM(YEARWEEK(created_at, 1) = YEARWEEK(CURDATE(), 1)) as this_week,
+         SUM(YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE())) as this_month
+       FROM orders WHERE tenant_id = ?`,
+      [req.tenantId]
+    );
+    const byType = await query(
+      `SELECT order_type, COUNT(*) as count FROM orders WHERE tenant_id = ? GROUP BY order_type`,
+      [req.tenantId]
+    );
+    const byPayment = await query(
+      `SELECT payment_method, COUNT(*) as count FROM orders WHERE tenant_id = ? GROUP BY payment_method`,
+      [req.tenantId]
+    );
+    const topClients = await query(
+      `SELECT c.id, c.full_name, c.company_name, c.type,
+              COUNT(o.id) as total_orders,
+              SUM(CASE WHEN o.status='delivered' THEN 1 ELSE 0 END) as delivered_orders,
+              COALESCE(SUM(o.delivery_fee), 0) as revenue
+       FROM orders o
+       INNER JOIN clients c ON o.client_id = c.id
+       WHERE o.tenant_id = ?
+       GROUP BY c.id ORDER BY total_orders DESC LIMIT 5`,
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: { ...counts, by_type: byType, by_payment: byPayment, top_clients: topClients } });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch order stats' });
+  }
+});
+
 // GET /api/orders
 router.get('/', async (req, res) => {
   try {
