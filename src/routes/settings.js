@@ -21,7 +21,7 @@ router.get('/', async (req, res) => {
       }
     }
     const [tenant] = await query(
-      'SELECT name, slug, type, logo_url, phone, email, address, city, emirate, currency, timezone FROM tenants WHERE id = ?',
+      'SELECT name, slug, industry, logo_url, phone, email, address, city, country, currency, timezone FROM tenants WHERE id = ?',
       [req.tenantId]
     );
     return res.json({ success: true, data: { ...tenant, settings } });
@@ -36,7 +36,7 @@ router.put('/', async (req, res) => {
     const { settings = {}, tenant = {} } = req.body;
 
     // Update tenant fields
-    const allowedTenantFields = ['name', 'logo_url', 'phone', 'email', 'address', 'city', 'emirate', 'timezone'];
+    const allowedTenantFields = ['name', 'logo_url', 'phone', 'email', 'address', 'city', 'country', 'timezone'];
     const tenantUpdates = Object.entries(tenant).filter(([k]) => allowedTenantFields.includes(k));
     if (tenantUpdates.length) {
       const setClause = tenantUpdates.map(([k]) => `${k} = ?`).join(', ');

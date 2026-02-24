@@ -23,9 +23,20 @@ async function ensureCODTable(tenantId) {
   `);
 }
 
+/* ── Ensure cod_collected column exists on orders ─────────── */
+async function ensureCodCollectedColumn() {
+  try {
+    const cols = await query("SHOW COLUMNS FROM orders LIKE 'cod_collected'");
+    if (!cols.length) {
+      await execute("ALTER TABLE orders ADD COLUMN cod_collected TINYINT NOT NULL DEFAULT 0 AFTER cod_amount");
+    }
+  } catch (e) { /* ignore if column already exists */ }
+}
+
 /* ── GET /api/cod/summary — COD overview per driver ───────── */
 router.get('/summary', async (req, res) => {
   try {
+    await ensureCodCollectedColumn();
     const rows = await query(
       `SELECT
          d.id AS driver_id,
@@ -74,6 +85,7 @@ router.get('/settlements', async (req, res) => {
 router.post('/settle', async (req, res) => {
   try {
     await ensureCODTable(req.tenantId);
+    await ensureCodCollectedColumn();
     const { driver_id, order_ids, amount, notes } = req.body;
 
     if (!driver_id) {
