@@ -267,7 +267,7 @@ router.patch('/:id/location', async (req, res) => {
 
     await execute(
       'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading) VALUES (?, ?, ?, ?, ?, ?)',
-      [req.params.id, order_id || null, lat, lng, speed || null, heading || null]
+      [req.params.id, order_id || null, lat, lng, speed ?? null, heading ?? null]
     );
 
     // Emit real-time location update
@@ -277,8 +277,8 @@ router.patch('/:id/location', async (req, res) => {
         driver_id: parseInt(req.params.id),
         lat: parseFloat(lat),
         lng: parseFloat(lng),
-        speed: speed || null,
-        heading: heading || null,
+        speed: speed ?? null,
+        heading: heading ?? null,
         order_id: order_id || null,
         timestamp: new Date().toISOString(),
       };
@@ -311,7 +311,7 @@ router.post('/:id/location', async (req, res) => {
 
     await execute(
       'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading) VALUES (?, ?, ?, ?, ?, ?)',
-      [req.params.id, order_id || null, dLat, dLng, speed || null, heading || null]
+      [req.params.id, order_id || null, dLat, dLng, speed ?? null, heading ?? null]
     );
 
     try {
@@ -319,7 +319,7 @@ router.post('/:id/location', async (req, res) => {
       const locationData = {
         driver_id: parseInt(req.params.id),
         lat: parseFloat(dLat), lng: parseFloat(dLng),
-        speed: speed || null, heading: heading || null,
+        speed: speed ?? null, heading: heading ?? null,
         order_id: order_id || null, timestamp: new Date().toISOString(),
       };
       // Emit to admin dashboard

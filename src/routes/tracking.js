@@ -95,6 +95,7 @@ router.get('/:token', async (req, res) => {
               o.recipient_address, o.recipient_area, o.recipient_emirate,
               o.recipient_lat, o.recipient_lng, o.scheduled_at,
               o.picked_up_at, o.delivered_at,
+              o.payment_method, o.cod_amount, o.delivery_fee,
               d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.vehicle_plate
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
