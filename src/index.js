@@ -6,6 +6,7 @@ import cookieParser from 'cookie-parser';
 import { config } from './config.js';
 import { initDatabase } from './lib/database.js';
 import { initSocket } from './lib/socket.js';
+import { ensurePushTable } from './lib/push.js';
 
 // Middleware
 import { tenantMiddleware } from './middleware/tenant.js';
@@ -101,6 +102,7 @@ app.use((err, _req, res, _next) => {
 async function start() {
   try {
     await initDatabase();
+    await ensurePushTable();
     const httpServer = http.createServer(app);
     initSocket(httpServer);
     httpServer.listen(config.port, () => {

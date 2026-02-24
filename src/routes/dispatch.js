@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { notifyDriverAssigned } from '../lib/notify.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -84,6 +85,11 @@ router.post('/assign', async (req, res) => {
 
     // Update driver status
     await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [driver_id]);
+
+    // ── Notify: driver assigned (SMS + Email + Push to driver & recipient) ──
+    notifyDriverAssigned({
+      order, driver, tenantId: req.tenantId,
+    }).catch(e => console.error('[Notify] Assign error:', e.message));
 
     return res.json({ success: true, message: `Order assigned to ${driver.full_name}` });
   } catch (err) {

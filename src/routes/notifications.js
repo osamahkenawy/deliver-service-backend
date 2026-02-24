@@ -2,21 +2,27 @@ import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { sendSMS, interpolate } from '../lib/sms.js';
+import { sendEmail, sendNotificationEmail } from '../lib/email.js';
+import { getVapidPublicKey, saveSubscription, removeSubscription, sendPushToUser, sendPushToTenant } from '../lib/push.js';
+import { sendCustomNotification } from '../lib/notify.js';
 
 const router = express.Router();
 router.use(authMiddleware);
 
-// GET /api/notifications
+// =================================================================
+//  GET /api/notifications — list all notifications (paginated)
+// =================================================================
 router.get('/', async (req, res) => {
   try {
-    const { type, status, page = 1, limit = 50 } = req.query;
+    const { type, status, channel, page = 1, limit = 50 } = req.query;
     const pg = parseInt(page, 10) || 1;
     const lim = parseInt(limit, 10) || 50;
     const offset = (pg - 1) * lim;
     let where = 'WHERE n.tenant_id = ?';
     const params = [req.tenantId];
-    if (type) { where += ' AND n.type = ?'; params.push(type); }
-    if (status) { where += ' AND n.status = ?'; params.push(status); }
+    if (type)    { where += ' AND n.type = ?';   params.push(type); }
+    if (channel) { where += ' AND n.type = ?';   params.push(channel); }
+    if (status)  { where += ' AND n.status = ?'; params.push(status); }
 
     const [{ total }] = await query(`SELECT COUNT(*) as total FROM notifications n ${where}`, params);
     const notifications = await query(
@@ -25,49 +31,89 @@ router.get('/', async (req, res) => {
        ${where} ORDER BY n.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
       params
     );
-    return res.json({ success: true, data: notifications, total });
+    return res.json({ success: true, data: notifications, total, pagination: { total, page: pg, limit: lim } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch notifications' });
   }
 });
 
-// POST /api/notifications/send — send a notification
+// =================================================================
+//  GET /api/notifications/stats — notification channel stats
+// =================================================================
+router.get('/stats', async (req, res) => {
+  try {
+    const [stats] = await query(`
+      SELECT
+        COUNT(*) as total,
+        SUM(type = 'sms')   as sms_count,
+        SUM(type = 'email') as email_count,
+        SUM(type = 'push')  as push_count,
+        SUM(status = 'sent')    as sent,
+        SUM(status = 'failed')  as failed,
+        SUM(status = 'pending') as pending,
+        SUM(DATE(created_at) = CURDATE()) as today
+      FROM notifications WHERE tenant_id = ?
+    `, [req.tenantId]);
+    return res.json({ success: true, data: stats });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch stats' });
+  }
+});
+
+// =================================================================
+//  POST /api/notifications/send — send via one or multiple channels
+// =================================================================
 router.post('/send', async (req, res) => {
   try {
-    const { type, recipient_phone, recipient_email, message, order_id, template_key } = req.body;
-    if (!type || !message) {
-      return res.status(400).json({ success: false, message: 'type and message required' });
+    const { channels = ['sms'], phone, email, message, subject, order_id, user_id } = req.body;
+    if (!message) {
+      return res.status(400).json({ success: false, message: 'message is required' });
     }
-    // Log to DB
-    const result = await execute(
-      `INSERT INTO notifications (tenant_id, type, recipient_phone, recipient_email, template_key, message, order_id, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      [req.tenantId, type, recipient_phone || null, recipient_email || null,
-       template_key || null, message, order_id || null]
-    );
-    // NOTE: Actual sending (Twilio/SMS) would be triggered here via an integration
-    // For now mark as sent immediately
-    await execute('UPDATE notifications SET status = ?, sent_at = NOW() WHERE id = ?', ['sent', result.insertId]);
-    return res.status(201).json({ success: true, message: 'Notification queued' });
+    if (!phone && !email && !user_id) {
+      return res.status(400).json({ success: false, message: 'Provide phone, email, or user_id' });
+    }
+
+    const results = await sendCustomNotification({
+      channels: Array.isArray(channels) ? channels : [channels],
+      phone, email, message, subject,
+      tenantId: req.tenantId,
+      orderId: order_id || null,
+      userId: user_id || null,
+    });
+
+    const anySent = Object.values(results).some(r => r?.success);
+    return res.status(anySent ? 200 : 422).json({
+      success: anySent,
+      results,
+      message: anySent ? 'Notification sent' : 'All channels failed',
+    });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to send notification' });
   }
 });
 
-// GET /api/notifications/templates — built-in message templates
+// =================================================================
+//  GET /api/notifications/templates
+// =================================================================
 router.get('/templates', async (req, res) => {
   const templates = [
-    { key: 'order_confirmed', label: 'Order Confirmed', type: 'whatsapp', message: 'Hi {name}, your order {order_number} has been confirmed and will be delivered soon.' },
-    { key: 'driver_assigned', label: 'Driver Assigned', type: 'sms', message: 'Your order {order_number} is assigned to driver {driver_name} ({driver_phone}).' },
-    { key: 'order_picked_up', label: 'Order Picked Up', type: 'sms', message: 'Your order {order_number} has been picked up and is on the way.' },
-    { key: 'order_delivered', label: 'Order Delivered', type: 'whatsapp', message: 'Hi {name}, your order {order_number} has been delivered successfully. Thank you!' },
-    { key: 'order_failed', label: 'Delivery Failed', type: 'sms', message: 'We were unable to deliver order {order_number}. Please contact us to reschedule.' },
-    { key: 'cod_collected', label: 'COD Collected', type: 'whatsapp', message: 'Cash on delivery of AED {amount} collected for order {order_number}.' },
+    { key: 'order_confirmed',  label: 'Order Confirmed',  channels: ['sms', 'email', 'push'], message: 'Hi {name}, your order {order_number} has been confirmed and will be delivered soon.' },
+    { key: 'driver_assigned',  label: 'Driver Assigned',  channels: ['sms', 'email', 'push'], message: 'Your order {order_number} is assigned to driver {driver_name} ({driver_phone}). Track: {tracking_url}' },
+    { key: 'order_picked_up',  label: 'Order Picked Up',  channels: ['sms', 'email', 'push'], message: 'Your order {order_number} has been picked up and is on the way.' },
+    { key: 'order_in_transit', label: 'Out for Delivery',  channels: ['sms', 'email', 'push'], message: 'Your order {order_number} is out for delivery. Expected shortly!' },
+    { key: 'order_delivered',  label: 'Order Delivered',   channels: ['sms', 'email', 'push'], message: 'Hi {name}, your order {order_number} has been delivered. Thank you!' },
+    { key: 'order_failed',     label: 'Delivery Failed',   channels: ['sms', 'email'],         message: 'We were unable to deliver order {order_number}. Please contact us to reschedule.' },
+    { key: 'cod_collected',    label: 'COD Collected',     channels: ['sms', 'email'],          message: 'Cash on delivery of AED {amount} collected for order {order_number}.' },
+    { key: 'order_returned',   label: 'Order Returned',    channels: ['sms', 'email'],          message: 'Order {order_number} is being returned to the hub.' },
   ];
   return res.json({ success: true, data: templates });
 });
 
-// POST /api/notifications/sms-test — manually send an SMS and log it
+// =================================================================
+//  SMS routes
+// =================================================================
+
+// POST /api/notifications/sms-test
 router.post('/sms-test', async (req, res) => {
   try {
     const { phone, message, order_id } = req.body;
@@ -83,15 +129,14 @@ router.post('/sms-test', async (req, res) => {
     );
     if (result.success) {
       return res.json({ success: true, sid: result.sid, message: 'SMS sent' });
-    } else {
-      return res.status(422).json({ success: false, message: result.error || 'SMS failed', logged: true });
     }
+    return res.status(422).json({ success: false, message: result.error || 'SMS failed', logged: true });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'SMS test failed' });
   }
 });
 
-// GET /api/notifications/sms-logs — recent SMS notifications
+// GET /api/notifications/sms-logs
 router.get('/sms-logs', async (req, res) => {
   try {
     const { page = 1, limit = 50 } = req.query;
@@ -110,6 +155,132 @@ router.get('/sms-logs', async (req, res) => {
     return res.json({ success: true, data: logs, total });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch SMS logs' });
+  }
+});
+
+// =================================================================
+//  Email routes
+// =================================================================
+
+// POST /api/notifications/email-test — send a test email
+router.post('/email-test', async (req, res) => {
+  try {
+    const { to, subject, message, order_id } = req.body;
+    if (!to || !message) {
+      return res.status(400).json({ success: false, message: 'to (email) and message required' });
+    }
+    const result = await sendNotificationEmail({
+      to,
+      subject: subject || 'Test Email from Trasealla Delivery',
+      title: subject || 'Test Notification',
+      body: `<p>${message}</p>`,
+      tenantId: req.tenantId,
+    });
+    const status = result.success ? 'sent' : 'failed';
+    await execute(
+      `INSERT INTO notifications (tenant_id, type, recipient_email, message, order_id, status, error_message, sent_at)
+       VALUES (?, 'email', ?, ?, ?, ?, ?, ${result.success ? 'NOW()' : 'NULL'})`,
+      [req.tenantId, to, message, order_id || null, status, result.error || null]
+    );
+    if (result.success) {
+      return res.json({ success: true, messageId: result.messageId, message: 'Email sent' });
+    }
+    return res.status(422).json({ success: false, message: result.error || 'Email failed', logged: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Email test failed' });
+  }
+});
+
+// GET /api/notifications/email-logs
+router.get('/email-logs', async (req, res) => {
+  try {
+    const { page = 1, limit = 50 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const [{ total }] = await query(
+      `SELECT COUNT(*) as total FROM notifications WHERE tenant_id = ? AND type = 'email'`,
+      [req.tenantId]
+    );
+    const logs = await query(
+      `SELECT n.*, o.order_number FROM notifications n
+       LEFT JOIN orders o ON n.order_id = o.id
+       WHERE n.tenant_id = ? AND n.type = 'email'
+       ORDER BY n.created_at DESC LIMIT ${parseInt(limit)} OFFSET ${offset}`,
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: logs, total });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch email logs' });
+  }
+});
+
+// =================================================================
+//  Push notification routes
+// =================================================================
+
+// GET /api/notifications/push/vapid-key — frontend needs this to subscribe
+router.get('/push/vapid-key', async (req, res) => {
+  const key = getVapidPublicKey();
+  if (!key) {
+    return res.status(503).json({ success: false, message: 'Push not configured (no VAPID keys)' });
+  }
+  return res.json({ success: true, data: { publicKey: key } });
+});
+
+// POST /api/notifications/push/subscribe — save browser push subscription
+router.post('/push/subscribe', async (req, res) => {
+  try {
+    const { subscription } = req.body;
+    if (!subscription?.endpoint || !subscription?.keys) {
+      return res.status(400).json({ success: false, message: 'Push subscription object required' });
+    }
+    await saveSubscription(
+      req.tenantId, req.user.id, subscription,
+      req.headers['user-agent'] || null
+    );
+    return res.json({ success: true, message: 'Push subscription saved' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to save subscription' });
+  }
+});
+
+// POST /api/notifications/push/unsubscribe
+router.post('/push/unsubscribe', async (req, res) => {
+  try {
+    const { endpoint } = req.body;
+    if (!endpoint) return res.status(400).json({ success: false, message: 'endpoint required' });
+    await removeSubscription(req.user.id, endpoint);
+    return res.json({ success: true, message: 'Unsubscribed' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to unsubscribe' });
+  }
+});
+
+// POST /api/notifications/push/test — test push to current user
+router.post('/push/test', async (req, res) => {
+  try {
+    const { title, body } = req.body;
+    const result = await sendPushToUser(req.user.id, {
+      title: title || 'Test Push',
+      body:  body  || 'This is a test push notification from Trasealla Delivery.',
+      url: '/notifications',
+    });
+    return res.json({ success: result.success, sent: result.sent, failed: result.failed });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Push test failed' });
+  }
+});
+
+// POST /api/notifications/push/broadcast — push to all tenant users
+router.post('/push/broadcast', async (req, res) => {
+  try {
+    const { title, body, url } = req.body;
+    if (!title || !body) {
+      return res.status(400).json({ success: false, message: 'title and body required' });
+    }
+    const result = await sendPushToTenant(req.tenantId, { title, body, url: url || '/' });
+    return res.json({ success: result.success, sent: result.sent, failed: result.failed });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Broadcast failed' });
   }
 });
 
