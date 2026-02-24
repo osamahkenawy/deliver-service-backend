@@ -40,7 +40,7 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
       [driver.id, req.tenantId]
     );
 
-    // Quick stats
+    // Quick stats — today
     const [statsRow] = await query(
       `SELECT
         SUM(status IN ('assigned','picked_up','in_transit')) as active,
@@ -48,6 +48,17 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
         SUM(status = 'failed') as failed_today,
         SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END) as revenue_today
        FROM orders WHERE driver_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
+      [driver.id, req.tenantId]
+    );
+
+    // All-time stats
+    const [allTime] = await query(
+      `SELECT
+        COUNT(*) as total_orders,
+        SUM(status = 'delivered') as total_delivered,
+        SUM(status = 'failed') as total_failed,
+        SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END) as total_revenue
+       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
       [driver.id, req.tenantId]
     );
 
@@ -61,6 +72,12 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
           delivered: parseInt(statsRow?.delivered_today || 0),
           failed:    parseInt(statsRow?.failed_today || 0),
           revenue:   parseFloat(statsRow?.revenue_today || 0),
+        },
+        allTimeStats: {
+          total_orders:    parseInt(allTime?.total_orders || 0),
+          total_delivered: parseInt(allTime?.total_delivered || 0),
+          total_failed:    parseInt(allTime?.total_failed || 0),
+          total_revenue:   parseFloat(allTime?.total_revenue || 0),
         },
       },
     });
