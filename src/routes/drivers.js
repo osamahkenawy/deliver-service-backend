@@ -129,14 +129,16 @@ router.get('/:id', async (req, res) => {
 });
 
 /* ── Helper: create a user account for a driver ── */
-async function createDriverAccount(tenantId, { full_name, phone, email }) {
+async function createDriverAccount(tenantId, { full_name, phone, email, password }) {
   // Generate username from name: lowercase, no spaces, + random suffix
   const base = full_name.toLowerCase().replace(/[^a-z0-9]/g, '').substring(0, 15);
   const suffix = Math.floor(1000 + Math.random() * 9000);
   const username = `${base}${suffix}`;
   // Always use unique email to avoid duplicate constraint
   const driverEmail = email ? `${base}${suffix}+${email}` : `${username}@driver.local`;
-  const rawPassword = `Driver@${suffix}`;
+  // Use the password set by admin; fall back to auto-generated default only if empty
+  const rawPassword = password && password.trim() ? password.trim() : `Driver@${suffix}`;
+  const isDefault = !(password && password.trim());
   const hashed = await bcrypt.hash(rawPassword, 12);
 
   const result = await execute(
@@ -144,7 +146,7 @@ async function createDriverAccount(tenantId, { full_name, phone, email }) {
      VALUES (?, ?, ?, ?, ?, ?, 'driver')`,
     [tenantId, full_name, username, driverEmail, phone || null, hashed]
   );
-  return { userId: result.insertId, username, password: rawPassword, email: driverEmail };
+  return { userId: result.insertId, username, password: rawPassword, email: driverEmail, isDefault };
 }
 
 // POST /api/drivers
@@ -159,9 +161,10 @@ router.post('/', async (req, res) => {
     }
 
     // 1. Auto-create a user account for the driver
+    const { password } = req.body;
     let account = null;
     try {
-      account = await createDriverAccount(req.tenantId, { full_name, phone, email });
+      account = await createDriverAccount(req.tenantId, { full_name, phone, email, password });
     } catch (accErr) {
       console.error('[Driver] Failed to create user account:', accErr.message);
     }
@@ -208,7 +211,7 @@ router.post('/', async (req, res) => {
 
     return res.status(201).json({
       success: true, data: driver,
-      account: account ? { username: account.username, password: account.password, email: account.email } : null,
+      account: account ? { username: account.username, password: account.password, email: account.email, isDefault: account.isDefault } : null,
       message: account
         ? `Driver created! Login: ${account.username} / ${account.password}`
         : 'Driver created (no account — create manually in Settings)',
