@@ -4,7 +4,23 @@ import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
-import { initDatabase } from './lib/database.js';
+import { initDatabase, execute } from './lib/database.js';
+
+// Add DB performance indexes at startup (safe — uses IF NOT EXISTS logic)
+async function addPerformanceIndexes() {
+  const idxs = [
+    { table: 'orders',           name: 'idx_tenant_status',  cols: '(tenant_id, status)' },
+    { table: 'orders',           name: 'idx_tenant_driver',  cols: '(tenant_id, driver_id)' },
+    { table: 'orders',           name: 'idx_tenant_created', cols: '(tenant_id, created_at)' },
+    { table: 'orders',           name: 'idx_tracking_token', cols: '(tracking_token)' },
+    { table: 'driver_locations', name: 'idx_driver_time',    cols: '(driver_id, created_at)' },
+  ];
+  for (const { table, name, cols } of idxs) {
+    try {
+      await execute(`ALTER TABLE ${table} ADD INDEX ${name} ${cols}`);
+    } catch (_) { /* index already exists — ignore */ }
+  }
+}
 import { initSocket } from './lib/socket.js';
 import { ensurePushTable } from './lib/push.js';
 
@@ -32,6 +48,7 @@ import settingsRoutes from './routes/settings.js';
 import statsRoutes from './routes/stats.js';
 import returnsRoutes from './routes/returns.js';
 import codRoutes from './routes/cod.js';
+import webhooksRoutes from './routes/webhooks.js';
 
 const app = express();
 
@@ -93,6 +110,7 @@ app.use('/api/settings', settingsRoutes);
 app.use('/api/stats', statsRoutes);
 app.use('/api/returns', returnsRoutes);
 app.use('/api/cod', codRoutes);
+app.use('/api/webhooks', webhooksRoutes);
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {
@@ -109,6 +127,7 @@ async function start() {
   try {
     await initDatabase();
     await ensurePushTable();
+    await addPerformanceIndexes();
     const httpServer = http.createServer(app);
     initSocket(httpServer);
     httpServer.listen(config.port, () => {

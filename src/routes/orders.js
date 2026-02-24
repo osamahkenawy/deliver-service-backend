@@ -3,6 +3,7 @@ import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { sendSMS, interpolate } from '../lib/sms.js';
 import { notifyOrderStatus } from '../lib/notify.js';
+import { dispatchWebhook, orderStatusToEvent } from '../lib/webhook-dispatcher.js';
 import crypto from 'crypto';
 
 const router = express.Router();
@@ -284,6 +285,12 @@ router.patch('/:id/status', async (req, res) => {
     notifyOrderStatus({
       order: enrichedOrder, status, tenantId: req.tenantId, changedBy: req.user.id,
     }).catch(e => console.error('[Notify] Error:', e.message));
+
+    // Fire outbound webhooks (non-blocking)
+    const webhookEvent = orderStatusToEvent(status);
+    if (webhookEvent) {
+      dispatchWebhook({ tenantId: req.tenantId, event: webhookEvent, data: enrichedOrder });
+    }
 
     return res.json({ success: true, message: `Order ${status}` });
   } catch (err) {

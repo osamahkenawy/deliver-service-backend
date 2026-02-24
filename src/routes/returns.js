@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { dispatchWebhook, returnStatusToEvent } from '../lib/webhook-dispatcher.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -158,6 +159,11 @@ router.patch('/:id/status', async (req, res) => {
     );
 
     res.json({ success: true, message: `Return status updated to ${status}` });
+
+    const webhookEvent = returnStatusToEvent(status);
+    if (webhookEvent) {
+      dispatchWebhook({ tenantId: req.tenantId, event: webhookEvent, data: { id: req.params.id, status } });
+    }
   } catch (err) {
     console.error('PATCH /returns/:id/status error:', err);
     res.status(500).json({ success: false, message: 'Failed to update return status' });
