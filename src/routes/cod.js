@@ -1,0 +1,136 @@
+import express from 'express';
+import { query, execute } from '../lib/database.js';
+import { authMiddleware } from '../middleware/auth.js';
+
+const router = express.Router();
+router.use(authMiddleware);
+
+/* ── Ensure cod_settlements table ─────────────────────────── */
+async function ensureCODTable(tenantId) {
+  await execute(`
+    CREATE TABLE IF NOT EXISTS cod_settlements (
+      id          INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id   INT NOT NULL,
+      driver_id   INT NOT NULL,
+      amount      DECIMAL(12,2) NOT NULL DEFAULT 0,
+      order_ids   JSON,
+      notes       TEXT,
+      settled_by  INT,
+      settled_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id),
+      INDEX idx_driver (driver_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+}
+
+/* ── GET /api/cod/summary — COD overview per driver ───────── */
+router.get('/summary', async (req, res) => {
+  try {
+    const rows = await query(
+      `SELECT
+         d.id AS driver_id,
+         d.full_name AS driver_name,
+         d.phone AS driver_phone,
+         COUNT(o.id) AS total_orders,
+         SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) AS delivered,
+         COALESCE(SUM(o.cod_amount), 0) AS total_cod,
+         COALESCE(SUM(CASE WHEN o.cod_collected = 1 THEN o.cod_amount ELSE 0 END), 0) AS collected,
+         COALESCE(SUM(CASE WHEN o.cod_collected = 0 OR o.cod_collected IS NULL THEN o.cod_amount ELSE 0 END), 0) AS pending
+       FROM orders o
+       INNER JOIN drivers d ON o.driver_id = d.id
+       WHERE o.tenant_id = ? AND o.payment_method = 'cod'
+       GROUP BY d.id
+       ORDER BY pending DESC`,
+      [req.tenantId]
+    );
+    res.json({ success: true, drivers: rows });
+  } catch (err) {
+    console.error('GET /cod/summary error:', err);
+    res.status(500).json({ success: false, message: 'Failed to fetch COD summary' });
+  }
+});
+
+/* ── GET /api/cod/settlements — settlement history ────────── */
+router.get('/settlements', async (req, res) => {
+  try {
+    await ensureCODTable(req.tenantId);
+    const rows = await query(
+      `SELECT s.*, d.full_name AS driver_name
+       FROM cod_settlements s
+       LEFT JOIN drivers d ON s.driver_id = d.id
+       WHERE s.tenant_id = ?
+       ORDER BY s.settled_at DESC
+       LIMIT 100`,
+      [req.tenantId]
+    );
+    res.json({ success: true, settlements: rows });
+  } catch (err) {
+    console.error('GET /cod/settlements error:', err);
+    res.status(500).json({ success: false, message: 'Failed to fetch settlements' });
+  }
+});
+
+/* ── POST /api/cod/settle — settle COD for a driver ───────── */
+router.post('/settle', async (req, res) => {
+  try {
+    await ensureCODTable(req.tenantId);
+    const { driver_id, order_ids, amount, notes } = req.body;
+
+    if (!driver_id) {
+      return res.status(400).json({ success: false, message: 'driver_id is required' });
+    }
+
+    // Get all unsettled COD orders for the driver
+    let targetOrders;
+    if (order_ids && order_ids.length) {
+      targetOrders = await query(
+        `SELECT id, cod_amount FROM orders
+         WHERE tenant_id = ? AND driver_id = ? AND payment_method = 'cod'
+           AND cod_collected = 1 AND id IN (${order_ids.map(() => '?').join(',')})`,
+        [req.tenantId, driver_id, ...order_ids]
+      );
+    } else {
+      targetOrders = await query(
+        `SELECT id, cod_amount FROM orders
+         WHERE tenant_id = ? AND driver_id = ? AND payment_method = 'cod'
+           AND cod_collected = 1 AND status = 'delivered'`,
+        [req.tenantId, driver_id]
+      );
+    }
+
+    if (!targetOrders.length) {
+      return res.status(400).json({ success: false, message: 'No COD orders to settle for this driver' });
+    }
+
+    const settledAmount = amount || targetOrders.reduce((sum, o) => sum + Number(o.cod_amount || 0), 0);
+    const settledIds = targetOrders.map(o => o.id);
+
+    // Record settlement
+    await execute(
+      `INSERT INTO cod_settlements (tenant_id, driver_id, amount, order_ids, notes, settled_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, driver_id, settledAmount, JSON.stringify(settledIds), notes || null, req.user?.id || null]
+    );
+
+    // Mark orders as settled (optional: add cod_settled column or use a flag)
+    // For now we mark cod_collected = 2 to indicate "settled"
+    if (settledIds.length) {
+      await execute(
+        `UPDATE orders SET cod_collected = 2
+         WHERE tenant_id = ? AND id IN (${settledIds.map(() => '?').join(',')})`,
+        [req.tenantId, ...settledIds]
+      );
+    }
+
+    res.json({
+      success: true,
+      message: `Settled ${settledAmount.toFixed(2)} for ${settledIds.length} orders`,
+      settlement: { driver_id, amount: settledAmount, order_count: settledIds.length },
+    });
+  } catch (err) {
+    console.error('POST /cod/settle error:', err);
+    res.status(500).json({ success: false, message: 'Failed to settle COD' });
+  }
+});
+
+export default router;

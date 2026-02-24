@@ -30,6 +30,8 @@ import reportsRoutes from './routes/reports.js';
 import integrationsRoutes from './routes/integrations.js';
 import settingsRoutes from './routes/settings.js';
 import statsRoutes from './routes/stats.js';
+import returnsRoutes from './routes/returns.js';
+import codRoutes from './routes/cod.js';
 
 const app = express();
 
@@ -89,6 +91,8 @@ app.use('/api/reports', reportsRoutes);
 app.use('/api/integrations', integrationsRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/stats', statsRoutes);
+app.use('/api/returns', returnsRoutes);
+app.use('/api/cod', codRoutes);
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {
