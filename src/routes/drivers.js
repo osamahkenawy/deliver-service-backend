@@ -56,7 +56,10 @@ router.get('/live-locations', async (req, res) => {
       `SELECT d.id, d.full_name, d.phone, d.vehicle_type, d.status, d.zone_id,
               z.name as zone_name,
               dl.lat as last_lat, dl.lng as last_lng, dl.speed, dl.heading, dl.recorded_at as last_ping,
-              (SELECT order_number FROM orders o WHERE o.driver_id = d.id AND o.status IN ('assigned','picked_up','in_transit') ORDER BY o.created_at DESC LIMIT 1) as current_order
+              ao.order_number as current_order,
+              ao.sender_lat as pickup_lat, ao.sender_lng as pickup_lng,
+              ao.recipient_lat as delivery_lat, ao.recipient_lng as delivery_lng,
+              ao.recipient_name, ao.recipient_address, ao.status as order_status
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
        LEFT JOIN (
@@ -64,6 +67,13 @@ router.get('/live-locations', async (req, res) => {
          FROM driver_locations
          WHERE id IN (SELECT MAX(id) FROM driver_locations GROUP BY driver_id)
        ) dl ON dl.driver_id = d.id
+       LEFT JOIN (
+         SELECT o.driver_id, o.order_number, o.sender_lat, o.sender_lng,
+                o.recipient_lat, o.recipient_lng, o.recipient_name, o.recipient_address, o.status
+         FROM orders o
+         WHERE o.status IN ('assigned','picked_up','in_transit')
+           AND o.id = (SELECT MAX(o2.id) FROM orders o2 WHERE o2.driver_id = o.driver_id AND o2.status IN ('assigned','picked_up','in_transit'))
+       ) ao ON ao.driver_id = d.id
        WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'`,
       [req.tenantId]
     );
