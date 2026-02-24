@@ -5,6 +5,70 @@ import { sendSMS, interpolate } from '../lib/sms.js';
 
 const router = express.Router();
 
+// GET /api/tracking/my-orders — DRIVER: my assigned orders (authenticated)
+router.get('/my-orders', authMiddleware, async (req, res) => {
+  try {
+    // Find driver record linked to this user
+    const [driver] = await query(
+      'SELECT id, full_name, status FROM drivers WHERE user_id = ? AND tenant_id = ?',
+      [req.user.id, req.tenantId]
+    );
+    if (!driver) {
+      return res.status(404).json({ success: false, message: 'No driver profile linked to your account' });
+    }
+
+    const { status: filterStatus } = req.query;
+    let statusFilter = "('assigned','picked_up','in_transit')"; // active by default
+    if (filterStatus === 'completed') statusFilter = "('delivered')";
+    else if (filterStatus === 'failed')    statusFilter = "('failed','returned','cancelled')";
+    else if (filterStatus === 'all')       statusFilter = "('assigned','picked_up','in_transit','delivered','failed','returned','cancelled')";
+
+    const orders = await query(
+      `SELECT o.id, o.order_number, o.tracking_token, o.status, o.order_type,
+              o.recipient_name, o.recipient_phone, o.recipient_address, o.recipient_area,
+              o.recipient_emirate, o.recipient_lat, o.recipient_lng,
+              o.sender_name, o.payment_method, o.cod_amount, o.delivery_fee,
+              o.category, o.weight_kg, o.special_instructions, o.notes,
+              o.picked_up_at, o.delivered_at, o.failed_at, o.in_transit_at,
+              o.created_at, z.name as zone_name, c.full_name as client_name
+       FROM orders o
+       LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE o.driver_id = ? AND o.tenant_id = ? AND o.status IN ${statusFilter}
+       ORDER BY FIELD(o.status, 'in_transit','picked_up','assigned','delivered','failed','returned','cancelled'), o.created_at DESC`,
+      [driver.id, req.tenantId]
+    );
+
+    // Quick stats
+    const [statsRow] = await query(
+      `SELECT
+        SUM(status IN ('assigned','picked_up','in_transit')) as active,
+        SUM(status = 'delivered') as delivered_today,
+        SUM(status = 'failed') as failed_today,
+        SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END) as revenue_today
+       FROM orders WHERE driver_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
+      [driver.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        driver: { id: driver.id, name: driver.full_name, status: driver.status },
+        orders,
+        stats: {
+          active:    parseInt(statsRow?.active || 0),
+          delivered: parseInt(statsRow?.delivered_today || 0),
+          failed:    parseInt(statsRow?.failed_today || 0),
+          revenue:   parseFloat(statsRow?.revenue_today || 0),
+        },
+      },
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to load driver orders' });
+  }
+});
+
 // GET /api/tracking/:token — PUBLIC (no auth needed for customers)
 router.get('/:token', async (req, res) => {
   try {
@@ -150,6 +214,19 @@ router.post('/:token/scan', authMiddleware, async (req, res) => {
   }
 });
 
+/* ── Status transition map (driver-side) ──────────────────────── */
+const DRIVER_TRANSITIONS = {
+  pending:    ['confirmed', 'cancelled'],
+  confirmed:  ['picked_up', 'cancelled'],
+  assigned:   ['picked_up', 'cancelled'],
+  picked_up:  ['in_transit', 'failed', 'returned'],
+  in_transit: ['delivered', 'failed', 'returned'],
+  delivered:  [],
+  failed:     ['returned', 'confirmed'],
+  returned:   [],
+  cancelled:  [],
+};
+
 // PATCH /api/tracking/:token/status — DRIVER: update status by token (authenticated)
 router.patch('/:token/status', authMiddleware, async (req, res) => {
   try {
@@ -164,16 +241,35 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
+    // Validate status transition
+    const allowed = DRIVER_TRANSITIONS[order.status] || [];
+    if (order.status !== status && !allowed.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot change from "${order.status}" to "${status}". Allowed: ${allowed.join(', ') || 'none'}`,
+      });
+    }
+
     const timestamps = {};
     if (status === 'picked_up')  timestamps.picked_up_at  = new Date();
+    if (status === 'in_transit') timestamps.in_transit_at = new Date();
     if (status === 'delivered')  timestamps.delivered_at  = new Date();
     if (status === 'failed')     timestamps.failed_at     = new Date();
-    if (status === 'in_transit') timestamps.in_transit_at = new Date();
+    if (status === 'returned')   timestamps.returned_at   = new Date();
+    if (status === 'cancelled')  timestamps.cancelled_at  = new Date();
 
-    const setClause = ['status = ?', ...Object.keys(timestamps).map(k => `${k} = ?`)].join(', ');
+    // Handle COD collection on delivery
+    const extraFields = {};
+    if (status === 'delivered' && cod_collected_amount != null && parseFloat(cod_collected_amount) > 0) {
+      extraFields.cod_amount = parseFloat(cod_collected_amount);
+      extraFields.payment_status = 'paid';
+    }
+
+    const allFields = { ...timestamps, ...extraFields };
+    const setClause = ['status = ?', ...Object.keys(allFields).map(k => `${k} = ?`)].join(', ');
     await execute(
       `UPDATE orders SET ${setClause} WHERE id = ? AND tenant_id = ?`,
-      [status, ...Object.values(timestamps), order.id, req.tenantId]
+      [status, ...Object.values(allFields), order.id, req.tenantId]
     );
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
@@ -183,6 +279,17 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
     // If delivered, increment driver delivery count
     if (status === 'delivered' && order.driver_id) {
       await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
+    }
+
+    // Release driver back to available when order reaches terminal status
+    if (['delivered','failed','returned','cancelled'].includes(status) && order.driver_id) {
+      const stillActive = await query(
+        "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+        [order.driver_id, order.id]
+      );
+      if (!stillActive.length) {
+        await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [order.driver_id]);
+      }
     }
 
     // SMS notification on key status changes

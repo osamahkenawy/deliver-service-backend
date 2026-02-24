@@ -203,6 +203,19 @@ router.post('/', async (req, res) => {
   }
 });
 
+/* ── Status transition map ─────────────────────────────────────── */
+const VALID_TRANSITIONS = {
+  pending:    ['confirmed', 'cancelled'],
+  confirmed:  ['assigned', 'picked_up', 'cancelled'],
+  assigned:   ['picked_up', 'cancelled', 'confirmed'],
+  picked_up:  ['in_transit', 'failed', 'returned'],
+  in_transit: ['delivered', 'failed', 'returned'],
+  delivered:  [],
+  failed:     ['returned', 'confirmed'],
+  returned:   [],
+  cancelled:  ['pending'],
+};
+
 // PATCH /api/orders/:id/status — update order status
 router.patch('/:id/status', async (req, res) => {
   try {
@@ -214,10 +227,22 @@ router.patch('/:id/status', async (req, res) => {
     const [order] = await query('SELECT * FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
+    // Validate status transition
+    const allowed = VALID_TRANSITIONS[order.status] || [];
+    if (order.status !== status && !allowed.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot change from "${order.status}" to "${status}". Allowed: ${allowed.join(', ') || 'none'}`,
+      });
+    }
+
     const timestamps = {};
-    if (status === 'picked_up') timestamps.picked_up_at = new Date();
-    if (status === 'delivered') timestamps.delivered_at = new Date();
-    if (status === 'failed') timestamps.failed_at = new Date();
+    if (status === 'picked_up')  timestamps.picked_up_at  = new Date();
+    if (status === 'in_transit') timestamps.in_transit_at = new Date();
+    if (status === 'delivered')  timestamps.delivered_at  = new Date();
+    if (status === 'failed')     timestamps.failed_at     = new Date();
+    if (status === 'returned')   timestamps.returned_at   = new Date();
+    if (status === 'cancelled')  timestamps.cancelled_at  = new Date();
 
     const setClause = ['status = ?', ...Object.keys(timestamps).map(k => `${k} = ?`)].join(', ');
     const setValues = [status, ...Object.values(timestamps), req.params.id, req.tenantId];
@@ -233,13 +258,24 @@ router.patch('/:id/status', async (req, res) => {
       await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
     }
 
+    // Release driver back to available when order reaches a terminal or final-leg status
+    if (['delivered','failed','returned','cancelled'].includes(status) && order.driver_id) {
+      const stillActive = await query(
+        "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+        [order.driver_id, order.id]
+      );
+      if (!stillActive.length) {
+        await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [order.driver_id]);
+      }
+    }
+
     // SMS triggers for key status changes
     const smsTemplates = {
-      confirmed:     'Hi {recipient_name}, your order {order_number} is confirmed and will be delivered soon.',
-      out_for_delivery: 'Your order {order_number} is out for delivery. Expected shortly!',
-      picked_up:     'Your order {order_number} has been picked up by the driver and is on its way.',
-      delivered:     'Hi {recipient_name}, your order {order_number} has been delivered. Thank you!',
-      failed:        'We were unable to deliver order {order_number}. Please contact us to reschedule.',
+      confirmed:  'Hi {recipient_name}, your order {order_number} is confirmed and will be delivered soon.',
+      picked_up:  'Your order {order_number} has been picked up by the driver and is on its way.',
+      in_transit: 'Your order {order_number} is out for delivery. Expected shortly!',
+      delivered:  'Hi {recipient_name}, your order {order_number} has been delivered. Thank you!',
+      failed:     'We were unable to deliver order {order_number}. Please contact us to reschedule.',
     };
     if (smsTemplates[status] && order.recipient_phone) {
       const body = interpolate(smsTemplates[status], {
@@ -247,12 +283,11 @@ router.patch('/:id/status', async (req, res) => {
         order_number:   order.order_number,
       });
       const smsResult = await sendSMS(order.recipient_phone, body);
-      // Log notification regardless of SMS send outcome
       await execute(
         `INSERT INTO notifications (tenant_id, type, recipient_phone, message, order_id, status, sent_at)
          VALUES (?, 'sms', ?, ?, ?, ?, NOW())`,
         [req.tenantId, order.recipient_phone, body, order.id, smsResult.success ? 'sent' : 'failed']
-      ).catch(() => {}); // non-blocking
+      ).catch(() => {});
     }
 
     return res.json({ success: true, message: `Order ${status}` });
