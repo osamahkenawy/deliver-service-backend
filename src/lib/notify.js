@@ -22,6 +22,37 @@ import { sendEmail, buildOrderStatusEmail, getTenantBranding } from './email.js'
 import { sendPushToUser, sendPushToTenant } from './push.js';
 import { getIO } from './socket.js';
 
+// ─── In-App notification helper ───────────────────────────────
+/**
+ * Create an in-app notification record for a specific user.
+ * These appear in the notification bell dropdown.
+ */
+export async function createInAppNotification({ tenantId, userId, title, body, type = 'info', icon = '🔔', link = null, orderId = null }) {
+  try {
+    const result = await execute(
+      `INSERT INTO user_notifications (tenant_id, user_id, title, body, type, icon, link, order_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [tenantId, userId, title, body, type, icon, link || null, orderId || null]
+    );
+
+    // Push real-time via Socket.io so UI updates instantly
+    try {
+      const io = getIO();
+      io.to(`user:${userId}`).emit('notification:new', {
+        id: result.insertId,
+        title, body, type, icon, link, order_id: orderId,
+        is_read: false,
+        created_at: new Date().toISOString(),
+      });
+    } catch (_) { /* socket may not be ready */ }
+
+    return { success: true, id: result.insertId };
+  } catch (e) {
+    console.error('[InApp] Failed to create in-app notification:', e.message);
+    return { success: false, error: e.message };
+  }
+}
+
 // ─── Status metadata ──────────────────────────────────────────
 const STATUS_META = {
   pending:    { emoji: '🕐', label: 'Pending',          color: '#f59e0b' },
@@ -259,6 +290,48 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
   }
 
   // ──────────────────────────────────────
+  //  5b. In-app notifications (driver + admin team)
+  // ──────────────────────────────────────
+  try {
+    // In-app to driver
+    if (order.driver_id) {
+      const [drv] = await query('SELECT user_id FROM drivers WHERE id = ?', [order.driver_id]);
+      if (drv?.user_id) {
+        const driverTmpl = PUSH_TEMPLATES.driver[status];
+        if (driverTmpl) {
+          await createInAppNotification({
+            tenantId, userId: drv.user_id,
+            title: interpolate(driverTmpl.title, vars),
+            body: interpolate(driverTmpl.body, vars),
+            type: 'order_update', icon: meta.emoji,
+            link: '/driver/orders', orderId: order.id,
+          });
+        }
+      }
+    }
+
+    // In-app to admin/ops team
+    const adminTmpl = PUSH_TEMPLATES.admin[status];
+    if (adminTmpl) {
+      const adminUsers = await query(
+        "SELECT id FROM users WHERE tenant_id = ? AND role IN ('admin','manager','dispatcher') AND id != ?",
+        [tenantId, changedBy || 0]
+      );
+      for (const au of adminUsers) {
+        await createInAppNotification({
+          tenantId, userId: au.id,
+          title: interpolate(adminTmpl.title, vars),
+          body: interpolate(adminTmpl.body, vars),
+          type: 'order_update', icon: meta.emoji,
+          link: `/orders`, orderId: order.id,
+        }).catch(() => {});
+      }
+    }
+  } catch (e) {
+    console.error('[Notify] In-app error:', e.message);
+  }
+
+  // ──────────────────────────────────────
   //  6. Socket.io real-time event
   // ──────────────────────────────────────
   try {
@@ -337,6 +410,81 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
       });
     } catch (e) { /* non-blocking */ }
   }
+
+  // Email to the DRIVER's own account email
+  if (driver.user_id) {
+    try {
+      const [driverUser] = await query('SELECT email, full_name FROM users WHERE id = ?', [driver.user_id]);
+      if (driverUser?.email) {
+        const branding = await getTenantBranding(tenantId);
+        const { sendNotificationEmail } = await import('./email.js');
+        const dispatchDate = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+        const dispatchTime = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+        await sendNotificationEmail({
+          to: driverUser.email,
+          subject: `📋 New Delivery Assigned — ${order.order_number}`,
+          title: '📋 New Delivery Assignment',
+          body: `
+            <p>Hi <strong>${driverUser.full_name || 'Driver'}</strong>,</p>
+            <p>A new delivery has been assigned to you:</p>
+            <table style="width:100%;border-collapse:collapse;margin:16px 0;">
+              <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;width:140px;">Order</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.order_number}</td></tr>
+              <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Recipient</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.recipient_name || '—'}</td></tr>
+              <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Phone</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.recipient_phone || '—'}</td></tr>
+              <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Pickup From</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.pickup_address || order.sender_address || '—'}</td></tr>
+              <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Deliver To</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.recipient_address || '—'}</td></tr>
+              ${order.cod_amount ? `<tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">COD Amount</td><td style="padding:8px 12px;border:1px solid #e2e8f0;color:#f97316;font-weight:700;">AED ${parseFloat(order.cod_amount).toFixed(2)}</td></tr>` : ''}
+              <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Dispatch Date</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${dispatchDate}</td></tr>
+              <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Dispatch Time</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${dispatchTime}</td></tr>
+              ${order.notes ? `<tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Notes</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.notes}</td></tr>` : ''}
+            </table>
+            <p>Please log in to your driver dashboard to view full details and start the delivery.</p>
+          `,
+          ctaText: 'View My Deliveries',
+          ctaUrl: `${config.frontendUrl || 'http://localhost:5173'}/driver/orders`,
+          tenantId,
+        });
+        await logNotification({
+          tenantId, type: 'email', recipientEmail: driverUser.email,
+          templateKey: 'driver_assignment_email', message: `Driver assignment email for ${order.order_number}`,
+          orderId: order.id, driverId: driver.id, userId: driver.user_id, status: 'sent',
+        });
+      }
+    } catch (e) {
+      console.error('[Notify] Driver email error:', e.message);
+    }
+  }
+
+  // In-app notification to the driver
+  if (driver.user_id) {
+    try {
+      const dispatchDateStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      await createInAppNotification({
+        tenantId, userId: driver.user_id,
+        title: '📋 New Delivery Assigned',
+        body: `Order ${order.order_number} to ${order.recipient_name || 'customer'}. Pickup from ${order.pickup_address || order.sender_address || 'hub'}. Dispatched: ${dispatchDateStr}${order.cod_amount ? '. COD: AED ' + parseFloat(order.cod_amount).toFixed(2) : ''}`,
+        type: 'assignment', icon: '📋',
+        link: '/driver/orders', orderId: order.id,
+      });
+    } catch (e) { /* non-blocking */ }
+  }
+
+  // In-app notification to admin team
+  try {
+    const adminUsers = await query(
+      "SELECT id FROM users WHERE tenant_id = ? AND role IN ('admin','manager','dispatcher')",
+      [tenantId]
+    );
+    for (const au of adminUsers) {
+      await createInAppNotification({
+        tenantId, userId: au.id,
+        title: '👤 Driver Assigned',
+        body: `${vars.driver_name} assigned to order ${order.order_number}`,
+        type: 'assignment', icon: '👤',
+        link: `/orders`, orderId: order.id,
+      }).catch(() => {});
+    }
+  } catch (e) { /* non-blocking */ }
 
   // Socket
   try {

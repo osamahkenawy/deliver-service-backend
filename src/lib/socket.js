@@ -29,6 +29,12 @@ export function initSocket(httpServer) {
       console.log(`[Socket.io] Socket ${socket.id} joined tenant:${tenantId}`);
     });
 
+    // User joins their personal room for in-app notifications
+    socket.on('join-user', (userId) => {
+      socket.join(`user:${userId}`);
+      console.log(`[Socket.io] Socket ${socket.id} joined user:${userId}`);
+    });
+
     socket.on('disconnect', () => {
       console.log(`[Socket.io] Client disconnected: ${socket.id}`);
     });

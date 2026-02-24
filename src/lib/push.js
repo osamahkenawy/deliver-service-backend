@@ -43,6 +43,28 @@ export async function ensurePushTable() {
       FOREIGN KEY (user_id)   REFERENCES users(id)   ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
   `).catch(() => {});
+
+  // User in-app notifications table
+  await execute(`
+    CREATE TABLE IF NOT EXISTS user_notifications (
+      id            INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id     INT NOT NULL,
+      user_id       INT NOT NULL,
+      title         VARCHAR(255) NOT NULL,
+      body          TEXT NOT NULL,
+      type          VARCHAR(50)  DEFAULT 'info',
+      icon          VARCHAR(10)  DEFAULT '🔔',
+      link          VARCHAR(500) DEFAULT NULL,
+      order_id      INT          DEFAULT NULL,
+      is_read       BOOLEAN      DEFAULT FALSE,
+      created_at    TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+      read_at       TIMESTAMP    NULL,
+      KEY idx_un_user     (user_id, is_read),
+      KEY idx_un_tenant   (tenant_id),
+      FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id)   REFERENCES users(id)   ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+  `).catch(() => {});
 }
 
 /**

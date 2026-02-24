@@ -207,6 +207,11 @@ router.post('/auto-assign', async (req, res) => {
     );
     await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [best.id]);
 
+    // Notify driver (email + push + in-app + SMS to recipient)
+    notifyDriverAssigned({
+      order, driver: best, tenantId: req.tenantId,
+    }).catch(e => console.error('[Notify] Auto-assign error:', e.message));
+
     return res.json({
       success: true,
       message: `Auto-assigned to ${best.full_name}`,
@@ -285,6 +290,11 @@ router.post('/auto-assign-all', async (req, res) => {
       driverLoad[best.id]++;
       assigned++;
       results.push({ order_id: order.id, order_number: order.order_number, driver: best.full_name });
+
+      // Notify each driver per assignment
+      notifyDriverAssigned({
+        order, driver: best, tenantId: req.tenantId,
+      }).catch(() => {});
     }
 
     // Mark loaded drivers as busy

@@ -219,7 +219,7 @@ router.post('/:token/scan', authMiddleware, async (req, res) => {
 const DRIVER_TRANSITIONS = {
   pending:    ['confirmed', 'cancelled'],
   confirmed:  ['picked_up', 'cancelled'],
-  assigned:   ['picked_up', 'cancelled'],
+  assigned:   ['picked_up', 'in_transit', 'cancelled'],
   picked_up:  ['in_transit', 'failed', 'returned'],
   in_transit: ['delivered', 'failed', 'returned'],
   delivered:  [],
@@ -253,7 +253,13 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
 
     const timestamps = {};
     if (status === 'picked_up')  timestamps.picked_up_at  = new Date();
-    if (status === 'in_transit') timestamps.in_transit_at = new Date();
+    if (status === 'in_transit') {
+      timestamps.in_transit_at = new Date();
+      // If jumping from assigned straight to in_transit, also stamp picked_up_at
+      if (order.status === 'assigned' || order.status === 'confirmed') {
+        timestamps.picked_up_at = new Date();
+      }
+    }
     if (status === 'delivered')  timestamps.delivered_at  = new Date();
     if (status === 'failed')     timestamps.failed_at     = new Date();
     if (status === 'returned')   timestamps.returned_at   = new Date();
@@ -317,6 +323,54 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Status update failed' });
+  }
+});
+
+// POST /api/tracking/start-trip — DRIVER: batch-start all assigned orders (assigned → in_transit)
+router.post('/start-trip', authMiddleware, async (req, res) => {
+  try {
+    const [driver] = await query(
+      'SELECT id, full_name FROM drivers WHERE user_id = ? AND tenant_id = ?',
+      [req.user.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'No driver profile' });
+
+    const assignedOrders = await query(
+      "SELECT id, order_number, tracking_token, recipient_phone, recipient_name, driver_id " +
+      "FROM orders WHERE driver_id = ? AND tenant_id = ? AND status = 'assigned'",
+      [driver.id, req.tenantId]
+    );
+    if (!assignedOrders.length) {
+      return res.json({ success: true, message: 'No assigned orders to start', started: 0 });
+    }
+
+    const now = new Date();
+    const { lat, lng } = req.body || {};
+
+    for (const order of assignedOrders) {
+      await execute(
+        'UPDATE orders SET status = ?, picked_up_at = ?, in_transit_at = ? WHERE id = ? AND tenant_id = ?',
+        ['in_transit', now, now, order.id, req.tenantId]
+      );
+      await execute(
+        'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+        [order.id, 'in_transit', req.user.id, 'Batch start trip — auto-advanced from assigned', lat || null, lng || null]
+      );
+      // Fire notification
+      notifyOrderStatus({
+        order: { ...order, driver_name: driver.full_name },
+        status: 'in_transit', tenantId: req.tenantId, changedBy: req.user.id,
+      }).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      message: `Trip started! ${assignedOrders.length} order(s) now in transit`,
+      started: assignedOrders.length,
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ success: false, message: 'Failed to start trip' });
   }
 });
 
