@@ -97,6 +97,16 @@ router.post('/users', async (req, res) => {
 // DELETE /api/settings/users/:id
 router.delete('/users/:id', async (req, res) => {
   try {
+    // Prevent deleting yourself
+    if (String(req.params.id) === String(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'You cannot deactivate your own account' });
+    }
+    // Prevent deleting the tenant owner
+    const [target] = await query('SELECT id, is_owner, role FROM users WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!target) return res.status(404).json({ success: false, message: 'User not found' });
+    if (target.is_owner) {
+      return res.status(403).json({ success: false, message: 'The tenant owner account cannot be deactivated' });
+    }
     await execute('UPDATE users SET is_active = FALSE WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     return res.json({ success: true, message: 'User deactivated' });
   } catch (err) {

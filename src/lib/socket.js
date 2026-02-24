@@ -35,6 +35,12 @@ export function initSocket(httpServer) {
       console.log(`[Socket.io] Socket ${socket.id} joined user:${userId}`);
     });
 
+    // Customer joins a tracking room to watch live driver location
+    socket.on('join-tracking', (trackingToken) => {
+      socket.join(`track:${trackingToken}`);
+      console.log(`[Socket.io] Socket ${socket.id} joined track:${trackingToken}`);
+    });
+
     socket.on('disconnect', () => {
       console.log(`[Socket.io] Client disconnected: ${socket.id}`);
     });

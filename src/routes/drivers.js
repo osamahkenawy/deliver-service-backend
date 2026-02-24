@@ -270,8 +270,7 @@ router.patch('/:id/location', async (req, res) => {
     // Emit real-time location update
     try {
       const io = getIO();
-      // Emit to tenant-specific room so only relevant admins see it
-      io.to(`tenant:${req.tenantId}`).emit('driver:location', {
+      const locationData = {
         driver_id: parseInt(req.params.id),
         lat: parseFloat(lat),
         lng: parseFloat(lng),
@@ -279,7 +278,18 @@ router.patch('/:id/location', async (req, res) => {
         heading: heading || null,
         order_id: order_id || null,
         timestamp: new Date().toISOString(),
-      });
+      };
+      // Emit to tenant-specific room so only relevant admins see it
+      io.to(`tenant:${req.tenantId}`).emit('driver:location', locationData);
+
+      // Also emit to public tracking rooms for customers watching their order
+      const activeOrders = await query(
+        "SELECT tracking_token FROM orders WHERE driver_id = ? AND tenant_id = ? AND status IN ('picked_up','in_transit')",
+        [req.params.id, req.tenantId]
+      );
+      for (const o of activeOrders) {
+        io.to(`track:${o.tracking_token}`).emit('driver:location', locationData);
+      }
     } catch (_) { /* socket not critical */ }
 
     return res.json({ success: true });

@@ -75,7 +75,8 @@ router.get('/:token', async (req, res) => {
   try {
     const [order] = await query(
       `SELECT o.order_number, o.status, o.order_type, o.recipient_name,
-              o.recipient_address, o.recipient_emirate, o.scheduled_at,
+              o.recipient_address, o.recipient_area, o.recipient_emirate,
+              o.recipient_lat, o.recipient_lng, o.scheduled_at,
               o.picked_up_at, o.delivered_at,
               d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.vehicle_plate
        FROM orders o
@@ -296,6 +297,8 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
       );
       if (!stillActive.length) {
         await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [order.driver_id]);
+        // Auto-cleanup GPS tracking data when driver has no more active orders
+        await execute('DELETE FROM driver_locations WHERE driver_id = ?', [order.driver_id]).catch(() => {});
       }
     }
 
