@@ -55,15 +55,15 @@ export async function createInAppNotification({ tenantId, userId, title, body, t
 
 // ─── Status metadata ──────────────────────────────────────────
 const STATUS_META = {
-  pending:    { emoji: '🕐', label: 'Pending',          color: '#f59e0b' },
-  confirmed:  { emoji: '✅', label: 'Confirmed',        color: '#10b981' },
-  assigned:   { emoji: '👤', label: 'Assigned',          color: '#6366f1' },
-  picked_up:  { emoji: '📦', label: 'Picked Up',        color: '#3b82f6' },
-  in_transit: { emoji: '🚗', label: 'Out for Delivery',  color: '#f97316' },
-  delivered:  { emoji: '🎉', label: 'Delivered',        color: '#16a34a' },
-  failed:     { emoji: '❌', label: 'Delivery Failed',   color: '#dc2626' },
-  returned:   { emoji: '↩️', label: 'Returned to Hub',  color: '#8b5cf6' },
-  cancelled:  { emoji: '🚫', label: 'Cancelled',        color: '#94a3b8' },
+  pending:    { icon: 'clock',      label: 'Pending',          color: '#f59e0b' },
+  confirmed:  { icon: 'check',      label: 'Confirmed',        color: '#10b981' },
+  assigned:   { icon: 'user',       label: 'Assigned',          color: '#6366f1' },
+  picked_up:  { icon: 'package',    label: 'Picked Up',        color: '#3b82f6' },
+  in_transit: { icon: 'truck',      label: 'Out for Delivery',  color: '#f97316' },
+  delivered:  { icon: 'delivery',   label: 'Delivered',        color: '#16a34a' },
+  failed:     { icon: 'error',      label: 'Delivery Failed',   color: '#dc2626' },
+  returned:   { icon: 'returned',   label: 'Returned to Hub',  color: '#8b5cf6' },
+  cancelled:  { icon: 'cancelled',  label: 'Cancelled',        color: '#94a3b8' },
 };
 
 // ─── SMS templates per status ─────────────────────────────────
@@ -79,39 +79,44 @@ const SMS_TEMPLATES = {
 
 // ─── Email subjects per status ────────────────────────────────
 const EMAIL_SUBJECTS = {
-  confirmed:  '✅ Order {order_number} Confirmed',
-  assigned:   '👤 Driver Assigned to Order {order_number}',
-  picked_up:  '📦 Order {order_number} Picked Up',
-  in_transit: '🚗 Order {order_number} Out for Delivery',
-  delivered:  '🎉 Order {order_number} Delivered!',
-  failed:     '❌ Delivery Failed — Order {order_number}',
-  returned:   '↩️ Order {order_number} Returned',
-  cancelled:  '🚫 Order {order_number} Cancelled',
+  confirmed:  'Order {order_number} Confirmed',
+  assigned:   'Driver Assigned to Order {order_number}',
+  picked_up:  'Order {order_number} Picked Up',
+  in_transit: 'Order {order_number} Out for Delivery',
+  delivered:  'Order {order_number} Delivered!',
+  failed:     'Delivery Failed — Order {order_number}',
+  returned:   'Order {order_number} Returned',
+  cancelled:  'Order {order_number} Cancelled',
 };
 
 // ─── Push notification templates ──────────────────────────────
 const PUSH_TEMPLATES = {
   // For recipient/client
   customer: {
-    confirmed:  { title: 'Order Confirmed ✅',     body: 'Your order {order_number} is confirmed.' },
-    assigned:   { title: 'Driver Assigned 👤',      body: 'Your order {order_number} has been assigned to {driver_name}.' },
-    picked_up:  { title: 'Order Picked Up 📦',     body: '{order_number} has been picked up.' },
-    in_transit: { title: 'Out for Delivery 🚗',    body: '{order_number} is on its way to you!' },
-    delivered:  { title: 'Delivered! 🎉',           body: '{order_number} has been delivered.' },
-    failed:     { title: 'Delivery Failed ❌',      body: 'We couldn\'t deliver {order_number}.' },
-    returned:   { title: 'Order Returned ↩️',       body: '{order_number} is returning to hub.' },
+    confirmed:  { title: 'Order Confirmed',         body: 'Your order {order_number} is confirmed.' },
+    assigned:   { title: 'Driver Assigned',          body: 'Your order {order_number} has been assigned to {driver_name}.' },
+    picked_up:  { title: 'Order Picked Up',          body: '{order_number} has been picked up.' },
+    in_transit: { title: 'Out for Delivery',         body: '{order_number} is on its way to you!' },
+    delivered:  { title: 'Delivered!',               body: '{order_number} has been delivered.' },
+    failed:     { title: 'Delivery Failed',          body: 'We couldn\'t deliver {order_number}.' },
+    returned:   { title: 'Order Returned',           body: '{order_number} is returning to hub.' },
   },
   // For driver
   driver: {
-    assigned:   { title: 'New Order Assigned 📋',   body: 'You have a new delivery: {order_number} to {recipient_name}.' },
-    cancelled:  { title: 'Order Cancelled 🚫',     body: '{order_number} has been cancelled.' },
+    assigned:   { title: 'New Order Assigned',       body: 'You have a new delivery: {order_number} to {recipient_name}.' },
+    picked_up:  { title: 'Order Picked Up',          body: 'You picked up {order_number}. Head to the delivery address.' },
+    in_transit: { title: 'In Transit',               body: 'You are delivering {order_number}. Drive safely!' },
+    delivered:  { title: 'Delivery Complete',         body: 'You delivered {order_number}. Great job!' },
+    failed:     { title: 'Delivery Failed',          body: '{order_number} marked as failed. Please report details.' },
+    returned:   { title: 'Order Returned',           body: '{order_number} is being returned to hub.' },
+    cancelled:  { title: 'Order Cancelled',          body: '{order_number} has been cancelled.' },
   },
   // For admin / ops team
   admin: {
-    picked_up:  { title: 'Order Picked Up',         body: '{driver_name} picked up {order_number}.' },
-    in_transit: { title: 'Order In Transit',        body: '{driver_name} started delivery of {order_number}.' },
-    delivered:  { title: 'Order Delivered ✅',       body: '{driver_name} delivered {order_number}.' },
-    failed:     { title: 'Delivery Failed ⚠️',      body: '{driver_name} marked {order_number} as failed.' },
+    picked_up:  { title: 'Order Picked Up',          body: '{driver_name} picked up {order_number}.' },
+    in_transit: { title: 'Order In Transit',         body: '{driver_name} started delivery of {order_number}.' },
+    delivered:  { title: 'Order Delivered',           body: '{driver_name} delivered {order_number}.' },
+    failed:     { title: 'Delivery Failed',          body: '{driver_name} marked {order_number} as failed.' },
     returned:   { title: 'Order Returned',           body: '{order_number} returned by {driver_name}.' },
   },
 };
@@ -230,7 +235,7 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
       const [client] = await query('SELECT email, full_name FROM clients WHERE id = ?', [order.client_id]);
       if (client?.email && client.email !== recipientEmail) {
         const branding = await getTenantBranding(tenantId);
-        const subject  = interpolate(`${meta.emoji} Order ${order.order_number} — ${meta.label}`, vars);
+        const subject  = interpolate(`Order ${order.order_number} — ${meta.label}`, vars);
         const html     = buildOrderStatusEmail({ order, status, trackingUrl: trackingUrl(order.tracking_token), branding });
         await sendEmail({ to: client.email, subject, html, tenantId });
         await logNotification({
@@ -303,7 +308,7 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
             tenantId, userId: drv.user_id,
             title: interpolate(driverTmpl.title, vars),
             body: interpolate(driverTmpl.body, vars),
-            type: 'order_update', icon: meta.emoji,
+            type: 'order_update', icon: meta.icon,
             link: '/driver/orders', orderId: order.id,
           });
         }
@@ -322,7 +327,7 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
           tenantId, userId: au.id,
           title: interpolate(adminTmpl.title, vars),
           body: interpolate(adminTmpl.body, vars),
-          type: 'order_update', icon: meta.emoji,
+          type: 'order_update', icon: meta.icon,
           link: `/orders`, orderId: order.id,
         }).catch(() => {});
       }
@@ -402,7 +407,7 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
   if (driver.user_id) {
     try {
       await sendPushToUser(driver.user_id, {
-        title: '📋 New Order Assigned',
+        title: 'New Order Assigned',
         body:  `You have a new delivery: ${order.order_number} to ${order.recipient_name}`,
         url:   '/driver/orders',
         tag:   `assigned-${order.id}`,
@@ -422,8 +427,8 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
         const dispatchTime = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
         await sendNotificationEmail({
           to: driverUser.email,
-          subject: `📋 New Delivery Assigned — ${order.order_number}`,
-          title: '📋 New Delivery Assignment',
+          subject: `New Delivery Assigned — ${order.order_number}`,
+          title: 'New Delivery Assignment',
           body: `
             <p>Hi <strong>${driverUser.full_name || 'Driver'}</strong>,</p>
             <p>A new delivery has been assigned to you:</p>
@@ -461,9 +466,9 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
       const dispatchDateStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
       await createInAppNotification({
         tenantId, userId: driver.user_id,
-        title: '📋 New Delivery Assigned',
+        title: 'New Delivery Assigned',
         body: `Order ${order.order_number} to ${order.recipient_name || 'customer'}. Pickup from ${order.pickup_address || order.sender_address || 'hub'}. Dispatched: ${dispatchDateStr}${order.cod_amount ? '. COD: AED ' + parseFloat(order.cod_amount).toFixed(2) : ''}`,
-        type: 'assignment', icon: '📋',
+        type: 'assignment', icon: 'assignment',
         link: '/driver/orders', orderId: order.id,
       });
     } catch (e) { /* non-blocking */ }
@@ -478,9 +483,9 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
     for (const au of adminUsers) {
       await createInAppNotification({
         tenantId, userId: au.id,
-        title: '👤 Driver Assigned',
+        title: 'Driver Assigned',
         body: `${vars.driver_name} assigned to order ${order.order_number}`,
-        type: 'assignment', icon: '👤',
+        type: 'assignment', icon: 'assignment',
         link: `/orders`, orderId: order.id,
       }).catch(() => {});
     }
