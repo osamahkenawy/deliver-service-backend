@@ -470,3 +470,59 @@ CREATE TABLE IF NOT EXISTS order_scan_logs (
 
 CREATE INDEX idx_scan_logs_order  ON order_scan_logs(order_id);
 CREATE INDEX idx_scan_logs_tenant ON order_scan_logs(tenant_id);
+-- ============================================================
+-- INVOICES (auto-generated from confirmed orders)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS invoices (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  order_id INT,
+  invoice_number VARCHAR(20) NOT NULL,
+  client_id INT NOT NULL,
+  subtotal DECIMAL(12,2) DEFAULT 0,
+  discount_amount DECIMAL(12,2) DEFAULT 0,
+  discount_type ENUM('fixed','percentage') DEFAULT 'fixed',
+  tax_rate DECIMAL(5,2) DEFAULT 0,
+  tax_amount DECIMAL(12,2) DEFAULT 0,
+  total_amount DECIMAL(12,2) DEFAULT 0,
+  amount_paid DECIMAL(12,2) DEFAULT 0,
+  currency VARCHAR(10) DEFAULT 'AED',
+  status ENUM('draft','sent','paid','partially_paid','overdue','void','cancelled') DEFAULT 'draft',
+  payment_method VARCHAR(50),
+  paid_at DATETIME NULL,
+  due_date DATE NULL,
+  notes TEXT,
+  created_by INT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_tenant (tenant_id),
+  INDEX idx_invoice_number (invoice_number),
+  INDEX idx_order_id (order_id),
+  INDEX idx_client (client_id),
+  INDEX idx_status (status),
+  FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+  FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE SET NULL,
+  FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ============================================================
+-- INVOICE ITEMS (line items in invoices)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS invoice_items (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  invoice_id INT NOT NULL,
+  item_type ENUM('delivery','cod','discount') DEFAULT 'delivery',
+  description VARCHAR(255) NOT NULL,
+  quantity INT DEFAULT 1,
+  unit_price DECIMAL(12,2) DEFAULT 0,
+  discount DECIMAL(12,2) DEFAULT 0,
+  total DECIMAL(12,2) DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_invoice (invoice_id),
+  FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX idx_invoices_tenant ON invoices(tenant_id);
+CREATE INDEX idx_invoices_status ON invoices(status);
+CREATE INDEX idx_invoices_client ON invoices(client_id);
+CREATE INDEX idx_invoices_created ON invoices(created_at);

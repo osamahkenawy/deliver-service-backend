@@ -4,6 +4,7 @@ import { authMiddleware } from '../middleware/auth.js';
 import { sendSMS, interpolate } from '../lib/sms.js';
 import { notifyOrderStatus } from '../lib/notify.js';
 import { dispatchWebhook, orderStatusToEvent } from '../lib/webhook-dispatcher.js';
+import { createInvoiceFromOrder } from './invoices.js';
 import crypto from 'crypto';
 
 const router = express.Router();
@@ -274,6 +275,19 @@ router.patch('/:id/status', async (req, res) => {
       [req.params.id, status, req.user.id, note || null, lat || null, lng || null]
     );
 
+    // ✨ AUTO-GENERATE INVOICE WHEN ORDER IS CONFIRMED ✨
+    if (status === 'confirmed') {
+      try {
+        const invoice = await createInvoiceFromOrder(req.params.id, req.tenantId, req.user.id);
+        if (invoice) {
+          console.log(`✅ Invoice ${invoice.invoice_number} auto-created for order ${order.order_number}`);
+        }
+      } catch (invoiceErr) {
+        console.error('⚠️ Failed to auto-create invoice:', invoiceErr.message);
+        // Don't fail the order status update if invoice creation fails
+      }
+    }
+
     // If delivered, increment driver total
     if (status === 'delivered' && order.driver_id) {
       await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
@@ -390,6 +404,19 @@ router.patch('/:id/assign-driver', async (req, res) => {
       'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
       [req.params.id, 'assigned', req.user.id, `Assigned to driver: ${driver.full_name}`]
     );
+
+    // ✨ AUTO-GENERATE INVOICE WHEN ORDER BECOMES CONFIRMED ✨
+    if (order.status === 'pending') {
+      try {
+        const invoice = await createInvoiceFromOrder(req.params.id, req.tenantId, req.user.id);
+        if (invoice) {
+          console.log(`✅ Invoice ${invoice.invoice_number} auto-created for order ${order.id}`);
+        }
+      } catch (invoiceErr) {
+        console.error('⚠️ Failed to auto-create invoice:', invoiceErr.message);
+        // Don't fail the assignment if invoice creation fails
+      }
+    }
 
     return res.json({ success: true, message: `Order assigned to ${driver.full_name}`, driver_id });
   } catch (err) {
