@@ -82,7 +82,7 @@ router.post('/collect-cod', async (req, res) => {
     if (!order_id || !amount) return res.status(400).json({ success: false, message: 'order_id and amount required' });
 
     const [order] = await query(
-      "SELECT * FROM orders WHERE id = ? AND tenant_id = ? AND payment_method = 'cash' AND status = 'delivered'",
+      "SELECT * FROM orders WHERE id = ? AND tenant_id = ? AND payment_method = 'cod' AND status = 'delivered'",
       [order_id, req.tenantId]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Delivered COD order not found' });

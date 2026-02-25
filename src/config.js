@@ -48,10 +48,5 @@ export const config = {
     privateKey: process.env.VAPID_PRIVATE_KEY || '',
     subject:    process.env.VAPID_SUBJECT     || 'mailto:noreply@trasealla.com',
   },
-
-  // Google Maps
-  googleMaps: {
-    apiKey: process.env.GOOGLE_MAPS_API_KEY || '',
-  },
 };
 

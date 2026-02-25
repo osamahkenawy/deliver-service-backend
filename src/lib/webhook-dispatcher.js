@@ -19,12 +19,18 @@ import { deliverWebhook } from '../routes/webhooks.js';
  * dispatchWebhook
  * Finds all active webhook endpoints subscribed to `event` for the
  * given tenant, then fires them all concurrently (non-blocking).
+ * Failed deliveries are automatically retried up to 2 more times
+ * with exponential back-off (5 s → 60 s).
  *
  * @param {object} opts
  * @param {number} opts.tenantId
  * @param {string} opts.event    — e.g. 'order.delivered'
  * @param {object} opts.data     — payload data (order, driver, etc.)
  */
+
+/** Delays (ms) before retry attempt 2, then attempt 3 */
+const RETRY_DELAYS = [5_000, 60_000];
+
 export async function dispatchWebhook({ tenantId, event, data }) {
   if (!tenantId || !event) return;
 
@@ -46,16 +52,44 @@ export async function dispatchWebhook({ tenantId, event, data }) {
       data,
     };
 
-    // Fire all endpoints concurrently — don't await (non-blocking)
-    Promise.allSettled(
-      endpoints.map(ep =>
-        deliverWebhook({ endpoint: ep, event, payload, tenantId })
-          .catch(e => console.error(`[Webhook] ${event} → ${ep.url} failed:`, e.message))
-      )
-    );
+    // Fire each endpoint independently (non-blocking); each manages its own retries
+    for (const ep of endpoints) {
+      _deliverWithRetry({ endpoint: ep, event, payload, tenantId, attempt: 1 })
+        .catch(e => console.error(`[Webhook] unhandled error for ${ep.url}:`, e.message));
+    }
   } catch (err) {
     // Never throw — webhook failures must never affect the main request
     console.error('[Webhook] Dispatcher error:', err.message);
+  }
+}
+
+/**
+ * _deliverWithRetry
+ * Attempts delivery and, on failure, schedules the next retry up to
+ * RETRY_DELAYS.length additional attempts.
+ */
+async function _deliverWithRetry({ endpoint, event, payload, tenantId, attempt }) {
+  try {
+    const result = await deliverWebhook({ endpoint, event, payload, tenantId });
+
+    if (result?.status === 'failed') {
+      const retryIndex = attempt - 1; // 0-based index into RETRY_DELAYS
+      if (retryIndex < RETRY_DELAYS.length) {
+        const delayMs = RETRY_DELAYS[retryIndex];
+        console.warn(
+          `[Webhook] ${event} → ${endpoint.url} failed (attempt ${attempt}/${attempt + RETRY_DELAYS.length - retryIndex}),` +
+          ` retrying in ${delayMs / 1000}s`
+        );
+        setTimeout(() => {
+          _deliverWithRetry({ endpoint, event, payload, tenantId, attempt: attempt + 1 })
+            .catch(e => console.error(`[Webhook] retry error ${endpoint.url}:`, e.message));
+        }, delayMs);
+      } else {
+        console.error(`[Webhook] ${event} → ${endpoint.url} permanently failed after ${attempt} attempt(s).`);
+      }
+    }
+  } catch (err) {
+    console.error(`[Webhook] ${event} → ${endpoint.url} attempt ${attempt} threw:`, err.message);
   }
 }
 

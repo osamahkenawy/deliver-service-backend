@@ -1,4 +1,5 @@
 import express from 'express';
+import xss from 'xss';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { sendSMS, interpolate } from '../lib/sms.js';
@@ -169,6 +170,21 @@ router.post('/', async (req, res) => {
     const _delivery_fee = delivery_fee === '' || delivery_fee == null ? 0   : parseFloat(delivery_fee) || 0;
     const _discount     = discount     === '' || discount     == null ? 0   : parseFloat(discount)     || 0;
     const _weight_kg    = weight_kg    === '' || weight_kg    == null ? null : parseFloat(weight_kg)   || null;
+
+    // Validate numeric ranges to prevent DB overflow (DECIMAL column limits)
+    if (_weight_kg !== null && _weight_kg > 99999) {
+      return res.status(400).json({ success: false, message: 'Weight must be less than 100,000 kg' });
+    }
+    if (_cod_amount > 99999999) {
+      return res.status(400).json({ success: false, message: 'COD amount is too large' });
+    }
+    if (_delivery_fee > 99999999) {
+      return res.status(400).json({ success: false, message: 'Delivery fee is too large' });
+    }
+    if (_discount > 99999999) {
+      return res.status(400).json({ success: false, message: 'Discount is too large' });
+    }
+
     const total_amount  = _delivery_fee - _discount;
 
     const order_number = genOrderNumber();
@@ -214,8 +230,17 @@ router.post('/', async (req, res) => {
 
     return res.status(201).json({ success: true, data: order });
   } catch (err) {
-    console.error(err);
-    return res.status(500).json({ success: false, message: 'Failed to create order' });
+    console.error('[Orders] Create error:', err);
+    // Return a more descriptive message for common DB errors
+    let msg = 'Failed to create order';
+    if (err.code === 'ER_WARN_DATA_OUT_OF_RANGE' || err.code === 'WARN_DATA_TRUNCATED') {
+      msg = 'One or more numeric values are out of range. Please check weight, amounts, and coordinates.';
+    } else if (err.code === 'ER_DUP_ENTRY') {
+      msg = 'Duplicate order number generated. Please try again.';
+    } else if (err.code === 'ER_NO_REFERENCED_ROW' || err.code === 'ER_NO_REFERENCED_ROW_2') {
+      msg = 'Invalid reference: client, zone, or driver does not exist.';
+    }
+    return res.status(500).json({ success: false, message: msg });
   }
 });
 
@@ -288,9 +313,12 @@ router.patch('/:id/status', async (req, res) => {
       }
     }
 
-    // If delivered, increment driver total
+    // If delivered, increment driver total and auto-mark COD as collected
     if (status === 'delivered' && order.driver_id) {
       await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
+    }
+    if (status === 'delivered' && order.payment_method === 'cod') {
+      await execute('UPDATE orders SET cod_collected = 1 WHERE id = ? AND tenant_id = ?', [order.id, req.tenantId]);
     }
 
     // Release driver back to available when order reaches a terminal or final-leg status
@@ -429,30 +457,195 @@ router.patch('/:id/assign-driver', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const {
-      zone_id, order_type, category, recipient_name, recipient_phone, recipient_email,
+      zone_id, order_type, category,
+      sender_name, sender_phone, sender_address, sender_lat, sender_lng,
+      recipient_name, recipient_phone, recipient_email,
       recipient_address, recipient_area, recipient_emirate, recipient_lat, recipient_lng,
-      weight_kg, description, special_instructions, payment_method, cod_amount, delivery_fee,
-      discount, scheduled_at, notes
+      weight_kg, dimensions, description, special_instructions, payment_method,
+      cod_amount, delivery_fee, discount, scheduled_at, notes,
     } = req.body;
-    const total_amount = parseFloat(delivery_fee || 0) - parseFloat(discount || 0);
+
+    if (!recipient_name || !recipient_phone || !recipient_address) {
+      return res.status(400).json({ success: false, message: 'Recipient name, phone and address required' });
+    }
+
+    // Coerce numeric fields (same as POST)
+    const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0    : parseFloat(cod_amount)   || 0;
+    const _delivery_fee = delivery_fee === '' || delivery_fee == null ? 0    : parseFloat(delivery_fee) || 0;
+    const _discount     = discount     === '' || discount     == null ? 0    : parseFloat(discount)     || 0;
+    const _weight_kg    = weight_kg    === '' || weight_kg    == null ? null : parseFloat(weight_kg)    || null;
+
+    if (_weight_kg !== null && _weight_kg > 99999) {
+      return res.status(400).json({ success: false, message: 'Weight must be less than 100,000 kg' });
+    }
+    if (_cod_amount > 99999999)   return res.status(400).json({ success: false, message: 'COD amount is too large' });
+    if (_delivery_fee > 99999999) return res.status(400).json({ success: false, message: 'Delivery fee is too large' });
+    if (_discount > 99999999)     return res.status(400).json({ success: false, message: 'Discount is too large' });
+
+    const total_amount = _delivery_fee - _discount;
+
     await execute(
-      `UPDATE orders SET zone_id=?, order_type=?, category=?, recipient_name=?, recipient_phone=?,
-       recipient_email=?, recipient_address=?, recipient_area=?, recipient_emirate=?, recipient_lat=?, recipient_lng=?,
-       weight_kg=?, description=?,
-       special_instructions=?, payment_method=?, cod_amount=?, delivery_fee=?, discount=?,
-       total_amount=?, scheduled_at=?, notes=? WHERE id = ? AND tenant_id = ?`,
-      [zone_id || null, order_type || 'standard', category || 'parcel', recipient_name, recipient_phone,
-       recipient_email || null, recipient_address, recipient_area || null, recipient_emirate || 'Dubai',
-       recipient_lat || null, recipient_lng || null,
-       weight_kg || null,
-       description || null, special_instructions || null, payment_method || 'cod',
-       cod_amount || 0, delivery_fee || 0, discount || 0, total_amount, scheduled_at || null,
+      `UPDATE orders SET
+        zone_id=?, order_type=?, category=?,
+        sender_name=?, sender_phone=?, sender_address=?, sender_lat=?, sender_lng=?,
+        recipient_name=?, recipient_phone=?, recipient_email=?,
+        recipient_address=?, recipient_area=?, recipient_emirate=?, recipient_lat=?, recipient_lng=?,
+        weight_kg=?, dimensions=?, description=?, special_instructions=?, payment_method=?,
+        cod_amount=?, delivery_fee=?, discount=?, total_amount=?, scheduled_at=?, notes=?
+       WHERE id = ? AND tenant_id = ?`,
+      [zone_id || null, order_type || 'standard', category || 'parcel',
+       sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
+       recipient_name, recipient_phone, recipient_email || null,
+       recipient_address, recipient_area || null, recipient_emirate || 'Dubai', recipient_lat || null, recipient_lng || null,
+       _weight_kg, dimensions || null, description || null, special_instructions || null, payment_method || 'cod',
+       _cod_amount, _delivery_fee, _discount, total_amount, scheduled_at || null,
        notes || null, req.params.id, req.tenantId]
     );
     const [order] = await query('SELECT * FROM orders WHERE id = ?', [req.params.id]);
     return res.json({ success: true, data: order });
   } catch (err) {
-    return res.status(500).json({ success: false, message: 'Failed to update order' });
+    console.error('[Orders] Update error:', err);
+    let msg = 'Failed to update order';
+    if (err.code === 'ER_WARN_DATA_OUT_OF_RANGE' || err.code === 'WARN_DATA_TRUNCATED') {
+      msg = 'One or more numeric values are out of range.';
+    }
+    return res.status(500).json({ success: false, message: msg });
+  }
+});
+
+/* ── Order items management ─────────────────────────────────────── */
+
+// GET /api/orders/:id/items — list items for an order
+router.get('/:id/items', async (req, res) => {
+  try {
+    const [order] = await query('SELECT id FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const items = await query('SELECT * FROM order_items WHERE order_id = ?', [req.params.id]);
+    return res.json({ success: true, data: items });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch items' });
+  }
+});
+
+// POST /api/orders/:id/items — add item to an order
+router.post('/:id/items', async (req, res) => {
+  try {
+    const [order] = await query('SELECT id FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const { name, quantity = 1, weight_kg, unit_price = 0, notes } = req.body;
+    if (!name) return res.status(400).json({ success: false, message: 'Item name required' });
+    const result = await execute(
+      'INSERT INTO order_items (order_id, name, quantity, weight_kg, unit_price, notes) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.params.id, name, parseInt(quantity) || 1, weight_kg ? parseFloat(weight_kg) : null, parseFloat(unit_price) || 0, notes || null]
+    );
+    const [item] = await query('SELECT * FROM order_items WHERE id = ?', [result.insertId]);
+    return res.status(201).json({ success: true, data: item });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to add item' });
+  }
+});
+
+// PUT /api/orders/:id/items/:itemId — update an order item
+router.put('/:id/items/:itemId', async (req, res) => {
+  try {
+    const [order] = await query('SELECT id FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const { name, quantity, weight_kg, unit_price, notes } = req.body;
+    await execute(
+      'UPDATE order_items SET name=?, quantity=?, weight_kg=?, unit_price=?, notes=? WHERE id = ? AND order_id = ?',
+      [name, parseInt(quantity) || 1, weight_kg ? parseFloat(weight_kg) : null, parseFloat(unit_price) || 0, notes || null, req.params.itemId, req.params.id]
+    );
+    const [item] = await query('SELECT * FROM order_items WHERE id = ?', [req.params.itemId]);
+    return res.json({ success: true, data: item });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update item' });
+  }
+});
+
+// DELETE /api/orders/:id/items/:itemId — remove an order item
+router.delete('/:id/items/:itemId', async (req, res) => {
+  try {
+    const [order] = await query('SELECT id FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    await execute('DELETE FROM order_items WHERE id = ? AND order_id = ?', [req.params.itemId, req.params.id]);
+    return res.json({ success: true, message: 'Item removed' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to remove item' });
+  }
+});
+
+// DELETE /api/orders/:id — soft-delete (archive) an order
+router.delete('/:id', async (req, res) => {
+  try {
+    const [order] = await query(
+      "SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?",
+      [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const nonDeletable = ['picked_up', 'in_transit'];
+    if (nonDeletable.includes(order.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot archive an order with status '${order.status}'`,
+      });
+    }
+
+    await execute(
+      "UPDATE orders SET status = 'cancelled' WHERE id = ? AND tenant_id = ?",
+      [req.params.id, req.tenantId]
+    );
+    return res.json({ success: true, message: 'Order cancelled/archived' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to archive order' });
+  }
+});
+
+// POST /api/orders/:id/rate-driver — submit 1-5 star rating for the driver
+router.post('/:id/rate-driver', async (req, res) => {
+  try {
+    const rating = parseInt(req.body.rating);
+    if (!rating || rating < 1 || rating > 5) {
+      return res.status(400).json({ success: false, message: 'Rating must be between 1 and 5' });
+    }
+
+    const [order] = await query(
+      'SELECT id, driver_id, status, driver_rating FROM orders WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    if (order.status !== 'delivered') {
+      return res.status(400).json({ success: false, message: 'Can only rate delivered orders' });
+    }
+    if (order.driver_rating) {
+      return res.status(409).json({ success: false, message: 'Order has already been rated' });
+    }
+    if (!order.driver_id) {
+      return res.status(400).json({ success: false, message: 'No driver assigned to this order' });
+    }
+
+    // Save rating on the order
+    await execute(
+      'UPDATE orders SET driver_rating = ?, driver_rated_at = NOW() WHERE id = ?',
+      [rating, order.id]
+    );
+
+    // Recalculate driver's average rating
+    const [avg] = await query(
+      'SELECT AVG(driver_rating) as avg_rating, COUNT(*) as total FROM orders WHERE driver_id = ? AND driver_rating IS NOT NULL',
+      [order.driver_id]
+    );
+    if (avg?.avg_rating != null) {
+      await execute(
+        'UPDATE drivers SET rating = ? WHERE id = ?',
+        [parseFloat(avg.avg_rating).toFixed(2), order.driver_id]
+      );
+    }
+
+    return res.json({ success: true, message: 'Rating submitted', rating, driver_id: order.driver_id });
+  } catch (err) {
+    console.error('Rate driver error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to submit rating' });
   }
 });
 

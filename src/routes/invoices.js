@@ -249,6 +249,69 @@ router.get('/:id', async (req, res) => {
   }
 });
 
+// ── POST /api/invoices — manually create invoice
+router.post('/', async (req, res) => {
+  try {
+    const {
+      client_id, order_id, items = [], notes, payment_method,
+      discount_amount = 0, discount_type = 'fixed',
+      tax_rate = 0, due_date, currency,
+    } = req.body;
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ success: false, message: 'At least one line item required' });
+    }
+
+    const invoiceNumber = await getNextInvoiceNumber(req.tenantId);
+
+    let curr = currency;
+    if (!curr) {
+      const [tenant] = await query('SELECT currency FROM tenants WHERE id = ?', [req.tenantId]);
+      curr = tenant?.currency || 'AED';
+    }
+
+    // Calculate totals from items
+    const subtotal = items.reduce(
+      (sum, item) => sum + (parseFloat(item.unit_price) || 0) * (parseInt(item.quantity) || 1), 0
+    );
+    const discAmt = Math.max(0, parseFloat(discount_amount) || 0);
+    const rate    = Math.max(0, parseFloat(tax_rate) || 0);
+    const taxAmt  = rate > 0 ? (subtotal - discAmt) * (rate / 100) : 0;
+    const total   = Math.max(0, subtotal - discAmt + taxAmt);
+
+    const result = await execute(
+      `INSERT INTO invoices
+         (tenant_id, order_id, invoice_number, client_id,
+          subtotal, discount_amount, discount_type, tax_rate, tax_amount, total_amount,
+          currency, status, payment_method, notes, due_date, created_by)
+       VALUES (?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?,?)`,
+      [req.tenantId, order_id || null, invoiceNumber, client_id || null,
+       subtotal, discAmt, discount_type, rate, taxAmt, total,
+       curr, 'draft', payment_method || null, notes || null, due_date || null, req.user.id]
+    );
+
+    const invoiceId = result.insertId;
+
+    for (const item of items) {
+      const qty       = Math.max(1, parseInt(item.quantity) || 1);
+      const unitPrice = parseFloat(item.unit_price) || 0;
+      await execute(
+        `INSERT INTO invoice_items (invoice_id, item_type, description, quantity, unit_price, total)
+         VALUES (?,?,?,?,?,?)`,
+        [invoiceId, item.item_type || 'custom', item.description || 'Service', qty, unitPrice, qty * unitPrice]
+      );
+    }
+
+    const [invoice] = await query('SELECT * FROM invoices WHERE id = ?', [invoiceId]);
+    invoice.items   = await query('SELECT * FROM invoice_items WHERE invoice_id = ?', [invoiceId]);
+
+    return res.status(201).json({ success: true, data: invoice, message: `Invoice ${invoiceNumber} created` });
+  } catch (err) {
+    console.error('Create invoice error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create invoice' });
+  }
+});
+
 // ── PATCH /api/invoices/:id/status — update invoice status
 router.patch('/:id/status', async (req, res) => {
   try {

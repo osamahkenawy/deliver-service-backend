@@ -114,4 +114,42 @@ router.delete('/users/:id', async (req, res) => {
   }
 });
 
+// PUT /api/settings/users/:id — update user info / role / password
+router.put('/users/:id', async (req, res) => {
+  try {
+    const [target] = await query('SELECT id, is_owner FROM users WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!target) return res.status(404).json({ success: false, message: 'User not found' });
+
+    const { full_name, email, phone, role, password, is_active } = req.body;
+
+    let passwordClause = '';
+    const params = [full_name, email, phone || null, role || 'dispatcher',
+                    is_active !== undefined ? Boolean(is_active) : true];
+
+    if (password && password.trim()) {
+      const bcrypt = await import('bcryptjs');
+      const hashed = await bcrypt.default.hash(password.trim(), 12);
+      passwordClause = ', password = ?';
+      params.push(hashed);
+    }
+
+    params.push(req.params.id, req.tenantId);
+
+    await execute(
+      `UPDATE users SET full_name=?, email=?, phone=?, role=?, is_active=?${passwordClause}
+       WHERE id = ? AND tenant_id = ?`,
+      params
+    );
+
+    const [user] = await query(
+      'SELECT id, full_name, username, email, phone, role, is_active FROM users WHERE id = ?',
+      [req.params.id]
+    );
+    return res.json({ success: true, data: user });
+  } catch (err) {
+    console.error('[Settings] Edit user error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update user' });
+  }
+});
+
 export default router;

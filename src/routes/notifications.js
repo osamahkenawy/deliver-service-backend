@@ -93,20 +93,80 @@ router.post('/send', async (req, res) => {
 });
 
 // =================================================================
-//  GET /api/notifications/templates
+//  Notification templates — DB-backed CRUD
+//  (falls back to built-in defaults when no DB rows exist)
 // =================================================================
+
+const DEFAULT_TEMPLATES = [
+  { template_key: 'order_confirmed',  label: 'Order Confirmed',  channels: JSON.stringify(['sms','email','push']), message: 'Hi {name}, your order {order_number} has been confirmed and will be delivered soon.' },
+  { template_key: 'driver_assigned',  label: 'Driver Assigned',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} is assigned to driver {driver_name} ({driver_phone}). Track: {tracking_url}' },
+  { template_key: 'order_picked_up',  label: 'Order Picked Up',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} has been picked up and is on the way.' },
+  { template_key: 'order_in_transit', label: 'Out for Delivery',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} is out for delivery. Expected shortly!' },
+  { template_key: 'order_delivered',  label: 'Order Delivered',   channels: JSON.stringify(['sms','email','push']), message: 'Hi {name}, your order {order_number} has been delivered. Thank you!' },
+  { template_key: 'order_failed',     label: 'Delivery Failed',   channels: JSON.stringify(['sms','email']),        message: 'We were unable to deliver order {order_number}. Please contact us to reschedule.' },
+  { template_key: 'cod_collected',    label: 'COD Collected',     channels: JSON.stringify(['sms','email']),        message: 'Cash on delivery of AED {amount} collected for order {order_number}.' },
+  { template_key: 'order_returned',   label: 'Order Returned',    channels: JSON.stringify(['sms','email']),        message: 'Order {order_number} is being returned to the hub.' },
+];
+
+// GET /api/notifications/templates
 router.get('/templates', async (req, res) => {
-  const templates = [
-    { key: 'order_confirmed',  label: 'Order Confirmed',  channels: ['sms', 'email', 'push'], message: 'Hi {name}, your order {order_number} has been confirmed and will be delivered soon.' },
-    { key: 'driver_assigned',  label: 'Driver Assigned',  channels: ['sms', 'email', 'push'], message: 'Your order {order_number} is assigned to driver {driver_name} ({driver_phone}). Track: {tracking_url}' },
-    { key: 'order_picked_up',  label: 'Order Picked Up',  channels: ['sms', 'email', 'push'], message: 'Your order {order_number} has been picked up and is on the way.' },
-    { key: 'order_in_transit', label: 'Out for Delivery',  channels: ['sms', 'email', 'push'], message: 'Your order {order_number} is out for delivery. Expected shortly!' },
-    { key: 'order_delivered',  label: 'Order Delivered',   channels: ['sms', 'email', 'push'], message: 'Hi {name}, your order {order_number} has been delivered. Thank you!' },
-    { key: 'order_failed',     label: 'Delivery Failed',   channels: ['sms', 'email'],         message: 'We were unable to deliver order {order_number}. Please contact us to reschedule.' },
-    { key: 'cod_collected',    label: 'COD Collected',     channels: ['sms', 'email'],          message: 'Cash on delivery of AED {amount} collected for order {order_number}.' },
-    { key: 'order_returned',   label: 'Order Returned',    channels: ['sms', 'email'],          message: 'Order {order_number} is being returned to the hub.' },
-  ];
-  return res.json({ success: true, data: templates });
+  try {
+    let rows = await query(
+      'SELECT * FROM notification_templates WHERE tenant_id = ? ORDER BY id',
+      [req.tenantId]
+    );
+    // If no custom templates exist yet, seed defaults and return them
+    if (!rows?.length) {
+      for (const t of DEFAULT_TEMPLATES) {
+        try {
+          await execute(
+            'INSERT INTO notification_templates (tenant_id, template_key, label, channels, message) VALUES (?,?,?,?,?)',
+            [req.tenantId, t.template_key, t.label, t.channels, t.message]
+          );
+        } catch { /* ignore duplicate */ }
+      }
+      rows = await query(
+        'SELECT * FROM notification_templates WHERE tenant_id = ? ORDER BY id',
+        [req.tenantId]
+      );
+    }
+    const data = (rows || []).map(r => ({ ...r, channels: typeof r.channels === 'string' ? JSON.parse(r.channels) : r.channels }));
+    return res.json({ success: true, data });
+  } catch {
+    // Table doesn't exist yet — return hardcoded defaults
+    const data = DEFAULT_TEMPLATES.map(t => ({ ...t, channels: JSON.parse(t.channels) }));
+    return res.json({ success: true, data, source: 'default' });
+  }
+});
+
+// PUT /api/notifications/templates/:id — update a template
+router.put('/templates/:id', async (req, res) => {
+  try {
+    const { message, label, channels } = req.body;
+    await execute(
+      'UPDATE notification_templates SET message = ?, label = ?, channels = ? WHERE id = ? AND tenant_id = ?',
+      [message, label, JSON.stringify(Array.isArray(channels) ? channels : [channels]), req.params.id, req.tenantId]
+    );
+    return res.json({ success: true, message: 'Template updated' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update template' });
+  }
+});
+
+// POST /api/notifications/templates/reset — reset to built-in defaults
+router.post('/templates/reset', async (req, res) => {
+  try {
+    await execute('DELETE FROM notification_templates WHERE tenant_id = ?', [req.tenantId]);
+    for (const t of DEFAULT_TEMPLATES) {
+      await execute(
+        'INSERT INTO notification_templates (tenant_id, template_key, label, channels, message) VALUES (?,?,?,?,?)',
+        [req.tenantId, t.template_key, t.label, t.channels, t.message]
+      );
+    }
+    return res.json({ success: true, message: 'Templates reset to defaults' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to reset templates' });
+  }
 });
 
 // =================================================================

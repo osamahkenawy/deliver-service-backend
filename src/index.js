@@ -3,6 +3,7 @@ import http from 'http';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
+import rateLimit from 'express-rate-limit';
 import { config } from './config.js';
 import { initDatabase, execute } from './lib/database.js';
 
@@ -25,7 +26,9 @@ import { initSocket } from './lib/socket.js';
 import { ensurePushTable } from './lib/push.js';
 
 // Middleware
-import { tenantMiddleware } from './middleware/tenant.js';
+import { tenantMiddleware, requireTenant } from './middleware/tenant.js';
+import { verifyToken, requireRole } from './middleware/auth.js';
+import { sanitizeBody } from './lib/sanitize.js';
 
 // Routes
 import authRoutes from './routes/auth.js';
@@ -49,6 +52,7 @@ import statsRoutes from './routes/stats.js';
 import returnsRoutes from './routes/returns.js';
 import codRoutes from './routes/cod.js';
 import webhooksRoutes from './routes/webhooks.js';
+import uploadsRoutes from './routes/uploads.js';
 
 const app = express();
 
@@ -66,13 +70,40 @@ app.use(cors({
     if (!origin || allowedPatterns.some(pattern => pattern.test(origin))) {
       callback(null, true);
     } else {
-      callback(null, true); // Allow all in development
+      // Reject unknown origins in production; allow all in development
+      if (config.env === 'production') {
+        callback(new Error('CORS blocked: origin not allowed'));
+      } else {
+        callback(null, true);
+      }
     }
   },
   credentials: true,
 }));
 app.use(express.json());
 app.use(cookieParser());
+app.use(sanitizeBody); // strip HTML/XSS from all incoming text fields
+
+// Clamp pagination query params to prevent page=0/-1 or limit=999999
+app.use((req, _res, next) => {
+  if (req.query.page !== undefined) {
+    req.query.page = String(Math.max(1, parseInt(req.query.page) || 1));
+  }
+  if (req.query.limit !== undefined) {
+    req.query.limit = String(Math.min(Math.max(1, parseInt(req.query.limit) || 20), 100));
+  }
+  next();
+});
+
+// Pre-parse JWT so tenantMiddleware can resolve tenant from token before per-route authMiddleware runs
+app.use((req, _res, next) => {
+  const token = req.cookies?.auth_token || req.headers.authorization?.split(' ')[1];
+  if (token) {
+    const decoded = verifyToken(token);
+    if (decoded) req.user = decoded; // lightweight pre-populate; replaced by full DB load in authMiddleware
+  }
+  next();
+});
 
 // ── Health ────────────────────────────────────────────────────
 app.get('/api/health', (_req, res) => {
@@ -86,31 +117,44 @@ app.get('/api/health', (_req, res) => {
 });
 
 // ── Public routes (no tenant needed) ─────────────────────────
-app.use('/api/auth', authRoutes);
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 20,                   // 20 attempts per window per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many requests, please try again later.' },
+});
+
+app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/tenants', tenantsRoutes);
 app.use('/api/tracking', trackingRoutes);
-app.use('/api/super-admin', superAdminRoutes);
+app.use('/api/super-admin', rateLimit({ windowMs: 15 * 60 * 1000, max: 20, message: { success: false, message: 'Too many requests.' } }), superAdminRoutes);
 
 // ── Tenant-scoped routes ──────────────────────────────────────
 app.use(tenantMiddleware);
+app.use(requireTenant); // Reject requests without resolved tenant context
 
-app.use('/api/drivers', driversRoutes);
-app.use('/api/clients', clientsRoutes);
-app.use('/api/orders', ordersRoutes);
-app.use('/api/zones', zonesRoutes);
-app.use('/api/pricing', pricingRoutes);
-app.use('/api/dispatch', dispatchRoutes);
-app.use('/api/notifications', notificationsRoutes);
-app.use('/api/user-notifications', userNotificationsRoutes);
-app.use('/api/wallet', walletRoutes);
-app.use('/api/invoices', invoicesRoutes);
-app.use('/api/reports', reportsRoutes);
-app.use('/api/integrations', integrationsRoutes);
-app.use('/api/settings', settingsRoutes);
-app.use('/api/stats', statsRoutes);
-app.use('/api/returns', returnsRoutes);
-app.use('/api/cod', codRoutes);
-app.use('/api/webhooks', webhooksRoutes);
+app.use('/api/drivers', requireRole('admin', 'dispatcher', 'driver'), driversRoutes);
+app.use('/api/clients', requireRole('admin', 'dispatcher'), clientsRoutes);
+app.use('/api/orders', requireRole('admin', 'dispatcher', 'driver'), ordersRoutes);
+app.use('/api/zones', requireRole('admin'), zonesRoutes);
+app.use('/api/pricing', requireRole('admin'), pricingRoutes);
+app.use('/api/dispatch', requireRole('admin', 'dispatcher'), dispatchRoutes);
+app.use('/api/notifications', requireRole('admin', 'dispatcher'), notificationsRoutes);
+app.use('/api/user-notifications', requireRole('admin', 'dispatcher', 'driver'), userNotificationsRoutes);
+app.use('/api/wallet', requireRole('admin', 'dispatcher', 'driver'), walletRoutes);
+app.use('/api/invoices', requireRole('admin', 'dispatcher'), invoicesRoutes);
+app.use('/api/reports', requireRole('admin', 'dispatcher'), reportsRoutes);
+app.use('/api/integrations', requireRole('admin'), integrationsRoutes);
+app.use('/api/settings', requireRole('admin'), settingsRoutes);
+app.use('/api/stats', requireRole('admin', 'dispatcher'), statsRoutes);
+app.use('/api/returns', requireRole('admin', 'dispatcher'), returnsRoutes);
+app.use('/api/cod', requireRole('admin', 'dispatcher', 'driver'), codRoutes);
+app.use('/api/webhooks', requireRole('admin'), webhooksRoutes);
+app.use('/api/uploads', requireRole('admin', 'dispatcher', 'driver'), uploadsRoutes);
+
+// Serve uploaded files
+app.use('/uploads', express.static('uploads'));
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {
@@ -138,9 +182,6 @@ async function start() {
 ║  🚀 Server:  http://localhost:${config.port}                       ║
 ║  📊 Health:  http://localhost:${config.port}/api/health            ║
 ║  🗄️  DB:     trasealla_delivery                              ║
-╠══════════════════════════════════════════════════════════════╣
-║  SUPER ADMIN                                                 ║
-║  👤 admin@trasealla.com  /  Trasealla@2026!                  ║
 ╚══════════════════════════════════════════════════════════════╝
       `);
     });

@@ -134,6 +134,13 @@ router.post('/', async (req, res) => {
     if (!full_name || !phone) {
       return res.status(400).json({ success: false, message: 'Name and phone required' });
     }
+    // Duplicate check
+    const [existing] = await query(
+      'SELECT id FROM clients WHERE tenant_id = ? AND phone = ?', [req.tenantId, phone]
+    );
+    if (existing) {
+      return res.status(409).json({ success: false, message: 'A client with this phone number already exists' });
+    }
     const result = await execute(
       `INSERT INTO clients (tenant_id, full_name, company_name, email, phone, phone_alt, type,
         client_category, address_line1, address_line2, area, city, emirate, zone_id,
@@ -155,11 +162,31 @@ router.post('/', async (req, res) => {
 // PUT /api/clients/:id
 router.put('/:id', async (req, res) => {
   try {
+    // Fetch existing record so partial updates don't null-out required fields
+    const [existing] = await query('SELECT * FROM clients WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!existing) return res.status(404).json({ success: false, message: 'Client not found' });
+
     const {
-      full_name, company_name, email, phone, phone_alt, type, client_category,
-      address_line1, address_line2, area, city, emirate, zone_id,
-      latitude, longitude, credit_limit, notes, is_active
+      full_name = existing.full_name,
+      company_name = existing.company_name,
+      email = existing.email,
+      phone = existing.phone,
+      phone_alt = existing.phone_alt,
+      type = existing.type,
+      client_category = existing.client_category,
+      address_line1 = existing.address_line1,
+      address_line2 = existing.address_line2,
+      area = existing.area,
+      city = existing.city,
+      emirate = existing.emirate,
+      zone_id = existing.zone_id,
+      latitude = existing.latitude,
+      longitude = existing.longitude,
+      credit_limit = existing.credit_limit,
+      notes = existing.notes,
+      is_active = existing.is_active,
     } = req.body;
+
     await execute(
       `UPDATE clients SET full_name=?, company_name=?, email=?, phone=?, phone_alt=?, type=?,
        client_category=?, address_line1=?, address_line2=?, area=?, city=?, emirate=?, zone_id=?,
@@ -174,6 +201,7 @@ router.put('/:id', async (req, res) => {
     const [client] = await query('SELECT * FROM clients WHERE id = ?', [req.params.id]);
     return res.json({ success: true, data: client });
   } catch (err) {
+    console.error('[Clients] Update error:', err);
     return res.status(500).json({ success: false, message: 'Failed to update client' });
   }
 });

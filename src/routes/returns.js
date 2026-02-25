@@ -171,4 +171,30 @@ router.patch('/:id/status', async (req, res) => {
   }
 });
 
+// DELETE /api/returns/:id — cancel/remove a return request
+router.delete('/:id', async (req, res) => {
+  try {
+    await ensureReturnsTable(req.tenantId);
+    const [ret] = await query(
+      'SELECT id, status FROM returns_requests WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!ret) return res.status(404).json({ success: false, message: 'Return not found' });
+
+    const nonCancellable = ['refunded', 'received', 'rejected'];
+    if (nonCancellable.includes(ret.status)) {
+      return res.status(400).json({ success: false, message: `Cannot cancel a return that is already ${ret.status}` });
+    }
+
+    await execute(
+      "UPDATE returns_requests SET status = 'cancelled', resolved_at = NOW() WHERE id = ? AND tenant_id = ?",
+      [req.params.id, req.tenantId]
+    );
+    return res.json({ success: true, message: 'Return cancelled' });
+  } catch (err) {
+    console.error('DELETE /returns/:id error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to cancel return' });
+  }
+});
+
 export default router;

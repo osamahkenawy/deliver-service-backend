@@ -169,6 +169,13 @@ router.post('/', async (req, res) => {
     if (!full_name || !phone) {
       return res.status(400).json({ success: false, message: 'Name and phone required' });
     }
+    // Duplicate check
+    const [dupCheck] = await query(
+      'SELECT id FROM drivers WHERE tenant_id = ? AND phone = ? AND is_active = TRUE', [req.tenantId, phone]
+    );
+    if (dupCheck) {
+      return res.status(409).json({ success: false, message: 'A driver with this phone number already exists' });
+    }
 
     // 1. Auto-create a user account for the driver
     const { password } = req.body;
@@ -223,7 +230,7 @@ router.post('/', async (req, res) => {
       success: true, data: driver,
       account: account ? { username: account.username, password: account.password, email: account.email, isDefault: account.isDefault } : null,
       message: account
-        ? `Driver created! Login: ${account.username} / ${account.password}`
+        ? `Driver created! Credentials are in the account field (also emailed if address provided).`
         : 'Driver created (no account — create manually in Settings)',
     });
   } catch (err) {
@@ -364,6 +371,31 @@ router.get('/:id/location', async (req, res) => {
   }
 });
 
+// GET /api/drivers/:id/location-history — GPS trail for a time range (for path replay)
+router.get('/:id/location-history', async (req, res) => {
+  try {
+    const { from, to, limit = 500 } = req.query;
+    const lim = Math.min(Math.max(parseInt(limit) || 500, 1), 2000);
+
+    let where = 'WHERE driver_id = ?';
+    const params = [req.params.id];
+
+    if (from) { where += ' AND recorded_at >= ?'; params.push(from); }
+    if (to)   { where += ' AND recorded_at <= ?'; params.push(to); }
+
+    const trail = await query(
+      `SELECT id, driver_id, order_id, lat, lng, speed, heading, recorded_at
+       FROM driver_locations ${where}
+       ORDER BY recorded_at ASC
+       LIMIT ${lim}`,
+      params
+    );
+    return res.json({ success: true, data: trail, count: trail.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch location history' });
+  }
+});
+
 // PATCH /api/drivers/:id/toggle-active — flip is_active boolean
 router.patch('/:id/toggle-active', async (req, res) => {
   try {
@@ -437,6 +469,35 @@ router.delete('/:id', async (req, res) => {
     return res.json({ success: true, message: 'Driver deactivated' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to deactivate driver' });
+  }
+});
+
+// GET /api/drivers/:id/ratings — get all ratings for a driver with order details
+router.get('/:id/ratings', async (req, res) => {
+  try {
+    const [driver] = await query(
+      'SELECT id, full_name, rating FROM drivers WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    const ratings = await query(
+      `SELECT o.id as order_id, o.order_number, o.driver_rating as rating, o.driver_rated_at as rated_at,
+              o.recipient_name, o.delivered_at
+       FROM orders o
+       WHERE o.driver_id = ? AND o.driver_rating IS NOT NULL AND o.tenant_id = ?
+       ORDER BY o.driver_rated_at DESC`,
+      [req.params.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      driver: { id: driver.id, full_name: driver.full_name, rating: driver.rating },
+      total_ratings: ratings.length,
+      ratings,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch ratings' });
   }
 });
 

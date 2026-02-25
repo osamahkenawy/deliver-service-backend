@@ -136,19 +136,22 @@ router.post('/settle', async (req, res) => {
     }
 
     // Get all unsettled COD orders for the driver
+    // cod_collected: 0 = not collected, 1 = collected by driver, 2 = settled with admin
+    // Accept both 0 and 1 for settlement (delivered orders where cash should be with driver)
     let targetOrders;
     if (order_ids && order_ids.length) {
       targetOrders = await query(
         `SELECT id, cod_amount FROM orders
          WHERE tenant_id = ? AND driver_id = ? AND payment_method = 'cod'
-           AND cod_collected = 1 AND id IN (${order_ids.map(() => '?').join(',')})`,
+           AND cod_collected != 2 AND status = 'delivered'
+           AND id IN (${order_ids.map(() => '?').join(',')})`,
         [req.tenantId, driver_id, ...order_ids]
       );
     } else {
       targetOrders = await query(
         `SELECT id, cod_amount FROM orders
          WHERE tenant_id = ? AND driver_id = ? AND payment_method = 'cod'
-           AND cod_collected = 1 AND status = 'delivered'`,
+           AND cod_collected != 2 AND status = 'delivered'`,
         [req.tenantId, driver_id]
       );
     }

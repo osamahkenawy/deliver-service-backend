@@ -43,6 +43,22 @@ router.post('/', async (req, res) => {
   }
 });
 
+// GET /api/pricing/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const [rule] = await query(
+      `SELECT p.*, z.name as zone_name FROM pricing_rules p
+       LEFT JOIN zones z ON p.zone_id = z.id
+       WHERE p.id = ? AND p.tenant_id = ?`,
+      [req.params.id, req.tenantId]
+    );
+    if (!rule) return res.status(404).json({ success: false, message: 'Pricing rule not found' });
+    return res.json({ success: true, data: rule });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch pricing rule' });
+  }
+});
+
 // PUT /api/pricing/:id
 router.put('/:id', async (req, res) => {
   try {
