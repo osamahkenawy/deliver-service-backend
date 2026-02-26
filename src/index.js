@@ -6,6 +6,7 @@ import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { config } from './config.js';
 import { initDatabase, execute } from './lib/database.js';
+import { startScheduledReports } from './lib/scheduled-reports.js';
 
 // Add DB performance indexes at startup (safe — uses IF NOT EXISTS logic)
 async function addPerformanceIndexes() {
@@ -118,8 +119,8 @@ app.get('/api/health', (_req, res) => {
 
 // ── Public routes (no tenant needed) ─────────────────────────
 const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 20,                   // 20 attempts per window per IP
+  windowMs: 30 * 60 * 1000, // 30 minutes
+  max: 100,                  // 100 attempts per window per IP
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many requests, please try again later.' },
@@ -184,6 +185,8 @@ async function start() {
 ║  🗄️  DB:     trasealla_delivery                              ║
 ╚══════════════════════════════════════════════════════════════╝
       `);
+      // Start scheduled email reports (non-blocking)
+      startScheduledReports().catch(err => console.error('Scheduler init warning:', err.message));
     });
   } catch (error) {
     console.error('Failed to start server:', error);

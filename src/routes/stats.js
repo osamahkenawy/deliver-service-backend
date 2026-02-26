@@ -55,6 +55,19 @@ router.get('/', authMiddleware, async (req, res) => {
       "SELECT COUNT(*) as count FROM drivers WHERE tenant_id = ? AND is_active = TRUE",
       [tenantId]
     );
+    // Driver utilization (#52)
+    const driverUtilization = await query(
+      `SELECT status, COUNT(*) as count FROM drivers WHERE tenant_id = ? AND is_active = TRUE GROUP BY status`,
+      [tenantId]
+    );
+    // Orders per driver today (workload balance)
+    const driverWorkload = await query(
+      `SELECT d.id, d.full_name, d.status as driver_status, COUNT(o.id) as orders_today
+       FROM drivers d LEFT JOIN orders o ON o.driver_id = d.id AND DATE(o.created_at) = CURDATE() AND o.tenant_id = ?
+       WHERE d.tenant_id = ? AND d.is_active = TRUE
+       GROUP BY d.id ORDER BY orders_today DESC LIMIT 10`,
+      [tenantId, tenantId]
+    );
     // Orders last 7 days (chart data)
     const ordersChart = await query(
       `SELECT DATE(created_at) as date, COUNT(*) as total,
@@ -95,29 +108,121 @@ router.get('/', authMiddleware, async (req, res) => {
       [tenantId]
     );
 
+    // ── Average delivery time today (minutes) ──
+    const [avgDelivTime] = await query(
+      `SELECT AVG(TIMESTAMPDIFF(MINUTE, created_at, delivered_at)) as avg_minutes
+       FROM orders WHERE tenant_id = ? AND status = 'delivered' AND DATE(delivered_at) = CURDATE()`,
+      [tenantId]
+    );
+
+    // ── COD stats ──
+    const [codOutstanding] = await query(
+      `SELECT COUNT(*) as count, COALESCE(SUM(cod_amount),0) as total
+       FROM orders WHERE tenant_id = ? AND payment_method = 'cod'
+       AND status IN ('delivered','in_transit','assigned','picked_up')
+       AND (cod_collected = FALSE OR cod_collected IS NULL)`,
+      [tenantId]
+    );
+    const [codSettledToday] = await query(
+      `SELECT COUNT(*) as count, COALESCE(SUM(cod_amount),0) as total
+       FROM orders WHERE tenant_id = ? AND payment_method = 'cod'
+       AND cod_collected = TRUE AND DATE(updated_at) = CURDATE()`,
+      [tenantId]
+    );
+    const [codTotal] = await query(
+      `SELECT COALESCE(SUM(cod_amount),0) as total
+       FROM orders WHERE tenant_id = ? AND payment_method = 'cod'
+       AND status = 'delivered' AND MONTH(delivered_at) = MONTH(CURDATE())
+       AND YEAR(delivered_at) = YEAR(CURDATE())`,
+      [tenantId]
+    );
+
+    // ── Previous period comparisons (yesterday) ──
+    const [ordersYesterday] = await query(
+      "SELECT COUNT(*) as count FROM orders WHERE tenant_id = ? AND DATE(created_at) = DATE_SUB(CURDATE(), INTERVAL 1 DAY)",
+      [tenantId]
+    );
+    const [deliveredYesterday] = await query(
+      "SELECT COUNT(*) as count FROM orders WHERE tenant_id = ? AND status = 'delivered' AND DATE(delivered_at) = DATE_SUB(CURDATE(), INTERVAL 1 DAY)",
+      [tenantId]
+    );
+    const [revenueYesterday] = await query(
+      "SELECT COALESCE(SUM(delivery_fee - discount), 0) as total FROM orders WHERE tenant_id = ? AND status = 'delivered' AND DATE(delivered_at) = DATE_SUB(CURDATE(), INTERVAL 1 DAY)",
+      [tenantId]
+    );
+
+    // ── Orders by hour (today's activity pattern) (#56) ──
+    const ordersByHour = await query(
+      `SELECT HOUR(created_at) as hour,
+              COUNT(*) as orders,
+              SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered
+       FROM orders WHERE tenant_id = ? AND DATE(created_at) = CURDATE()
+       GROUP BY HOUR(created_at) ORDER BY hour`,
+      [tenantId]
+    );
+    // Fill all 24 hours
+    const hourlyData = Array.from({ length: 24 }, (_, h) => {
+      const row = ordersByHour.find(r => r.hour === h);
+      return { hour: h, label: `${h.toString().padStart(2,'0')}:00`, orders: row?.orders || 0, delivered: row?.delivered || 0 };
+    });
+
+    // Compute success rate
+    const ot = ordersToday.count || 0;
+    const dt = deliveredToday.count || 0;
+    const successRate = ot > 0 ? Math.round((dt / ot) * 100) : 0;
+
+    // Compute deltas
+    const oy = ordersYesterday.count || 0;
+    const dy = deliveredYesterday.count || 0;
+    const ry = parseFloat(revenueYesterday.total) || 0;
+    const calcDelta = (curr, prev) => prev > 0 ? Math.round(((curr - prev) / prev) * 100) : (curr > 0 ? 100 : 0);
+
+    // Map orders_chart → daily_chart with `orders` field name frontend expects
+    const dailyChart = ordersChart.map(row => ({
+      date: row.date,
+      orders: row.total || 0,
+      delivered: row.delivered || 0,
+      failed: row.failed || 0,
+    }));
+
     return res.json({
       success: true,
       data: {
-        orders: {
-          today: ordersToday.count || 0,
-          active: activeDeliveries.count || 0,
-          delivered_today: deliveredToday.count || 0,
-          pending: pendingOrders.count || 0,
+        // ── Flat KPI object the Dashboard frontend expects ──
+        kpis: {
+          orders_today: ot,
+          active_orders: activeDeliveries.count || 0,
+          delivered_today: dt,
+          pending_orders: pendingOrders.count || 0,
           failed_today: failedToday.count || 0,
+          success_rate: successRate,
+          revenue_today: parseFloat(revenueToday.total) || 0,
+          revenue_month: parseFloat(revenueMonth.total) || 0,
+          available_drivers: availableDrivers.count || 0,
+          total_drivers: totalDrivers.count || 0,
+          avg_delivery_minutes: Math.round(avgDelivTime.avg_minutes || 0),
+          // COD stats
+          cod_outstanding: parseFloat(codOutstanding.total) || 0,
+          cod_outstanding_count: codOutstanding.count || 0,
+          cod_settled_today: parseFloat(codSettledToday.total) || 0,
+          cod_settled_today_count: codSettledToday.count || 0,
+          cod_month_total: parseFloat(codTotal.total) || 0,
+          // Yesterday comparisons
+          orders_yesterday: oy,
+          delivered_yesterday: dy,
+          revenue_yesterday: ry,
+          delta_orders: calcDelta(ot, oy),
+          delta_delivered: calcDelta(dt, dy),
+          delta_revenue: calcDelta(parseFloat(revenueToday.total) || 0, ry),
         },
-        revenue: {
-          today: parseFloat(revenueToday.total) || 0,
-          this_month: parseFloat(revenueMonth.total) || 0,
-        },
-        drivers: {
-          available: availableDrivers.count || 0,
-          total: totalDrivers.count || 0,
-        },
-        orders_chart: ordersChart,
+        daily_chart: dailyChart,
         orders_by_status: ordersByStatus,
         top_zones: topZones,
         top_drivers: topDrivers,
         recent_orders: recentOrders,
+        driver_utilization: driverUtilization,
+        driver_workload: driverWorkload,
+        orders_by_hour: hourlyData,
       }
     });
   } catch (error) {
