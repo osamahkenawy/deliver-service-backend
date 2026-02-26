@@ -1,5 +1,5 @@
 -- ============================================================
--- Trasealla Delivery Platform — Full DB Schema
+-- Trasealla Solutions Platform — Full DB Schema
 -- Database: trasealla_delivery
 -- ============================================================
 

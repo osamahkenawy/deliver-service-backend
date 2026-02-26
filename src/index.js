@@ -110,7 +110,7 @@ app.use((req, _res, next) => {
 app.get('/api/health', (_req, res) => {
   res.json({
     success: true,
-    message: 'Trasealla Delivery API is running',
+    message: 'Trasealla Solutions API is running',
     version: '1.0.0',
     environment: config.env,
     timestamp: new Date().toISOString(),
@@ -178,7 +178,7 @@ async function start() {
     httpServer.listen(config.port, () => {
       console.log(`
 ╔══════════════════════════════════════════════════════════════╗
-║        TRASEALLA DELIVERY PLATFORM — BACKEND                 ║
+║        Trasealla Solutions PLATFORM — BACKEND                 ║
 ╠══════════════════════════════════════════════════════════════╣
 ║  🚀 Server:  http://localhost:${config.port}                       ║
 ║  📊 Health:  http://localhost:${config.port}/api/health            ║

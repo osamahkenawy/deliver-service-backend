@@ -231,7 +231,7 @@ router.post('/email-test', async (req, res) => {
     }
     const result = await sendNotificationEmail({
       to,
-      subject: subject || 'Test Email from Trasealla Delivery',
+      subject: subject || 'Test Email from Trasealla Solutions',
       title: subject || 'Test Notification',
       body: `<p>${message}</p>`,
       tenantId: req.tenantId,
@@ -321,7 +321,7 @@ router.post('/push/test', async (req, res) => {
     const { title, body } = req.body;
     const result = await sendPushToUser(req.user.id, {
       title: title || 'Test Push',
-      body:  body  || 'This is a test push notification from Trasealla Delivery.',
+      body:  body  || 'This is a test push notification from Trasealla Solutions.',
       url: '/notifications',
     });
     return res.json({ success: result.success, sent: result.sent, failed: result.failed });
