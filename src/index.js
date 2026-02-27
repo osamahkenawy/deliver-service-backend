@@ -46,6 +46,7 @@ import notificationsRoutes from './routes/notifications.js';
 import userNotificationsRoutes from './routes/user-notifications.js';
 import walletRoutes from './routes/wallet.js';
 import invoicesRoutes from './routes/invoices.js';
+import { invoicePublicRouter } from './routes/invoices.js';
 import reportsRoutes from './routes/reports.js';
 import integrationsRoutes from './routes/integrations.js';
 import settingsRoutes from './routes/settings.js';
@@ -121,7 +122,10 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-// ── Public routes (no tenant needed) ─────────────────────────
+// ── Public routes (no tenant needed) ─────────────────────
+// Public invoice PDF download — QR code scanning (no auth/tenant required)
+app.use('/api/invoices/public', invoicePublicRouter);
+
 const authLimiter = rateLimit({
   windowMs: 30 * 60 * 1000, // 30 minutes
   max: 100,                  // 100 attempts per window per IP

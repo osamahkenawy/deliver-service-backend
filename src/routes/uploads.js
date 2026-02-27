@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { uploadToS3 } from '../lib/s3.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -46,26 +47,43 @@ const logoUpload  = makeUpload('logos', 2);
 const driverPhoto = makeUpload('drivers', 5);
 const proofPhoto  = makeUpload('proofs', 10);
 
-/* ── POST /api/uploads/logo — company logo ─────────────────── */
+/* ── POST /api/uploads/logo — company logo (uploads to S3) ──── */
 router.post('/logo', logoUpload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
-    const url = `/uploads/logos/${req.file.filename}`;
-    await execute('UPDATE tenant_settings SET value = ? WHERE tenant_id = ? AND key_name = ?',
-      [url, req.tenantId, 'company_logo']);
-    // row may not exist yet — upsert
+
+    // Upload to S3
+    const fileBuffer = fs.readFileSync(req.file.path);
+    const { url: s3Url } = await uploadToS3(
+      fileBuffer, 'logos', req.file.originalname, req.file.mimetype
+    );
+
+    // Also update tenants.logo_url directly
+    await execute('UPDATE tenants SET logo_url = ? WHERE id = ?', [s3Url, req.tenantId]);
+
+    // Upsert tenant_settings
     const [existing] = await query(
       'SELECT id FROM tenant_settings WHERE tenant_id = ? AND key_name = ?', [req.tenantId, 'company_logo']
     );
-    if (!existing) {
+    if (existing) {
+      await execute('UPDATE tenant_settings SET value = ? WHERE tenant_id = ? AND key_name = ?',
+        [s3Url, req.tenantId, 'company_logo']);
+    } else {
       await execute(
         'INSERT INTO tenant_settings (tenant_id, key_name, value) VALUES (?, ?, ?)',
-        [req.tenantId, 'company_logo', url]
+        [req.tenantId, 'company_logo', s3Url]
       );
     }
-    return res.json({ success: true, url, message: 'Logo uploaded' });
+
+    // Clean up local temp file
+    try { fs.unlinkSync(req.file.path); } catch {}
+
+    return res.json({ success: true, url: s3Url, message: 'Logo uploaded to S3' });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message || 'Logo upload failed' });
+    console.error('Logo S3 upload error:', err);
+    // Fallback to local URL
+    const localUrl = `/uploads/logos/${req.file?.filename}`;
+    return res.json({ success: true, url: localUrl, message: 'Logo saved locally (S3 unavailable)' });
   }
 });
 

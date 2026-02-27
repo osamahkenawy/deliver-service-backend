@@ -132,7 +132,7 @@ router.get('/', authMiddleware, async (req, res) => {
 
     // Top clients (#46)
     const topClients = await query(
-      `SELECT c.id, c.name, c.company, c.email,
+      `SELECT c.id, c.full_name AS name, c.company_name AS company, c.email,
               COUNT(o.id) as orders,
               SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) as delivered,
               SUM(CASE WHEN o.status = 'failed' THEN 1 ELSE 0 END) as failed,
@@ -392,7 +392,7 @@ router.get('/financial', authMiddleware, async (req, res) => {
 
     // 5) Top clients by revenue
     const topClientsByRevenue = await query(
-      `SELECT c.name, c.company,
+      `SELECT c.full_name AS name, c.company_name AS company,
               COUNT(o.id) as orders,
               COALESCE(SUM(o.delivery_fee - o.discount), 0) as revenue,
               COALESCE(SUM(CASE WHEN o.payment_method = 'cod' THEN o.cod_amount ELSE 0 END), 0) as cod_total
@@ -467,7 +467,7 @@ router.get('/commission', authMiddleware, async (req, res) => {
 
     // Commission by client
     const byClient = await query(
-      `SELECT c.name, c.company,
+      `SELECT c.full_name AS name, c.company_name AS company,
               COUNT(o.id) as orders,
               COALESCE(SUM(o.commission_amount), 0) as commission,
               COALESCE(SUM(o.net_payable), 0) as net_payable,
@@ -587,7 +587,7 @@ router.get('/merchant-earnings', authMiddleware, async (req, res) => {
     const tenantId = req.tenantId;
 
     const merchants = await query(
-      `SELECT c.id, c.name, c.company, c.email,
+      `SELECT c.id, c.full_name AS name, c.company_name AS company, c.email,
               COUNT(o.id) as total_orders,
               SUM(CASE WHEN o.status='delivered' THEN 1 ELSE 0 END) as delivered,
               COALESCE(SUM(o.delivery_fee), 0) as gross_delivery_fees,
@@ -672,7 +672,7 @@ router.get('/financial/export', authMiddleware, async (req, res) => {
 
     if (type === 'commission') {
       const rows = await query(
-        `SELECT o.order_number, o.created_at, c.name as client, o.delivery_fee, o.discount,
+        `SELECT o.order_number, o.created_at, c.full_name as client, o.delivery_fee, o.discount,
                 o.commission_rate, o.commission_amount, o.vat_rate, o.vat_amount,
                 o.platform_fee, o.net_payable, o.total_amount, o.status
          FROM orders o LEFT JOIN clients c ON o.client_id = c.id

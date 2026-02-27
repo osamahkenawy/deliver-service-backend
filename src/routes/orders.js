@@ -338,6 +338,18 @@ router.patch('/:id/status', async (req, res) => {
       }
     }
 
+    // ✨ SAFETY NET: Also generate invoice when delivered if none exists yet ✨
+    if (status === 'delivered') {
+      try {
+        const invoice = await createInvoiceFromOrder(req.params.id, req.tenantId, req.user.id);
+        if (invoice) {
+          console.log(`✅ Invoice ${invoice.invoice_number} auto-created on delivery for order ${order.order_number}`);
+        }
+      } catch (invoiceErr) {
+        console.error('⚠️ Failed to auto-create invoice on delivery:', invoiceErr.message);
+      }
+    }
+
     // If delivered, increment driver total and auto-mark COD as collected
     if (status === 'delivered' && order.driver_id) {
       await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);

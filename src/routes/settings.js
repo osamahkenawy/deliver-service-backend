@@ -152,4 +152,143 @@ router.put('/users/:id', async (req, res) => {
   }
 });
 
+/* ── Order Categories ──────────────────────────────────────────
+   Stored in a dedicated table: order_categories
+   Slugs are used as the category value stored on orders.
+─────────────────────────────────────────────────────────────── */
+const ensureCategoriesTable = async () => {
+  await execute(`
+    CREATE TABLE IF NOT EXISTS order_categories (
+      id          INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id   INT NOT NULL,
+      name        VARCHAR(100) NOT NULL,
+      name_ar     VARCHAR(100) DEFAULT NULL,
+      slug        VARCHAR(100) NOT NULL,
+      color       VARCHAR(20)  DEFAULT '#f97316',
+      icon        VARCHAR(50)  DEFAULT 'package',
+      description TEXT,
+      is_active   TINYINT(1)   DEFAULT 1,
+      sort_order  INT          DEFAULT 0,
+      created_at  TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uniq_tenant_slug (tenant_id, slug)
+    )
+  `);
+};
+
+const DEFAULT_CATEGORIES = [
+  { name:'Parcel',      name_ar:'طرد',        slug:'parcel',      color:'#f97316' },
+  { name:'Document',    name_ar:'وثيقة',       slug:'document',    color:'#3b82f6' },
+  { name:'Food',        name_ar:'طعام',        slug:'food',        color:'#16a34a' },
+  { name:'Grocery',     name_ar:'بقالة',       slug:'grocery',     color:'#8b5cf6' },
+  { name:'Medicine',    name_ar:'دواء',        slug:'medicine',    color:'#ec4899' },
+  { name:'Electronics', name_ar:'إلكترونيات',  slug:'electronics', color:'#0d9488' },
+  { name:'Fragile',     name_ar:'هشّ',         slug:'fragile',     color:'#ef4444' },
+  { name:'Other',       name_ar:'أخرى',        slug:'other',       color:'#64748b' },
+];
+
+// GET /api/settings/categories
+router.get('/categories', async (req, res) => {
+  try {
+    await ensureCategoriesTable();
+    let rows = await query(
+      'SELECT * FROM order_categories WHERE tenant_id = ? ORDER BY sort_order, id',
+      [req.tenantId]
+    );
+    // Auto-seed defaults on first call
+    if (rows.length === 0) {
+      for (let i = 0; i < DEFAULT_CATEGORIES.length; i++) {
+        const c = DEFAULT_CATEGORIES[i];
+        await execute(
+          `INSERT IGNORE INTO order_categories (tenant_id, name, name_ar, slug, color, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [req.tenantId, c.name, c.name_ar, c.slug, c.color, i]
+        );
+      }
+      rows = await query(
+        'SELECT * FROM order_categories WHERE tenant_id = ? ORDER BY sort_order, id',
+        [req.tenantId]
+      );
+    }
+    return res.json({ success: true, data: rows });
+  } catch (err) {
+    console.error('[Settings] Categories GET error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch categories' });
+  }
+});
+
+// POST /api/settings/categories
+router.post('/categories', async (req, res) => {
+  try {
+    await ensureCategoriesTable();
+    const { name, name_ar, color, icon, description } = req.body;
+    if (!name) return res.status(400).json({ success: false, message: 'Category name is required' });
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+    const result = await execute(
+      `INSERT INTO order_categories (tenant_id, name, name_ar, slug, color, icon, description)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, name, name_ar || null, slug, color || '#f97316', icon || 'package', description || null]
+    );
+    const [cat] = await query('SELECT * FROM order_categories WHERE id = ?', [result.insertId]);
+    return res.status(201).json({ success: true, data: cat });
+  } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, message: 'A category with this name already exists' });
+    }
+    console.error('[Settings] Categories POST error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create category' });
+  }
+});
+
+// PUT /api/settings/categories/:id
+router.put('/categories/:id', async (req, res) => {
+  try {
+    await ensureCategoriesTable();
+    const [existing] = await query(
+      'SELECT id FROM order_categories WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!existing) return res.status(404).json({ success: false, message: 'Category not found' });
+
+    const { name, name_ar, color, icon, description, is_active, sort_order } = req.body;
+    await execute(
+      `UPDATE order_categories SET
+         name=?, name_ar=?, color=?, icon=?, description=?, is_active=?, sort_order=?
+       WHERE id = ? AND tenant_id = ?`,
+      [
+        name || existing.name,
+        name_ar !== undefined ? name_ar : existing.name_ar,
+        color || existing.color,
+        icon || existing.icon || 'package',
+        description !== undefined ? description : existing.description,
+        is_active !== undefined ? Boolean(is_active) : existing.is_active,
+        sort_order !== undefined ? sort_order : existing.sort_order,
+        req.params.id, req.tenantId,
+      ]
+    );
+    const [cat] = await query('SELECT * FROM order_categories WHERE id = ?', [req.params.id]);
+    return res.json({ success: true, data: cat });
+  } catch (err) {
+    console.error('[Settings] Categories PUT error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update category' });
+  }
+});
+
+// DELETE /api/settings/categories/:id
+router.delete('/categories/:id', async (req, res) => {
+  try {
+    await ensureCategoriesTable();
+    const [existing] = await query(
+      'SELECT id FROM order_categories WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!existing) return res.status(404).json({ success: false, message: 'Category not found' });
+    await execute('DELETE FROM order_categories WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    return res.json({ success: true, message: 'Category deleted' });
+  } catch (err) {
+    console.error('[Settings] Categories DELETE error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete category' });
+  }
+});
+
 export default router;
+

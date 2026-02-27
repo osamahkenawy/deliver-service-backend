@@ -1,9 +1,13 @@
 import express from 'express';
 import PDFDocument from 'pdfkit';
+import QRCode from 'qrcode';
+import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { getFinancialConfig } from '../lib/financial.js';
 import { logAudit } from '../lib/audit.js';
+import https from 'https';
+import http from 'http';
 
 const router = express.Router();
 
@@ -59,7 +63,346 @@ async function ensureTables() {
 // Run once on startup
 ensureTables().catch(e => console.error('Invoice tables init:', e.message));
 
+// ── Helper: fetch remote image as buffer ─────────────────────
+function fetchImageBuffer(url) {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith('https') ? https : http;
+    client.get(url, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        return fetchImageBuffer(res.headers.location).then(resolve).catch(reject);
+      }
+      if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+// ── Generate secure public token for invoice QR
+function generatePublicToken(tenantId, invoiceId) {
+  const secret = process.env.JWT_SECRET || 'trasealla_delivery_secret_2026';
+  const hmac = crypto.createHmac('sha256', secret).update(`${tenantId}-${invoiceId}`).digest('hex').slice(0, 16);
+  return `${tenantId}-${invoiceId}-${hmac}`;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Shared Invoma-style PDF generator (used by auth + public routes)
+// ═══════════════════════════════════════════════════════════════
+async function generateInvoicePDF(res, { invoice, tenant, client, items, order, vatNumber, tenantId }) {
+  const doc = new PDFDocument({ margin: 0, size: 'A4' });
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `inline; filename="${invoice.invoice_number}.pdf"`);
+  doc.pipe(res);
+
+  const W = doc.page.width;   // 595.28
+  const H = doc.page.height;  // 841.89
+  const M = 50; // margin
+  const RIGHT = W - M;
+
+  // ── Color Palette (Invoma-inspired) ───────────────────────
+  const PRIMARY    = '#111827';
+  const ACCENT     = '#f97316';
+  const GRAY_TEXT  = '#6b7280';
+  const GRAY_BG    = '#f3f4f6';
+  const GRAY_LINE  = '#e5e7eb';
+  const WHITE      = '#ffffff';
+
+  const fmtN = v => parseFloat(v || 0).toFixed(2);
+  const createdDate = invoice.created_at
+    ? new Date(invoice.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
+    : '';
+  const dueDate = invoice.due_date
+    ? new Date(invoice.due_date).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
+    : '—';
+
+  // ═══════════════════════════════════════════════════════════
+  // HEADER — Logo left, "INVOICE" title right
+  // ═══════════════════════════════════════════════════════════
+  let logoLoaded = false;
+  if (tenant?.logo_url) {
+    try {
+      let logoBuffer;
+      if (tenant.logo_url.startsWith('http')) {
+        logoBuffer = await fetchImageBuffer(tenant.logo_url);
+      } else {
+        const fsM = await import('fs');
+        const pathM = await import('path');
+        const localPath = pathM.default.resolve(tenant.logo_url.replace(/^\//, ''));
+        if (fsM.default.existsSync(localPath)) {
+          logoBuffer = fsM.default.readFileSync(localPath);
+        }
+      }
+      if (logoBuffer && logoBuffer.length > 100) {
+        doc.image(logoBuffer, M, 35, { width: 120, height: 50 });
+        logoLoaded = true;
+      }
+    } catch (e) { console.error('Logo load failed:', e.message); }
+  }
+
+  if (!logoLoaded) {
+    doc.fillColor(PRIMARY).fontSize(26).font('Helvetica-Bold')
+       .text(tenant?.name || 'Trasealla', M, 40);
+  }
+
+  doc.fillColor(ACCENT).fontSize(38).font('Helvetica-Bold')
+     .text('INVOICE', M, 35, { align: 'right', width: RIGHT - M });
+
+  // ═══════════════════════════════════════════════════════════
+  // SEPARATOR BAR + Invoice info
+  // ═══════════════════════════════════════════════════════════
+  const sepY = 95;
+  doc.rect(M, sepY, RIGHT - M, 3).fill(GRAY_BG);
+
+  const infoY = sepY + 12;
+  doc.fillColor(PRIMARY).fontSize(10).font('Helvetica')
+     .text('Invoice No: ', M, infoY, { continued: true })
+     .font('Helvetica-Bold').fillColor(ACCENT)
+     .text(invoice.invoice_number);
+  doc.fillColor(PRIMARY).fontSize(10).font('Helvetica')
+     .text('Date: ', 350, infoY, { continued: true })
+     .font('Helvetica-Bold').fillColor(ACCENT)
+     .text(createdDate);
+
+  // ═══════════════════════════════════════════════════════════
+  // BILLING — "Invoice To" left, "Pay To" right
+  // ═══════════════════════════════════════════════════════════
+  const billY = infoY + 30;
+
+  doc.fillColor(ACCENT).fontSize(10).font('Helvetica-Bold')
+     .text('Invoice To:', M, billY);
+  const clientName = client?.full_name || order?.recipient_name || 'Walk-in Customer';
+  const clientAddr = [
+    client?.address_line1 || order?.recipient_address || '',
+    [client?.area, client?.city, client?.emirate].filter(Boolean).join(', '),
+    client?.email || ''
+  ].filter(Boolean).join('\n');
+  doc.fillColor(PRIMARY).fontSize(10).font('Helvetica')
+     .text(clientName, M, billY + 16)
+     .text(clientAddr, M, billY + 30, { width: 220, lineGap: 2 });
+
+  doc.fillColor(ACCENT).fontSize(10).font('Helvetica-Bold')
+     .text('Pay To:', 350, billY, { width: RIGHT - 350, align: 'right' });
+  const companyAddr = [
+    tenant?.address || '',
+    [tenant?.city, tenant?.country].filter(Boolean).join(', '),
+    tenant?.email || '',
+    tenant?.phone || ''
+  ].filter(Boolean).join('\n');
+  doc.fillColor(PRIMARY).fontSize(10).font('Helvetica')
+     .text(tenant?.name || 'Trasealla', 350, billY + 16, { width: RIGHT - 350, align: 'right' })
+     .text(companyAddr, 350, billY + 30, { width: RIGHT - 350, align: 'right', lineGap: 2 });
+
+  if (vatNumber) {
+    doc.fillColor(GRAY_TEXT).fontSize(8).font('Helvetica')
+       .text(`TRN: ${vatNumber}`, 350, billY + 78, { width: RIGHT - 350, align: 'right' });
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // TABLE — Items (bordered, Invoma style)
+  // ═══════════════════════════════════════════════════════════
+  const tableTop = billY + 100;
+  const colItem  = M + 10;
+  const colDesc  = M + 160;
+  const colPrice = W - 230;
+  const colQty   = W - 150;
+  const colTotal = W - 95;
+  const rowH     = 28;
+  const tableW   = RIGHT - M;
+
+  // Header row
+  doc.roundedRect(M, tableTop, tableW, rowH, 4).fill(GRAY_BG);
+  doc.fillColor(ACCENT).fontSize(9).font('Helvetica-Bold');
+  doc.text('Item',        colItem,  tableTop + 8);
+  doc.text('Description', colDesc,  tableTop + 8);
+  doc.text('Price',       colPrice, tableTop + 8, { width: 60, align: 'right' });
+  doc.text('Qty',         colQty,   tableTop + 8, { width: 40, align: 'right' });
+  doc.text('Total',       colTotal, tableTop + 8, { width: 50, align: 'right' });
+
+  // Data rows
+  let rY = tableTop + rowH;
+  const lineItems = items.length > 0 ? items : [
+    { description: `Delivery for order ${order?.order_number || invoice.order_id || ''}`, quantity: 1, unit_price: invoice.subtotal, total: invoice.subtotal }
+  ];
+
+  lineItems.forEach((item, idx) => {
+    if (idx % 2 === 1) doc.rect(M, rY, tableW, rowH).fill('#fafafa');
+    doc.fillColor(PRIMARY).fontSize(9).font('Helvetica');
+    doc.text(`${idx + 1}.`, colItem, rY + 8);
+    doc.text(item.description || 'Service', colDesc, rY + 8, { width: colPrice - colDesc - 10 });
+    doc.text(fmtN(item.unit_price), colPrice, rY + 8, { width: 60, align: 'right' });
+    doc.text(String(item.quantity || 1), colQty, rY + 8, { width: 40, align: 'right' });
+    doc.text(fmtN(item.total), colTotal, rY + 8, { width: 50, align: 'right' });
+    rY += rowH;
+  });
+
+  doc.moveTo(M, rY).lineTo(RIGHT, rY).strokeColor(GRAY_LINE).lineWidth(1).stroke();
+
+  // ═══════════════════════════════════════════════════════════
+  // FOOTER — Payment info left, Totals right
+  // ═══════════════════════════════════════════════════════════
+  const footY = rY + 15;
+
+  doc.fillColor(ACCENT).fontSize(10).font('Helvetica-Bold')
+     .text('Payment info:', M, footY);
+  const payMethod = invoice.payment_method || order?.payment_method || 'COD';
+  doc.fillColor(GRAY_TEXT).fontSize(9).font('Helvetica')
+     .text(`Method: ${payMethod.toUpperCase()}`, M, footY + 16)
+     .text(`Status: ${invoice.status?.toUpperCase() || 'SENT'}`, M, footY + 30);
+  if (invoice.status === 'paid' && invoice.paid_at) {
+    doc.text(`Paid: ${new Date(invoice.paid_at).toLocaleDateString('en-GB')}`, M, footY + 44);
+  }
+
+  const totX = 350;
+  const totVX = colTotal;
+  let totY = footY;
+
+  doc.fillColor(ACCENT).fontSize(10).font('Helvetica-Bold')
+     .text('Subtotal', totX, totY, { width: 100, align: 'right' });
+  doc.fillColor(PRIMARY).font('Helvetica-Bold')
+     .text(`${invoice.currency} ${fmtN(invoice.subtotal)}`, totVX, totY, { width: 50, align: 'right' });
+
+  if (parseFloat(invoice.discount_amount) > 0) {
+    totY += 18;
+    doc.fillColor(ACCENT).fontSize(9).font('Helvetica')
+       .text('Discount', totX, totY, { width: 100, align: 'right' });
+    doc.fillColor(PRIMARY).font('Helvetica')
+       .text(`-${invoice.currency} ${fmtN(invoice.discount_amount)}`, totVX, totY, { width: 50, align: 'right' });
+  }
+
+  if (parseFloat(invoice.tax_rate) > 0) {
+    totY += 18;
+    doc.fillColor(ACCENT).fontSize(9).font('Helvetica')
+       .text(`Tax (${invoice.tax_rate}%)`, totX, totY, { width: 100, align: 'right' });
+    doc.fillColor(PRIMARY).font('Helvetica')
+       .text(`+${invoice.currency} ${fmtN(invoice.tax_amount)}`, totVX, totY, { width: 50, align: 'right' });
+  }
+
+  totY += 22;
+  doc.moveTo(totX, totY).lineTo(RIGHT, totY).strokeColor(GRAY_LINE).lineWidth(1).stroke();
+  totY += 8;
+  doc.moveTo(totX, totY + 20).lineTo(RIGHT, totY + 20).strokeColor(GRAY_LINE).lineWidth(1).stroke();
+
+  doc.fillColor(PRIMARY).fontSize(13).font('Helvetica-Bold')
+     .text('Grand Total', totX, totY, { width: 100, align: 'right' });
+  doc.fillColor(ACCENT).fontSize(13).font('Helvetica-Bold')
+     .text(`${invoice.currency} ${fmtN(invoice.total_amount)}`, totVX - 10, totY, { width: 60, align: 'right' });
+
+  // ═══════════════════════════════════════════════════════════
+  // QR CODE — bottom-left, scans to public PDF download
+  // ═══════════════════════════════════════════════════════════
+  const qrY = Math.max(totY + 50, footY + 80);
+  try {
+    const publicToken = generatePublicToken(tenantId, invoice.id);
+    const baseUrl = process.env.BACKEND_URL || process.env.BASE_URL || `http://localhost:${process.env.PORT || 4001}`;
+    const publicUrl = `${baseUrl}/api/invoices/public/${publicToken}/pdf`;
+
+    const qrDataUrl = await QRCode.toDataURL(publicUrl, {
+      width: 120, margin: 1,
+      color: { dark: PRIMARY, light: WHITE },
+    });
+    const qrBuffer = Buffer.from(qrDataUrl.split(',')[1], 'base64');
+    doc.image(qrBuffer, M, qrY, { width: 90, height: 90 });
+    doc.fillColor(GRAY_TEXT).fontSize(7).font('Helvetica')
+       .text('Scan to download invoice', M, qrY + 92, { width: 90, align: 'center' });
+  } catch (qrErr) {
+    console.error('QR generation failed:', qrErr.message);
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // TERMS & CONDITIONS
+  // ═══════════════════════════════════════════════════════════
+  const termsY = qrY + 115;
+  if (termsY < H - 100) {
+    doc.roundedRect(M, termsY, tableW, 55, 4).strokeColor(GRAY_LINE).lineWidth(1).stroke();
+    doc.fillColor(ACCENT).fontSize(9).font('Helvetica-Bold')
+       .text('Terms & Conditions:', M + 10, termsY + 8);
+    doc.fillColor(GRAY_TEXT).fontSize(7.5).font('Helvetica')
+       .text('• Payment is due upon receipt unless otherwise agreed. Late payments may incur additional charges.', M + 10, termsY + 22, { width: tableW - 20 })
+       .text('• Delivery dates are estimates. The company is not liable for delays beyond reasonable control.', M + 10, termsY + 35, { width: tableW - 20 });
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // BOTTOM FOOTER
+  // ═══════════════════════════════════════════════════════════
+  doc.moveTo(M, H - 50).lineTo(RIGHT, H - 50).strokeColor(GRAY_LINE).lineWidth(0.5).stroke();
+  doc.fillColor(GRAY_TEXT).fontSize(8).font('Helvetica')
+     .text(
+       `Thank you for your business  •  ${tenant?.email || 'info@trasealla.com'}  •  ${tenant?.phone || ''}`,
+       M, H - 40, { align: 'center', width: RIGHT - M }
+     );
+
+  doc.end();
+}
+
+// ═══════════════════════════════════════════════════════════════
+// PUBLIC ROUTER — Separate Express router (no auth middleware)
+// ═══════════════════════════════════════════════════════════════
+const publicRouter = express.Router();
+
+publicRouter.get('/:token/pdf', async (req, res) => {
+  try {
+    const parts = req.params.token.split('-');
+    if (parts.length < 3) return res.status(400).json({ success: false, message: 'Invalid token' });
+
+    const tenantId = parseInt(parts[0]);
+    const invoiceId = parseInt(parts[1]);
+    const hash = parts.slice(2).join('-');
+
+    const expected = generatePublicToken(tenantId, invoiceId).split('-').slice(2).join('-');
+    if (hash !== expected) return res.status(403).json({ success: false, message: 'Invalid or expired link' });
+
+    const [invoice] = await query('SELECT * FROM invoices WHERE id = ? AND tenant_id = ?', [invoiceId, tenantId]);
+    if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+
+    const [tenant] = await query('SELECT name, email, phone, address, city, country, logo_url FROM tenants WHERE id = ?', [tenantId]);
+    const [client] = await query('SELECT full_name, email, phone, address_line1, area, city, emirate FROM clients WHERE id = ?', [invoice.client_id]);
+    const items = await query('SELECT * FROM invoice_items WHERE invoice_id = ?', [invoice.id]);
+    const [order] = invoice.order_id
+      ? await query('SELECT order_number, recipient_name, recipient_phone, recipient_address, payment_method FROM orders WHERE id = ?', [invoice.order_id])
+      : [null];
+
+    let vatNumber = '';
+    try { const finCfg = await getFinancialConfig(tenantId); vatNumber = finCfg.vatNumber || ''; } catch {}
+
+    await generateInvoicePDF(res, { invoice, tenant, client, items, order, vatNumber, tenantId });
+  } catch (err) {
+    console.error('Public invoice PDF error:', err);
+    if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate PDF' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// AUTHENTICATED ROUTES — Below this line requires auth
+// ═══════════════════════════════════════════════════════════════
 router.use(authMiddleware);
+
+// ── GET /api/invoices/:id/pdf — Authenticated PDF download
+router.get('/:id/pdf', async (req, res) => {
+  try {
+    const tenantId = req.tenantId;
+    const invoiceId = parseInt(req.params.id);
+
+    const [invoice] = await query('SELECT * FROM invoices WHERE id = ? AND tenant_id = ?', [invoiceId, tenantId]);
+    if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+
+    const [tenant] = await query('SELECT name, email, phone, address, city, country, logo_url FROM tenants WHERE id = ?', [tenantId]);
+    const [client] = await query('SELECT full_name, email, phone, address_line1, area, city, emirate FROM clients WHERE id = ?', [invoice.client_id]);
+    const items = await query('SELECT * FROM invoice_items WHERE invoice_id = ?', [invoice.id]);
+    const [order] = invoice.order_id
+      ? await query('SELECT order_number, recipient_name, recipient_phone, recipient_address, payment_method FROM orders WHERE id = ?', [invoice.order_id])
+      : [null];
+
+    let vatNumber = '';
+    try { const finCfg = await getFinancialConfig(tenantId); vatNumber = finCfg.vatNumber || ''; } catch {}
+
+    await generateInvoicePDF(res, { invoice, tenant, client, items, order, vatNumber, tenantId });
+  } catch (err) {
+    console.error('Invoice PDF error:', err);
+    if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate PDF' });
+  }
+});
 
 // ── Generate next invoice number for tenant
 async function getNextInvoiceNumber(tenantId) {
@@ -155,6 +498,38 @@ async function createInvoiceFromOrder(orderId, tenantId, createdBy) {
 
 // ── Expose for order routes to call
 export { createInvoiceFromOrder };
+
+// ── POST /api/invoices/generate-missing — retroactively create invoices for delivered orders without one
+router.post('/generate-missing', async (req, res) => {
+  try {
+    const orders = await query(
+      `SELECT o.id FROM orders o
+       LEFT JOIN invoices i ON i.order_id = o.id AND i.tenant_id = o.tenant_id
+       WHERE o.tenant_id = ? AND o.status IN ('confirmed','assigned','picked_up','in_transit','delivered')
+         AND i.id IS NULL
+       ORDER BY o.id`,
+      [req.tenantId]
+    );
+
+    let created = 0, failed = 0;
+    for (const o of orders) {
+      try {
+        const inv = await createInvoiceFromOrder(o.id, req.tenantId, req.user?.id);
+        if (inv) created++;
+        else failed++;
+      } catch { failed++; }
+    }
+
+    return res.json({
+      success: true,
+      message: `Generated ${created} invoice(s)${failed ? `, ${failed} failed` : ''}`,
+      data: { created, failed, total_missing: orders.length },
+    });
+  } catch (err) {
+    console.error('[Invoices] Generate missing error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to generate missing invoices' });
+  }
+});
 
 // ── GET /api/invoices/stats
 router.get('/stats', async (req, res) => {
@@ -365,129 +740,6 @@ router.patch('/:id/status', async (req, res) => {
   } catch (error) {
     console.error('Update invoice status error:', error);
     res.status(500).json({ success: false, message: 'Server error' });
-  }
-});
-
-// ── GET /api/invoices/:id/pdf
-router.get('/:id/pdf', async (req, res) => {
-  try {
-    const [invoice] = await query(
-      'SELECT * FROM invoices WHERE id = ? AND tenant_id = ?',
-      [req.params.id, req.tenantId]
-    );
-    if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
-
-    const [tenant] = await query(
-      'SELECT name, email, phone, address, emirate, logo_url FROM tenants WHERE id = ?',
-      [req.tenantId]
-    );
-
-    // Load VAT number from settings for invoice display (#61)
-    let vatNumber = '';
-    try {
-      const finCfg = await getFinancialConfig(req.tenantId);
-      vatNumber = finCfg.vatNumber || '';
-    } catch { /* ignore */ }
-
-    const doc = new PDFDocument({ margin: 50, size: 'A4' });
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${invoice.invoice_number}.pdf"`);
-    doc.pipe(res);
-
-    // ── Header ──────────────────────────────────────────────────────
-    const ORANGE = '#f97316';
-    const NAVY   = '#1e293b';
-    const GRAY   = '#64748b';
-
-    doc.rect(0, 0, doc.page.width, 90).fill(NAVY);
-    doc.fillColor('#ffffff').fontSize(24).font('Helvetica-Bold')
-       .text(tenant?.name || 'Delivery Services', 50, 28);
-    doc.fontSize(10).font('Helvetica').fillColor('#94a3b8')
-       .text(tenant?.email || '', 50, 58)
-       .text(tenant?.phone || '', 200, 58);
-
-    // Display TRN (VAT Registration Number) if configured (#61)
-    if (vatNumber) {
-      doc.fillColor('#94a3b8').fontSize(9).font('Helvetica')
-         .text(`TRN: ${vatNumber}`, 50, 72);
-    }
-
-    doc.fillColor(ORANGE).fontSize(22).font('Helvetica-Bold')
-       .text('INVOICE', 400, 30, { align: 'right', width: 145 });
-    doc.fillColor('#ffffff').fontSize(11).font('Helvetica')
-       .text(invoice.invoice_number, 400, 58, { align: 'right', width: 145 });
-
-    // ── Invoice meta ─────────────────────────────────────────────────
-    doc.moveDown(3);
-    const metaY = 110;
-    doc.fillColor(NAVY).fontSize(10).font('Helvetica-Bold');
-    doc.text('Created',   50,  metaY);
-    doc.text('Invoice #', 200, metaY);
-    doc.text('Due Date',  350, metaY);
-    doc.text('Status',    480, metaY);
-
-    doc.fillColor(GRAY).font('Helvetica');
-    doc.text(invoice.created_at?.toISOString?.().slice(0,10) || '', 50,  metaY + 16);
-    doc.text(invoice.invoice_number, 200, metaY + 16);
-    doc.text(invoice.due_date   ? new Date(invoice.due_date).toISOString().slice(0,10) : '—', 350, metaY + 16);
-    doc.fillColor(invoice.status === 'paid' ? '#16a34a' : ORANGE).font('Helvetica-Bold')
-       .text(invoice.status?.toUpperCase() || '—', 480, metaY + 16);
-
-    // ── Divider ───────────────────────────────────────────────────────
-    doc.moveTo(50, metaY + 40).lineTo(doc.page.width - 50, metaY + 40)
-       .strokeColor('#e2e8f0').lineWidth(1).stroke();
-
-    // ── Summary table ────────────────────────────────────────────────
-    const tY = metaY + 60;
-    doc.fillColor(NAVY).rect(50, tY, doc.page.width - 100, 26).fill();
-    doc.fillColor('#ffffff').fontSize(10).font('Helvetica-Bold')
-       .text('Description',   60, tY + 8)
-       .text('Qty',           350, tY + 8, { width: 50, align: 'right' })
-       .text('Amount (' + invoice.currency + ')',  450, tY + 8, { width: 95, align: 'right' });
-
-    const rowY = tY + 30;
-    doc.fillColor(NAVY).font('Helvetica').fontSize(10)
-       .text(`Delivery Service`, 60, rowY)
-       .text('1',       350, rowY, { width: 50, align: 'right' })
-       .text(parseFloat(invoice.subtotal || 0).toFixed(2), 450, rowY, { width: 95, align: 'right' });
-
-    doc.moveTo(50, rowY + 20).lineTo(doc.page.width - 50, rowY + 20)
-       .strokeColor('#f1f5f9').lineWidth(1).stroke();
-
-    // ── Totals ────────────────────────────────────────────────────────
-    const totY = rowY + 35;
-    const fmtN = v => parseFloat(v || 0).toFixed(2);
-    doc.fillColor(GRAY).fontSize(10);
-    doc.text('Subtotal',    350, totY,    { width: 100, align: 'right' });
-    doc.text(fmtN(invoice.subtotal),  450, totY, { width: 95, align: 'right' });
-    if (invoice.discount_amount > 0) {
-      doc.text('Discount', 350, totY + 18, { width: 100, align: 'right' });
-      doc.text('-' + fmtN(invoice.discount_amount), 450, totY + 18, { width: 95, align: 'right' });
-    }
-    if (invoice.tax_rate > 0) {
-      doc.text(`Tax (${invoice.tax_rate}%)`, 350, totY + 36, { width: 100, align: 'right' });
-      doc.text(fmtN(invoice.tax_amount), 450, totY + 36, { width: 95, align: 'right' });
-    }
-
-    doc.moveTo(350, totY + 54).lineTo(doc.page.width - 50, totY + 54)
-       .strokeColor('#e2e8f0').lineWidth(1).stroke();
-
-    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(13)
-       .text('TOTAL DUE',  350, totY + 62, { width: 100, align: 'right' })
-       .fillColor(ORANGE)
-       .text(`${invoice.currency} ${fmtN(invoice.total_amount)}`, 450, totY + 62, { width: 95, align: 'right' });
-
-    // ── Footer ────────────────────────────────────────────────────────
-    doc.moveTo(50, doc.page.height - 60).lineTo(doc.page.width - 50, doc.page.height - 60)
-       .strokeColor('#e2e8f0').lineWidth(1).stroke();
-    doc.fillColor(GRAY).fontSize(9).font('Helvetica')
-       .text('Thank you for your business. For inquiries contact ' + (tenant?.email || 'support@trasealla.com'),
-             50, doc.page.height - 48, { align: 'center', width: doc.page.width - 100 });
-
-    doc.end();
-  } catch (err) {
-    console.error(err);
-    if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate PDF' });
   }
 });
 
@@ -837,3 +1089,4 @@ router.post('/:id/record-payment', async (req, res) => {
 });
 
 export default router;
+export { publicRouter as invoicePublicRouter };

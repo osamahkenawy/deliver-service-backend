@@ -2,6 +2,7 @@ import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { notifyDriverAssigned } from '../lib/notify.js';
+import { createInvoiceFromOrder } from './invoices.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -85,6 +86,18 @@ router.post('/assign', async (req, res) => {
 
     // Update driver status
     await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [driver_id]);
+
+    // ✨ AUTO-GENERATE INVOICE if order was pending/confirmed and doesn't have one yet ✨
+    if (['pending', 'confirmed'].includes(order.status)) {
+      try {
+        const invoice = await createInvoiceFromOrder(order_id, req.tenantId, req.user?.id);
+        if (invoice) {
+          console.log(`✅ Invoice ${invoice.invoice_number} auto-created via dispatch assign for order ${order.order_number}`);
+        }
+      } catch (invoiceErr) {
+        console.error('⚠️ Failed to auto-create invoice on dispatch assign:', invoiceErr.message);
+      }
+    }
 
     // ── Notify: driver assigned (SMS + Email + Push to driver & recipient) ──
     notifyDriverAssigned({
