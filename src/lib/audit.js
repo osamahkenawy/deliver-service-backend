@@ -23,8 +23,8 @@ import { execute } from './database.js';
 export async function logAudit({ tenantId, userId, action, entityType, entityId, oldValue, newValue, ip, userAgent }) {
   try {
     await execute(
-      `INSERT INTO audit_logs (tenant_id, user_id, action, entity_type, entity_id, old_value, new_value, ip_address, user_agent)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO audit_logs (tenant_id, user_id, action, entity_type, entity_id, old_values, new_values, ip_address)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         tenantId,
         userId || null,
@@ -34,7 +34,6 @@ export async function logAudit({ tenantId, userId, action, entityType, entityId,
         oldValue ? JSON.stringify(oldValue) : null,
         newValue ? JSON.stringify(newValue) : null,
         ip || null,
-        userAgent ? userAgent.substring(0, 500) : null,
       ]
     );
   } catch (e) {

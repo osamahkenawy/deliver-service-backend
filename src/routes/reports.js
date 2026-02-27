@@ -349,8 +349,8 @@ router.get('/financial', authMiddleware, async (req, res) => {
          COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee - discount ELSE 0 END), 0) as net_revenue,
          COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' THEN cod_amount ELSE 0 END), 0) as cod_collected,
          COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('pending','assigned','in_transit','confirmed') THEN cod_amount ELSE 0 END), 0) as cod_outstanding,
-         COALESCE(SUM(CASE WHEN cod_settled = 1 THEN cod_amount ELSE 0 END), 0) as cod_settled,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' AND (cod_settled = 0 OR cod_settled IS NULL) THEN cod_amount ELSE 0 END), 0) as cod_unsettled,
+         COALESCE(SUM(CASE WHEN cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as cod_settled,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' AND (cod_collected = 0 OR cod_collected IS NULL) THEN cod_amount ELSE 0 END), 0) as cod_unsettled,
          COALESCE(AVG(CASE WHEN status = 'delivered' THEN delivery_fee - discount END), 0) as avg_order_value
        FROM orders WHERE tenant_id = ? AND ${dateFilter}`,
       [tenantId, ...dateParams]
@@ -408,8 +408,8 @@ router.get('/financial', authMiddleware, async (req, res) => {
               COUNT(o.id) as deliveries,
               COALESCE(SUM(o.delivery_fee - o.discount), 0) as revenue_generated,
               COALESCE(SUM(CASE WHEN o.payment_method = 'cod' THEN o.cod_amount ELSE 0 END), 0) as cod_collected,
-              COALESCE(SUM(CASE WHEN o.cod_settled = 1 THEN o.cod_amount ELSE 0 END), 0) as cod_settled,
-              COALESCE(SUM(CASE WHEN o.payment_method = 'cod' AND (o.cod_settled = 0 OR o.cod_settled IS NULL) AND o.status = 'delivered' THEN o.cod_amount ELSE 0 END), 0) as cod_pending
+              COALESCE(SUM(CASE WHEN o.cod_collected >= 1 THEN o.cod_amount ELSE 0 END), 0) as cod_settled,
+              COALESCE(SUM(CASE WHEN o.payment_method = 'cod' AND (o.cod_collected = 0 OR o.cod_collected IS NULL) AND o.status = 'delivered' THEN o.cod_amount ELSE 0 END), 0) as cod_pending
        FROM orders o JOIN drivers d ON o.driver_id = d.id
        WHERE o.tenant_id = ? AND o.status = 'delivered' AND ${dateFilterJoin}
        GROUP BY d.id ORDER BY revenue_generated DESC`,

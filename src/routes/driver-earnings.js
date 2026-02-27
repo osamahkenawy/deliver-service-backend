@@ -25,7 +25,7 @@ router.get('/', async (req, res) => {
     if (date_to) { where += ' AND de.created_at <= ?'; params.push(date_to + ' 23:59:59'); }
 
     const earnings = await query(
-      `SELECT de.*, d.name as driver_name, d.phone as driver_phone, o.order_number
+      `SELECT de.*, d.full_name as driver_name, d.phone as driver_phone, o.order_number
        FROM driver_earnings de
        LEFT JOIN drivers d ON de.driver_id = d.id
        LEFT JOIN orders o ON de.order_id = o.id
@@ -54,7 +54,7 @@ router.get('/summary', async (req, res) => {
     }
 
     const summary = await query(
-      `SELECT de.driver_id, d.name as driver_name,
+      `SELECT de.driver_id, d.full_name as driver_name,
         COUNT(de.id) as total_entries,
         COALESCE(SUM(de.base_amount), 0) as total_base,
         COALESCE(SUM(de.bonus), 0) as total_bonus,

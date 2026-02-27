@@ -35,8 +35,8 @@ router.get('/', async (req, res) => {
       success: true,
       data: logs.map(l => ({
         ...l,
-        old_value: l.old_value ? JSON.parse(l.old_value) : null,
-        new_value: l.new_value ? JSON.parse(l.new_value) : null,
+        old_values: l.old_values ? (typeof l.old_values === 'string' ? JSON.parse(l.old_values) : l.old_values) : null,
+        new_values: l.new_values ? (typeof l.new_values === 'string' ? JSON.parse(l.new_values) : l.new_values) : null,
       })),
       pagination: { page: parseInt(page), limit: parseInt(limit), total }
     });

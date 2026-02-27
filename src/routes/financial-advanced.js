@@ -110,21 +110,15 @@ router.post('/currencies/convert', async (req, res) => {
 // GET /api/financial/escrow — list escrow holds
 router.get('/escrow', async (req, res) => {
   try {
-    const { status, client_id, page = 1, limit = 20 } = req.query;
+    const { page = 1, limit = 20 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
-
-    let where = 'tenant_id = ?';
-    const params = [req.tenantId];
-    if (status) { where += ' AND status = ?'; params.push(status); }
-    if (client_id) { where += ' AND client_id = ?'; params.push(client_id); }
 
     // Use wallet held_balance system as escrow
     const holds = await query(
-      `SELECT wt.*, c.full_name as client_name, o.order_number
+      `SELECT wt.*, o.order_number
        FROM wallet_transactions wt
-       LEFT JOIN clients c ON wt.client_id = c.id
        LEFT JOIN orders o ON wt.order_id = o.id
-       WHERE wt.tenant_id = ? AND wt.type = 'escrow_hold'
+       WHERE wt.tenant_id = ? AND wt.type IN ('charge','adjustment')
        ORDER BY wt.created_at DESC LIMIT ? OFFSET ?`,
       [req.tenantId, parseInt(limit), offset]
     );
@@ -138,23 +132,27 @@ router.get('/escrow', async (req, res) => {
 // POST /api/financial/escrow/hold — place funds in escrow
 router.post('/escrow/hold', async (req, res) => {
   try {
-    const { client_id, order_id, amount, reason } = req.body;
-    if (!client_id || !amount) return res.status(400).json({ success: false, message: 'client_id and amount required' });
+    const { order_id, amount, reason } = req.body;
+    if (!amount) return res.status(400).json({ success: false, message: 'amount required' });
+
+    // Get tenant wallet
+    const [wallet] = await query('SELECT * FROM wallets WHERE tenant_id = ?', [req.tenantId]);
+    if (!wallet) return res.status(404).json({ success: false, message: 'Wallet not found' });
 
     // Place hold on wallet
     await execute(
-      'UPDATE wallets SET held_balance = held_balance + ? WHERE tenant_id = ? AND client_id = ?',
-      [amount, req.tenantId, client_id]
+      'UPDATE wallets SET held_balance = held_balance + ? WHERE tenant_id = ?',
+      [amount, req.tenantId]
     );
 
     // Record transaction
     await execute(
-      `INSERT INTO wallet_transactions (tenant_id, client_id, order_id, type, amount, description)
-       VALUES (?,?,?,?,?,?)`,
-      [req.tenantId, client_id, order_id || null, 'escrow_hold', amount, reason || 'Escrow hold']
+      `INSERT INTO wallet_transactions (wallet_id, tenant_id, order_id, type, amount, balance_before, balance_after, description, created_by)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      [wallet.id, req.tenantId, order_id || null, 'charge', amount, wallet.balance, wallet.balance, reason || 'Escrow hold', req.user?.id]
     );
 
-    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'escrow.hold', entityType: 'wallet', entityId: client_id, newValue: { amount, order_id, reason } });
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'escrow.hold', entityType: 'wallet', entityId: wallet.id, newValue: { amount, order_id, reason } });
 
     return res.json({ success: true, message: `${amount} placed in escrow` });
   } catch (err) {
@@ -165,22 +163,28 @@ router.post('/escrow/hold', async (req, res) => {
 // POST /api/financial/escrow/release — release escrow funds
 router.post('/escrow/release', async (req, res) => {
   try {
-    const { client_id, order_id, amount, reason } = req.body;
-    if (!client_id || !amount) return res.status(400).json({ success: false, message: 'client_id and amount required' });
+    const { order_id, amount, reason } = req.body;
+    if (!amount) return res.status(400).json({ success: false, message: 'amount required' });
+
+    // Get tenant wallet
+    const [wallet] = await query('SELECT * FROM wallets WHERE tenant_id = ?', [req.tenantId]);
+    if (!wallet) return res.status(404).json({ success: false, message: 'Wallet not found' });
+
+    const balanceAfter = parseFloat(wallet.balance) + parseFloat(amount);
 
     // Release from held to available
     await execute(
-      'UPDATE wallets SET held_balance = GREATEST(0, held_balance - ?), balance = balance + ? WHERE tenant_id = ? AND client_id = ?',
-      [amount, amount, req.tenantId, client_id]
+      'UPDATE wallets SET held_balance = GREATEST(0, held_balance - ?), balance = balance + ? WHERE tenant_id = ?',
+      [amount, amount, req.tenantId]
     );
 
     await execute(
-      `INSERT INTO wallet_transactions (tenant_id, client_id, order_id, type, amount, description)
-       VALUES (?,?,?,?,?,?)`,
-      [req.tenantId, client_id, order_id || null, 'escrow_release', amount, reason || 'Escrow release']
+      `INSERT INTO wallet_transactions (wallet_id, tenant_id, order_id, type, amount, balance_before, balance_after, description, created_by)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      [wallet.id, req.tenantId, order_id || null, 'adjustment', amount, wallet.balance, balanceAfter, reason || 'Escrow release', req.user?.id]
     );
 
-    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'escrow.release', entityType: 'wallet', entityId: client_id, newValue: { amount, reason } });
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'escrow.release', entityType: 'wallet', entityId: wallet.id, newValue: { amount, reason } });
 
     return res.json({ success: true, message: `${amount} released from escrow` });
   } catch (err) {

@@ -19,13 +19,13 @@ router.get('/', async (req, res) => {
     let where = 'd.tenant_id = ?';
     const params = [req.tenantId];
     if (status) { where += ' AND d.status = ?'; params.push(status); }
-    if (client_id) { where += ' AND d.client_id = ?'; params.push(client_id); }
+    if (client_id) { where += ' AND d.merchant_id = ?'; params.push(client_id); }
 
     const disputes = await query(
       `SELECT d.*, o.order_number, c.full_name as client_name
        FROM disputes d
        LEFT JOIN orders o ON d.order_id = o.id
-       LEFT JOIN clients c ON d.client_id = c.id
+       LEFT JOIN clients c ON d.merchant_id = c.id
        WHERE ${where}
        ORDER BY d.created_at DESC LIMIT ? OFFSET ?`,
       [...params, parseInt(limit), offset]
@@ -42,13 +42,13 @@ router.get('/', async (req, res) => {
 // POST /api/disputes — create dispute
 router.post('/', async (req, res) => {
   try {
-    const { order_id, client_id, dispute_type, description, amount } = req.body;
-    if (!order_id || !dispute_type) return res.status(400).json({ success: false, message: 'order_id and dispute_type required' });
+    const { order_id, merchant_id, client_id, dispute_type, reason, description, amount } = req.body;
+    if (!order_id) return res.status(400).json({ success: false, message: 'order_id is required' });
 
     const result = await execute(
-      `INSERT INTO disputes (tenant_id, order_id, client_id, dispute_type, description, amount, status, raised_by)
+      `INSERT INTO disputes (tenant_id, order_id, merchant_id, dispute_type, reason, amount, status, created_by)
        VALUES (?,?,?,?,?,?,?,?)`,
-      [req.tenantId, order_id, client_id || null, dispute_type, description || '', amount || 0, 'open', req.user?.id]
+      [req.tenantId, order_id, merchant_id || client_id || null, dispute_type || 'general', reason || description || '', amount || 0, 'open', req.user?.id]
     );
 
     await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'dispute.created', entityType: 'dispute', entityId: result.insertId,
@@ -65,7 +65,7 @@ router.post('/', async (req, res) => {
 router.patch('/:id', async (req, res) => {
   try {
     const { status, resolution, resolved_amount } = req.body;
-    if (!['investigating', 'resolved', 'rejected', 'escalated'].includes(status)) {
+    if (!['investigating', 'resolved', 'rejected', 'escalated', 'closed'].includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
 
@@ -75,22 +75,22 @@ router.patch('/:id', async (req, res) => {
     const isResolving = ['resolved', 'rejected'].includes(status);
 
     await execute(
-      'UPDATE disputes SET status = ?, resolution = ?, resolved_amount = ?, resolved_by = ?, resolved_at = ? WHERE id = ?',
-      [status, resolution || dispute.resolution, resolved_amount ?? dispute.resolved_amount,
+      'UPDATE disputes SET status = ?, resolution = ?, resolved_by = ?, resolved_at = ? WHERE id = ?',
+      [status, resolution || dispute.resolution,
        isResolving ? req.user?.id : dispute.resolved_by, isResolving ? new Date() : dispute.resolved_at, dispute.id]
     );
 
     // If resolved with amount, create a refund
-    if (status === 'resolved' && resolved_amount > 0) {
+    if (status === 'resolved' && dispute.amount > 0) {
       await execute(
         `INSERT INTO refunds (tenant_id, order_id, invoice_id, amount, reason, status, requested_by, created_at)
          VALUES (?,?,NULL,?,?,?,?, NOW())`,
-        [req.tenantId, dispute.order_id, resolved_amount, `Dispute #${dispute.id} resolution: ${resolution}`, 'approved', req.user?.id]
+        [req.tenantId, dispute.order_id, dispute.amount, `Dispute #${dispute.id} resolution: ${resolution}`, 'approved', req.user?.id]
       );
     }
 
     await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: `dispute.${status}`, entityType: 'dispute', entityId: dispute.id,
-      oldValue: { status: dispute.status }, newValue: { status, resolution, resolved_amount } });
+      oldValue: { status: dispute.status }, newValue: { status, resolution } });
 
     return res.json({ success: true, message: `Dispute ${status}` });
   } catch (err) {
@@ -109,7 +109,7 @@ router.get('/stats', async (req, res) => {
          SUM(CASE WHEN status = 'investigating' THEN 1 ELSE 0 END) as investigating_count,
          SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) as resolved_count,
          SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) as rejected_count,
-         COALESCE(SUM(CASE WHEN status = 'resolved' THEN resolved_amount ELSE 0 END), 0) as total_resolved_amount,
+         SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_count,
          COALESCE(SUM(amount), 0) as total_disputed_amount
        FROM disputes WHERE tenant_id = ?`,
       [req.tenantId]

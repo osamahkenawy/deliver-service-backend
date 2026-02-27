@@ -30,15 +30,16 @@ const pool = mysql.createPool({
   typeCast: typeCast, // Use custom type casting for dates
 });
 
-// Query helper
+// Query helper — uses pool.query (not .execute) to avoid prepared-statement issues
+// with dynamic SQL (LIMIT/OFFSET, JSON columns, etc.)
 export async function query(sql, params = []) {
-  const [results] = await pool.execute(sql, params);
+  const [results] = await pool.query(sql, params);
   return results;
 }
 
 // Execute helper (for INSERT, UPDATE, DELETE)
 export async function execute(sql, params = []) {
-  const [result] = await pool.execute(sql, params);
+  const [result] = await pool.query(sql, params);
   return result;
 }
 

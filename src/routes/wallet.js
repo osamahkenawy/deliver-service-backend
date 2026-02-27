@@ -102,7 +102,7 @@ router.post('/collect-cod', async (req, res) => {
       [wallet.id, req.tenantId, amount, wallet.balance, wallet.balance, order_id,
        `COD-${order.order_number}`, note || `COD collected for ${order.order_number}`, req.user.id]
     );
-    await execute("UPDATE orders SET cod_collected = ?, cod_collected_at = NOW() WHERE id = ?", [amount, order_id]);
+    await execute("UPDATE orders SET cod_collected = ? WHERE id = ?", [amount, order_id]);
 
     return res.json({ success: true, message: 'COD collected', data: { cod_pending: codPending } });
   } catch (err) {
@@ -148,7 +148,7 @@ router.get('/cod-orders', async (req, res) => {
   try {
     const orders = await query(
       `SELECT o.id, o.order_number, o.recipient_name, o.cod_amount, o.cod_collected,
-              o.cod_collected_at, o.created_at, o.delivery_fee,
+              o.created_at, o.delivery_fee,
               d.full_name as driver_name
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
