@@ -62,6 +62,16 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
       [driver.id, req.tenantId]
     );
 
+    // Tab counts — all-time counts matching actually displayed orders per tab
+    const [tabCounts] = await query(
+      `SELECT
+        SUM(status IN ('assigned','picked_up','in_transit')) as active,
+        SUM(status = 'delivered') as delivered,
+        SUM(status IN ('failed','returned','cancelled')) as failed
+       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
+      [driver.id, req.tenantId]
+    );
+
     return res.json({
       success: true,
       data: {
@@ -72,6 +82,11 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
           delivered: parseInt(statsRow?.delivered_today || 0),
           failed:    parseInt(statsRow?.failed_today || 0),
           revenue:   parseFloat(statsRow?.revenue_today || 0),
+        },
+        tabCounts: {
+          active:    parseInt(tabCounts?.active || 0),
+          delivered: parseInt(tabCounts?.delivered || 0),
+          failed:    parseInt(tabCounts?.failed || 0),
         },
         allTimeStats: {
           total_orders:    parseInt(allTime?.total_orders || 0),
