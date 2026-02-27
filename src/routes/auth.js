@@ -54,6 +54,22 @@ router.post('/login', async (req, res) => {
     const token = generateToken(user);
     await execute('UPDATE users SET last_login_at = NOW() WHERE id = ?', [user.id]);
 
+    // Load permitted modules from role
+    let permitted_modules = null;
+    let role_name = null;
+    if (user.role) {
+      const [roleRow] = await query(
+        'SELECT id, name, name_ar, slug, modules FROM roles WHERE tenant_id = ? AND slug = ?',
+        [user.tenant_id, user.role]
+      );
+      if (roleRow) {
+        role_name = roleRow.name;
+        permitted_modules = Array.isArray(roleRow.modules) ? roleRow.modules
+          : typeof roleRow.modules === 'string' ? (()=>{ try { return JSON.parse(roleRow.modules); } catch { return []; } })()
+          : [];
+      }
+    }
+
     res.cookie('auth_token', token, {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
@@ -62,7 +78,7 @@ router.post('/login', async (req, res) => {
     });
 
     const { password: _p, ...userData } = user;
-    return res.json({ success: true, data: { ...userData, token } });
+    return res.json({ success: true, data: { ...userData, token, role_name, permitted_modules } });
   } catch (err) {
     console.error('Login error:', err);
     return res.status(500).json({ success: false, message: 'Login failed' });
@@ -73,7 +89,7 @@ router.post('/login', async (req, res) => {
 router.get('/session', authMiddleware, async (req, res) => {
   try {
     const [user] = await query(
-      `SELECT u.id, u.tenant_id, u.username, u.email, u.full_name, u.role,
+      `SELECT u.id, u.tenant_id, u.username, u.email, u.full_name, u.role, u.role_id,
               u.is_active, u.is_owner, u.avatar_url,
               t.name as tenant_name, t.slug as tenant_slug, t.industry as tenant_type,
               t.status as tenant_status, t.logo_url as tenant_logo
@@ -82,7 +98,35 @@ router.get('/session', authMiddleware, async (req, res) => {
        WHERE u.id = ?`,
       [req.user.id]
     );
-    return res.json({ success: true, data: user });
+
+    // Load permitted modules from role
+    let permitted_modules = null;
+    let role_name = null;
+    if (user.role_id) {
+      const [roleRow] = await query('SELECT name, name_ar, slug, modules FROM roles WHERE id = ?', [user.role_id]);
+      if (roleRow) {
+        role_name = roleRow.name;
+        permitted_modules = Array.isArray(roleRow.modules) ? roleRow.modules
+          : typeof roleRow.modules === 'string' ? (()=>{ try { return JSON.parse(roleRow.modules); } catch { return []; } })()
+          : [];
+      }
+    } else if (user.role) {
+      // Fallback: match by slug
+      const [roleRow] = await query('SELECT name, name_ar, slug, modules FROM roles WHERE tenant_id = ? AND slug = ?', [user.tenant_id, user.role]);
+      if (roleRow) {
+        role_name = roleRow.name;
+        permitted_modules = Array.isArray(roleRow.modules) ? roleRow.modules
+          : typeof roleRow.modules === 'string' ? (()=>{ try { return JSON.parse(roleRow.modules); } catch { return []; } })()
+          : [];
+      }
+    }
+
+    // Admin/owner gets all modules by default
+    if (user.is_owner && (!permitted_modules || permitted_modules.length === 0)) {
+      permitted_modules = null; // null = unrestricted
+    }
+
+    return res.json({ success: true, data: { ...user, role_name, permitted_modules } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Session check failed' });
   }

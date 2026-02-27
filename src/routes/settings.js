@@ -1,6 +1,8 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { sendNotificationEmail } from '../lib/email.js';
+import { config } from '../config.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -76,18 +78,63 @@ router.get('/users', async (req, res) => {
 router.post('/users', async (req, res) => {
   try {
     const bcrypt = await import('bcryptjs');
-    const { full_name, username, email, phone, role, password } = req.body;
+    const { full_name, username, email, phone, role, role_id, password } = req.body;
     if (!full_name || !username || !email || !password) {
       return res.status(400).json({ success: false, message: 'Name, username, email and password required' });
     }
     const hashed = await bcrypt.default.hash(password, 12);
+    // Resolve role_id if provided, otherwise look up by slug
+    let resolvedRoleId = role_id || null;
+    if (!resolvedRoleId && role) {
+      const [found] = await query('SELECT id FROM roles WHERE tenant_id = ? AND slug = ?', [req.tenantId, role]);
+      if (found) resolvedRoleId = found.id;
+    }
     const result = await execute(
-      `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [req.tenantId, full_name, username, email, phone || null, hashed, role || 'dispatcher']
+      `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role, role_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, full_name, username, email, phone || null, hashed, role || 'dispatcher', resolvedRoleId]
     );
-    const [user] = await query('SELECT id, full_name, username, email, role, is_active FROM users WHERE id = ?', [result.insertId]);
-    return res.status(201).json({ success: true, data: user });
+    const [user] = await query('SELECT id, full_name, username, email, role, role_id, is_active FROM users WHERE id = ?', [result.insertId]);
+
+    // Send welcome email with credentials (fire-and-forget)
+    if (email) {
+      try {
+        const loginUrl = config.frontendUrl + '/login';
+        const roleName = role ? role.charAt(0).toUpperCase() + role.slice(1) : 'Team Member';
+        const bodyHtml = `
+          <p>Hi <strong>${full_name}</strong>,</p>
+          <p>Your account has been created. Here are your login credentials:</p>
+          <table cellpadding="0" cellspacing="0" style="margin:16px 0 20px;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;width:100%;">
+            <tr style="background:#f8fafc;">
+              <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Username</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;font-family:'Courier New',monospace;border-bottom:1px solid #e2e8f0;">${username}</td>
+            </tr>
+            <tr>
+              <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;">Password</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;font-family:'Courier New',monospace;">${password}</td>
+            </tr>
+            <tr style="background:#f8fafc;">
+              <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-top:1px solid #e2e8f0;">Role</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;border-top:1px solid #e2e8f0;">${roleName}</td>
+            </tr>
+          </table>
+          <p style="color:#ef4444;font-size:13px;">&#9888; Please change your password after your first login for security.</p>
+        `;
+        sendNotificationEmail({
+          to: email,
+          subject: 'Welcome — Your Account Has Been Created',
+          title: 'Welcome to the Team!',
+          body: bodyHtml,
+          ctaText: 'Login Now',
+          ctaUrl: loginUrl,
+          tenantId: req.tenantId,
+        }).catch(err => console.error('Welcome email failed:', err.message));
+      } catch (emailErr) {
+        console.error('Welcome email setup error:', emailErr.message);
+      }
+    }
+
+    return res.status(201).json({ success: true, data: user, email_sent: !!email });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to create user' });
@@ -287,6 +334,166 @@ router.delete('/categories/:id', async (req, res) => {
   } catch (err) {
     console.error('[Settings] Categories DELETE error:', err);
     return res.status(500).json({ success: false, message: 'Failed to delete category' });
+  }
+});
+
+/* ══════════════════════════════════════════════════════════════
+   Roles & Permissions CRUD
+   Each role has a JSON `modules` array — the list of module slugs
+   the role can access. Admin can create custom roles or edit
+   the default ones (except system slug names).
+══════════════════════════════════════════════════════════════ */
+
+// All available modules in the system (for the UI checklist)
+const ALL_MODULES = [
+  { key: 'dashboard',          section: 'main',       label: 'Dashboard' },
+  { key: 'orders',             section: 'operations',  label: 'Orders' },
+  { key: 'dispatch',           section: 'operations',  label: 'Dispatch Board' },
+  { key: 'drivers',            section: 'operations',  label: 'Drivers' },
+  { key: 'clients',            section: 'operations',  label: 'Clients' },
+  { key: 'live-map',           section: 'operations',  label: 'Live Map' },
+  { key: 'shipment-tracking',  section: 'operations',  label: 'Shipment Tracking' },
+  { key: 'bulk-import',        section: 'operations',  label: 'Bulk Import' },
+  { key: 'returns',            section: 'operations',  label: 'Returns' },
+  { key: 'wallet',             section: 'finance',     label: 'Wallet & COD' },
+  { key: 'invoices',           section: 'finance',     label: 'Invoices' },
+  { key: 'cod',                section: 'finance',     label: 'COD Reconciliation' },
+  { key: 'reports',            section: 'analytics',   label: 'Reports' },
+  { key: 'performance',        section: 'analytics',   label: 'Performance & SLA' },
+  { key: 'zones',              section: 'config',      label: 'Delivery Zones' },
+  { key: 'pricing',            section: 'config',      label: 'Pricing Rules' },
+  { key: 'notifications',      section: 'system',      label: 'Notifications' },
+  { key: 'settings',           section: 'system',      label: 'Settings' },
+  { key: 'integrations',       section: 'system',      label: 'Integrations / API Keys' },
+  // Driver-only modules
+  { key: 'driver-dashboard',   section: 'driver',      label: 'Driver Dashboard' },
+  { key: 'my-deliveries',      section: 'driver',      label: 'My Deliveries' },
+  { key: 'driver-scan',        section: 'driver',      label: 'Scan Shipment' },
+  { key: 'barcode',            section: 'driver',      label: 'Barcode' },
+];
+
+// GET /api/settings/modules — returns available module list
+router.get('/modules', async (req, res) => {
+  return res.json({ success: true, data: ALL_MODULES });
+});
+
+// GET /api/settings/roles — list all roles for tenant
+router.get('/roles', async (req, res) => {
+  try {
+    const roles = await query(
+      `SELECT r.*, (SELECT COUNT(*) FROM users u WHERE u.role_id = r.id AND u.tenant_id = r.tenant_id) as user_count
+       FROM roles r WHERE r.tenant_id = ? ORDER BY r.is_system DESC, r.name ASC`,
+      [req.tenantId]
+    );
+    // Ensure modules is an array (MySQL JSON col may already return parsed)
+    for (const r of roles) {
+      if (typeof r.modules === 'string') { try { r.modules = JSON.parse(r.modules); } catch { r.modules = []; } }
+      if (!Array.isArray(r.modules)) r.modules = [];
+    }
+    return res.json({ success: true, data: roles });
+  } catch (err) {
+    console.error('[Settings] Roles GET error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch roles' });
+  }
+});
+
+// GET /api/settings/roles/:id — single role detail
+router.get('/roles/:id', async (req, res) => {
+  try {
+    const [role] = await query(
+      'SELECT * FROM roles WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!role) return res.status(404).json({ success: false, message: 'Role not found' });
+    if (typeof role.modules === 'string') { try { role.modules = JSON.parse(role.modules); } catch { role.modules = []; } }
+    if (!Array.isArray(role.modules)) role.modules = [];
+    return res.json({ success: true, data: role });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch role' });
+  }
+});
+
+// POST /api/settings/roles — create new custom role
+router.post('/roles', async (req, res) => {
+  try {
+    const { name, name_ar, slug, description, modules } = req.body;
+    if (!name || !slug) {
+      return res.status(400).json({ success: false, message: 'Name and slug are required' });
+    }
+    // Validate slug format
+    const cleanSlug = slug.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+    const result = await execute(
+      'INSERT INTO roles (tenant_id, name, name_ar, slug, description, modules, is_system) VALUES (?, ?, ?, ?, ?, ?, 0)',
+      [req.tenantId, name, name_ar || null, cleanSlug, description || null, JSON.stringify(modules || [])]
+    );
+    const [role] = await query('SELECT * FROM roles WHERE id = ?', [result.insertId]);
+    if (typeof role.modules === 'string') { try { role.modules = JSON.parse(role.modules); } catch { role.modules = []; } }
+    if (!Array.isArray(role.modules)) role.modules = [];
+    return res.status(201).json({ success: true, data: role });
+  } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, message: 'A role with this slug already exists' });
+    }
+    console.error('[Settings] Roles POST error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create role' });
+  }
+});
+
+// PUT /api/settings/roles/:id — update role (name, description, modules)
+router.put('/roles/:id', async (req, res) => {
+  try {
+    const [existing] = await query(
+      'SELECT * FROM roles WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!existing) return res.status(404).json({ success: false, message: 'Role not found' });
+
+    const { name, name_ar, description, modules, is_active } = req.body;
+
+    await execute(
+      `UPDATE roles SET name = ?, name_ar = ?, description = ?, modules = ?, is_active = ?
+       WHERE id = ? AND tenant_id = ?`,
+      [
+        name || existing.name,
+        name_ar !== undefined ? name_ar : existing.name_ar,
+        description !== undefined ? description : existing.description,
+        JSON.stringify(modules || []),
+        is_active !== undefined ? Boolean(is_active) : existing.is_active,
+        req.params.id, req.tenantId
+      ]
+    );
+
+    const [role] = await query('SELECT * FROM roles WHERE id = ?', [req.params.id]);
+    if (typeof role.modules === 'string') { try { role.modules = JSON.parse(role.modules); } catch { role.modules = []; } }
+    if (!Array.isArray(role.modules)) role.modules = [];
+    return res.json({ success: true, data: role });
+  } catch (err) {
+    console.error('[Settings] Roles PUT error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update role' });
+  }
+});
+
+// DELETE /api/settings/roles/:id — delete custom role (not system roles)
+router.delete('/roles/:id', async (req, res) => {
+  try {
+    const [role] = await query(
+      'SELECT * FROM roles WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!role) return res.status(404).json({ success: false, message: 'Role not found' });
+    if (role.is_system) {
+      return res.status(403).json({ success: false, message: 'System roles cannot be deleted' });
+    }
+    // Check if any users are assigned to this role
+    const [usage] = await query('SELECT COUNT(*) as cnt FROM users WHERE role_id = ?', [req.params.id]);
+    if (usage.cnt > 0) {
+      return res.status(409).json({ success: false, message: `Cannot delete: ${usage.cnt} user(s) are assigned to this role. Reassign them first.` });
+    }
+    await execute('DELETE FROM roles WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    return res.json({ success: true, message: 'Role deleted' });
+  } catch (err) {
+    console.error('[Settings] Roles DELETE error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete role' });
   }
 });
 

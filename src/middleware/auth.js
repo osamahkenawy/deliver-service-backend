@@ -49,7 +49,7 @@ export async function authMiddleware(req, res, next) {
     
     // Load fresh user data from database
     const [user] = await query(
-      'SELECT id, tenant_id, username, email, full_name, role, is_active, is_owner FROM users WHERE id = ?',
+      'SELECT id, tenant_id, username, email, full_name, role, role_id, is_active, is_owner FROM users WHERE id = ?',
       [decoded.id]
     );
     
@@ -63,6 +63,16 @@ export async function authMiddleware(req, res, next) {
         user.permissions = JSON.parse(user.permissions);
       } catch {
         user.permissions = {};
+      }
+    }
+
+    // Load role modules for dynamic permission checking
+    if (user.role_id) {
+      const [roleRow] = await query('SELECT slug, modules FROM roles WHERE id = ?', [user.role_id]);
+      if (roleRow) {
+        user.role_modules = Array.isArray(roleRow.modules) ? roleRow.modules
+          : typeof roleRow.modules === 'string' ? (() => { try { return JSON.parse(roleRow.modules); } catch { return []; } })()
+          : [];
       }
     }
     
