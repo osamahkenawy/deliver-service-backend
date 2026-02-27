@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { logAudit } from '../lib/audit.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -236,6 +237,199 @@ router.post('/:id/settle', async (req, res) => {
   } catch (err) {
     console.error('POST /cod/:id/settle error:', err);
     res.status(500).json({ success: false, message: 'Failed to settle COD order' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #67 — SETTLEMENT SCHEDULE MANAGEMENT
+// ═══════════════════════════════════════════════════════════════
+
+// GET /api/cod/schedules — list settlement schedules
+router.get('/schedules', async (req, res) => {
+  try {
+    const rows = await query(
+      'SELECT * FROM settlement_schedules WHERE tenant_id = ? ORDER BY created_at DESC',
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: rows });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch schedules' });
+  }
+});
+
+// POST /api/cod/schedules — create settlement schedule
+router.post('/schedules', async (req, res) => {
+  try {
+    const { frequency = 'weekly', payment_method = 'bank_transfer' } = req.body;
+    const freqDays = { daily: 1, weekly: 7, biweekly: 14, monthly: 30 };
+    const nextRun = new Date();
+    nextRun.setDate(nextRun.getDate() + (freqDays[frequency] || 7));
+
+    const result = await execute(
+      `INSERT INTO settlement_schedules (tenant_id, frequency, next_run, payment_method) VALUES (?, ?, ?, ?)`,
+      [req.tenantId, frequency, nextRun, payment_method]
+    );
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'settlement_schedule.create', entityType: 'settlement_schedule', entityId: result.insertId, newValue: { frequency, payment_method } });
+    const [schedule] = await query('SELECT * FROM settlement_schedules WHERE id = ?', [result.insertId]);
+    return res.status(201).json({ success: true, data: schedule });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to create schedule' });
+  }
+});
+
+// PUT /api/cod/schedules/:id
+router.put('/schedules/:id', async (req, res) => {
+  try {
+    const { frequency, payment_method, is_active } = req.body;
+    await execute(
+      'UPDATE settlement_schedules SET frequency=?, payment_method=?, is_active=? WHERE id=? AND tenant_id=?',
+      [frequency || 'weekly', payment_method || 'bank_transfer', is_active !== undefined ? is_active : 1, req.params.id, req.tenantId]
+    );
+    const [schedule] = await query('SELECT * FROM settlement_schedules WHERE id = ?', [req.params.id]);
+    return res.json({ success: true, data: schedule });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update schedule' });
+  }
+});
+
+// DELETE /api/cod/schedules/:id
+router.delete('/schedules/:id', async (req, res) => {
+  try {
+    await execute('DELETE FROM settlement_schedules WHERE id=? AND tenant_id=?', [req.params.id, req.tenantId]);
+    return res.json({ success: true, message: 'Schedule deleted' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to delete schedule' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #68 — SETTLEMENT APPROVAL WORKFLOW
+// ═══════════════════════════════════════════════════════════════
+
+// PATCH /api/cod/settlements/:id/approve — approve/reject settlement
+router.patch('/settlements/:id/approve', async (req, res) => {
+  try {
+    const { action, notes } = req.body; // action: 'approve' | 'reject'
+    if (!['approve', 'reject'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'Action must be approve or reject' });
+    }
+
+    const [settlement] = await query(
+      'SELECT * FROM cod_settlements WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!settlement) return res.status(404).json({ success: false, message: 'Settlement not found' });
+
+    const newStatus = action === 'approve' ? 'approved' : 'rejected';
+    await execute(
+      'UPDATE cod_settlements SET status = ?, notes = CONCAT(COALESCE(notes,""), ?) WHERE id = ?',
+      [newStatus, notes ? `\n[${action}] ${notes}` : '', req.params.id]
+    );
+
+    // If rejected, un-settle the orders back to collected status
+    if (action === 'reject' && settlement.order_ids) {
+      try {
+        const orderIds = JSON.parse(settlement.order_ids);
+        if (orderIds.length) {
+          await execute(
+            `UPDATE orders SET cod_collected = 1 WHERE tenant_id = ? AND id IN (${orderIds.map(() => '?').join(',')})`,
+            [req.tenantId, ...orderIds]
+          );
+        }
+      } catch (e) { /* ignore parse error */ }
+    }
+
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: `settlement.${action}`, entityType: 'cod_settlement', entityId: parseInt(req.params.id), newValue: { status: newStatus, amount: settlement.amount } });
+
+    return res.json({ success: true, message: `Settlement ${newStatus}`, data: { id: settlement.id, status: newStatus } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update settlement' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #81 — SETTLEMENT EXPORT (CSV / JSON summary)
+// ═══════════════════════════════════════════════════════════════
+
+// GET /api/cod/settlements/export — export settlement history
+router.get('/settlements/export', async (req, res) => {
+  try {
+    const { format = 'csv', from_date, to_date } = req.query;
+
+    let dateFilter = '';
+    const params = [req.tenantId];
+    if (from_date && to_date) {
+      dateFilter = ' AND DATE(s.settled_at) BETWEEN ? AND ?';
+      params.push(from_date, to_date);
+    }
+
+    const rows = await query(
+      `SELECT s.id, s.amount, s.settled_at, s.notes, s.status,
+              d.full_name as driver_name, d.phone as driver_phone,
+              s.order_ids
+       FROM cod_settlements s
+       LEFT JOIN drivers d ON s.driver_id = d.id
+       WHERE s.tenant_id = ?${dateFilter}
+       ORDER BY s.settled_at DESC`,
+      params
+    );
+
+    if (format === 'csv') {
+      const header = 'ID,Driver,Phone,Amount,Status,Date,Orders,Notes\n';
+      const csvRows = rows.map(r =>
+        `${r.id},"${r.driver_name || ''}","${r.driver_phone || ''}",${r.amount},${r.status || 'completed'},"${r.settled_at}","${r.order_ids || ''}","${(r.notes || '').replace(/"/g, '""')}"`
+      ).join('\n');
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename="settlements.csv"');
+      return res.send(header + csvRows);
+    }
+
+    return res.json({ success: true, data: rows });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to export settlements' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #109 — LATE SETTLEMENT PENALTY CHECK
+// ═══════════════════════════════════════════════════════════════
+
+// POST /api/cod/check-late-penalties — check and apply late fees
+router.post('/check-late-penalties', async (req, res) => {
+  try {
+    // Get late fee config from settings
+    const [lateFeeConfig] = await query(
+      "SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'late_settlement_fee_pct'",
+      [req.tenantId]
+    );
+    const lateFeeRate = lateFeeConfig ? parseFloat(lateFeeConfig.value) || 0 : 0;
+    if (lateFeeRate <= 0) {
+      return res.json({ success: true, message: 'Late fee not configured', penalties_applied: 0 });
+    }
+
+    // Get overdue COD orders (delivered > 3 days ago, still not settled)
+    const overdueOrders = await query(
+      `SELECT id, cod_amount, delivered_at FROM orders
+       WHERE tenant_id = ? AND payment_method = 'cod' AND status = 'delivered'
+       AND cod_collected < 2 AND delivered_at < DATE_SUB(NOW(), INTERVAL 3 DAY)`,
+      [req.tenantId]
+    );
+
+    let penaltiesApplied = 0;
+    for (const order of overdueOrders) {
+      const daysLate = Math.floor((Date.now() - new Date(order.delivered_at).getTime()) / (1000 * 60 * 60 * 24)) - 3;
+      if (daysLate > 0) {
+        const penalty = Math.round(parseFloat(order.cod_amount) * (lateFeeRate / 100) * daysLate * 100) / 100;
+        // Log the penalty (don't deduct automatically, just flag)
+        await logAudit({ tenantId: req.tenantId, action: 'settlement.late_penalty', entityType: 'order', entityId: order.id,
+          newValue: { days_late: daysLate, penalty_amount: penalty, rate: lateFeeRate } });
+        penaltiesApplied++;
+      }
+    }
+
+    return res.json({ success: true, message: `Checked ${overdueOrders.length} overdue orders`, penalties_applied: penaltiesApplied });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to check late penalties' });
   }
 });
 

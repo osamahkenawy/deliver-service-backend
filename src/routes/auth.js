@@ -23,9 +23,10 @@ router.post('/login', async (req, res) => {
              t.logo_url as tenant_logo, t.industry as tenant_type
       FROM users u
       LEFT JOIN tenants t ON u.tenant_id = t.id
-      WHERE (u.username = ? OR u.email = ?)
+      LEFT JOIN drivers dr ON dr.user_id = u.id
+      WHERE (u.username = ? OR u.email = ? OR dr.email = ?)
     `;
-    const params = [username, username];
+    const params = [username, username, username];
 
     if (subdomain) {
       sql += ' AND t.slug = ?';
@@ -146,9 +147,16 @@ router.post('/forgot-password', async (req, res) => {
     if (!email) return res.status(400).json({ success: false, message: 'Email required' });
 
     // Always respond with success to prevent email enumeration
+    // Also check drivers.email so drivers whose users.email is an internal address
+    // can still receive a password reset via their real email.
     const users = await query(
-      'SELECT id, full_name, email, tenant_id FROM users WHERE email = ? AND is_active = 1',
-      [email]
+      `SELECT u.id, u.full_name, u.email, u.tenant_id,
+              COALESCE(dr.email, u.email) AS contact_email
+       FROM users u
+       LEFT JOIN drivers dr ON dr.user_id = u.id
+       WHERE (u.email = ? OR dr.email = ?) AND u.is_active = 1
+       LIMIT 1`,
+      [email, email]
     );
 
     if (users.length) {
@@ -165,7 +173,7 @@ router.post('/forgot-password', async (req, res) => {
 
       // Fire-and-forget (don't block response on email delivery)
       sendNotificationEmail({
-        to: user.email,
+        to: user.contact_email || user.email,
         tenantId: user.tenant_id,
         subject: 'Reset your password',
         title: 'Reset Your Password',

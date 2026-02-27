@@ -210,6 +210,151 @@ async function runMultiTenantMigrations() {
     console.log('notification_templates table ready');
   } catch (e) { /* already exists */ }
 
+  // Add financial columns to orders: commission, VAT, net payout (#60 #61 #62)
+  try {
+    await execute(`ALTER TABLE orders ADD COLUMN commission_rate DECIMAL(5,2) DEFAULT 0.00 COMMENT 'Platform commission % at time of order'`);
+    await execute(`ALTER TABLE orders ADD COLUMN commission_amount DECIMAL(12,2) DEFAULT 0.00 COMMENT 'Computed commission on this order'`);
+    await execute(`ALTER TABLE orders ADD COLUMN vat_rate DECIMAL(5,2) DEFAULT 0.00 COMMENT 'VAT % applied at order time'`);
+    await execute(`ALTER TABLE orders ADD COLUMN vat_amount DECIMAL(12,2) DEFAULT 0.00 COMMENT 'VAT computed on delivery_fee'`);
+    await execute(`ALTER TABLE orders ADD COLUMN platform_fee DECIMAL(12,2) DEFAULT 0.00 COMMENT 'Any extra platform fixed fee'`);
+    await execute(`ALTER TABLE orders ADD COLUMN net_payable DECIMAL(12,2) DEFAULT 0.00 COMMENT 'Net amount payable to merchant after all deductions'`);
+    console.log('Added financial columns (commission, VAT, net_payable) to orders');
+  } catch (e) { /* columns already exist */ }
+
+  // ── #63 Surge pricing rules table ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS surge_rules (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL,
+      name VARCHAR(100) NOT NULL, day_of_week TINYINT, start_hour TINYINT NOT NULL DEFAULT 0,
+      end_hour TINYINT NOT NULL DEFAULT 23, multiplier DECIMAL(4,2) NOT NULL DEFAULT 1.50,
+      zone_id INT, is_active TINYINT(1) DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) { /* exists */ }
+
+  // ── #64 Distance column on orders ──
+  try { await execute(`ALTER TABLE orders ADD COLUMN calculated_distance_km DECIMAL(8,2) DEFAULT NULL`); } catch (e) {}
+
+  // ── #66 Bank accounts + withdrawal requests ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS bank_accounts (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, account_holder VARCHAR(255) NOT NULL,
+      bank_name VARCHAR(255) NOT NULL, iban VARCHAR(50) NOT NULL, swift_code VARCHAR(20),
+      currency VARCHAR(10) DEFAULT 'AED', is_default TINYINT(1) DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, INDEX idx_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    await execute(`CREATE TABLE IF NOT EXISTS withdrawal_requests (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, bank_account_id INT NOT NULL,
+      amount DECIMAL(12,2) NOT NULL, status ENUM('pending','approved','processing','completed','rejected') DEFAULT 'pending',
+      reference VARCHAR(100), notes TEXT, requested_by INT, approved_by INT,
+      approved_at DATETIME, completed_at DATETIME, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id), INDEX idx_status (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #67 Settlement schedules ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS settlement_schedules (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL,
+      frequency ENUM('daily','weekly','biweekly','monthly') DEFAULT 'weekly',
+      next_run DATETIME, payment_method VARCHAR(50) DEFAULT 'bank_transfer',
+      is_active TINYINT(1) DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #69 earning_type on wallet_transactions ──
+  try { await execute(`ALTER TABLE wallet_transactions ADD COLUMN earning_type VARCHAR(20) DEFAULT 'cod'`); } catch (e) {}
+
+  // ── #79 held_balance on wallets ──
+  try { await execute(`ALTER TABLE wallets ADD COLUMN held_balance DECIMAL(12,2) DEFAULT 0`); } catch (e) {}
+
+  // ── #84 Commission rules table ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS commission_rules (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, name VARCHAR(100) NOT NULL,
+      category VARCHAR(100), order_type VARCHAR(50), rate DECIMAL(5,2) NOT NULL DEFAULT 10.00,
+      min_amount DECIMAL(12,2) DEFAULT 0, is_active TINYINT(1) DEFAULT 1,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, INDEX idx_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #85 Refunds table ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS refunds (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, order_id INT NOT NULL,
+      invoice_id INT, amount DECIMAL(12,2) NOT NULL, reason TEXT,
+      status ENUM('pending','approved','rejected','completed') DEFAULT 'pending',
+      refund_method VARCHAR(50) DEFAULT 'wallet', requested_by INT, approved_by INT,
+      approved_at DATETIME, completed_at DATETIME, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id), INDEX idx_order (order_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #88 Tax-exempt client columns ──
+  try { await execute(`ALTER TABLE clients ADD COLUMN tax_exempt TINYINT(1) DEFAULT 0`); } catch (e) {}
+  try { await execute(`ALTER TABLE clients ADD COLUMN tax_exempt_certificate VARCHAR(255) DEFAULT NULL`); } catch (e) {}
+
+  // ── #77 Custom delivery fee per merchant
+  try { await execute(`ALTER TABLE clients ADD COLUMN custom_delivery_fee DECIMAL(12,2) DEFAULT NULL`); } catch (e) {}
+
+  // ── #89 Invoice type (credit note support) ──
+  try { await execute(`ALTER TABLE invoices ADD COLUMN invoice_type VARCHAR(20) DEFAULT 'invoice'`); } catch (e) {}
+  try { await execute(`ALTER TABLE invoices ADD COLUMN original_invoice_id INT DEFAULT NULL`); } catch (e) {}
+
+  // ── #93 Audit logs table ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS audit_logs (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, user_id INT,
+      action VARCHAR(100) NOT NULL, entity_type VARCHAR(50) NOT NULL, entity_id INT,
+      old_value JSON, new_value JSON, ip_address VARCHAR(45), user_agent VARCHAR(500),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id), INDEX idx_entity (entity_type, entity_id),
+      INDEX idx_user (user_id), INDEX idx_created (created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #101 Driver earnings table ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS driver_earnings (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, driver_id INT NOT NULL,
+      order_id INT NOT NULL, earning_type ENUM('delivery','tip','bonus','penalty') DEFAULT 'delivery',
+      amount DECIMAL(12,2) NOT NULL DEFAULT 0, status ENUM('pending','paid','cancelled') DEFAULT 'pending',
+      paid_at DATETIME, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant_driver (tenant_id, driver_id), INDEX idx_order (order_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #108 Disputes table ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS disputes (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, order_id INT,
+      invoice_id INT, merchant_id INT, amount DECIMAL(12,2) NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL, status ENUM('open','investigating','resolved','closed') DEFAULT 'open',
+      resolution TEXT, resolved_by INT, resolved_at DATETIME, created_by INT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id), INDEX idx_status (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #68 Settlement status column on cod_settlements ──
+  try { await execute(`ALTER TABLE cod_settlements ADD COLUMN status ENUM('pending_approval','approved','processing','completed','rejected') DEFAULT 'completed'`); } catch (e) {}
+  try { await execute(`ALTER TABLE cod_settlements ADD COLUMN approval_threshold DECIMAL(12,2) DEFAULT NULL`); } catch (e) {}
+
+  // ── #100 Commission tiers (performance-based) ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS commission_tiers (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL,
+      min_orders INT NOT NULL DEFAULT 0, max_orders INT DEFAULT NULL,
+      rate DECIMAL(5,2) NOT NULL DEFAULT 10.00, period VARCHAR(20) DEFAULT 'monthly',
+      is_active TINYINT(1) DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) {}
+
+  // ── #109 Late fee config column on cod_settlements ──
+  try { await execute(`ALTER TABLE cod_settlements ADD COLUMN late_penalty DECIMAL(12,2) DEFAULT 0`); } catch (e) {}
+
   console.log('Migrations completed');
 }
 

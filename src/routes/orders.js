@@ -6,6 +6,7 @@ import { sendSMS, interpolate } from '../lib/sms.js';
 import { notifyOrderStatus } from '../lib/notify.js';
 import { dispatchWebhook, orderStatusToEvent } from '../lib/webhook-dispatcher.js';
 import { createInvoiceFromOrder } from './invoices.js';
+import { getFinancialConfig, computeOrderFinancials } from '../lib/financial.js';
 import crypto from 'crypto';
 
 const router = express.Router();
@@ -36,6 +37,9 @@ router.get('/stats', async (req, res) => {
          COALESCE(SUM(delivery_fee), 0)   as total_revenue,
          COALESCE(SUM(cod_amount), 0)     as total_cod,
          COALESCE(SUM(total_amount), 0)   as total_amount,
+         COALESCE(SUM(commission_amount), 0) as total_commission,
+         COALESCE(SUM(vat_amount), 0)     as total_vat,
+         COALESCE(SUM(net_payable), 0)    as total_net_payable,
          SUM(DATE(created_at) = CURDATE()) as today,
          SUM(YEARWEEK(created_at, 1) = YEARWEEK(CURDATE(), 1)) as this_week,
          SUM(YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE())) as this_month
@@ -187,6 +191,16 @@ router.post('/', async (req, res) => {
 
     const total_amount  = _delivery_fee - _discount;
 
+    // ── Financial Engine: commission, VAT, net payout (#60 #61 #62) ──
+    let finConfig;
+    try { finConfig = await getFinancialConfig(req.tenantId); } catch { finConfig = { commissionPercent: 0, vatEnabled: false, vatRate: 0, vatNumber: '', applyVatOnDeliveryFee: true, applyVatOnCod: false }; }
+    const fin = computeOrderFinancials({
+      deliveryFee: _delivery_fee,
+      discount: _discount,
+      codAmount: _cod_amount,
+      config: finConfig,
+    });
+
     const order_number = genOrderNumber();
     const tracking_token = crypto.randomBytes(6).toString('hex').toUpperCase();
 
@@ -196,14 +210,17 @@ router.post('/', async (req, res) => {
         recipient_name, recipient_phone, recipient_email, recipient_address, recipient_area, recipient_emirate,
         recipient_lat, recipient_lng, weight_kg, dimensions, description, special_instructions,
         scheduled_at, payment_method, cod_amount, delivery_fee, discount, total_amount,
+        commission_rate, commission_amount, vat_rate, vat_amount, platform_fee, net_payable,
         status, tracking_token, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       [req.tenantId, order_number, client_id || null, zone_id || null, order_type, category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, resolvedEmail || null, recipient_address, recipient_area || null, recipient_emirate,
        recipient_lat || null, recipient_lng || null, _weight_kg, dimensions || null,
        description || null, special_instructions || null, scheduled_at || null,
-       payment_method, _cod_amount, _delivery_fee, _discount, total_amount, tracking_token, notes || null]
+       payment_method, _cod_amount, _delivery_fee, _discount, fin.totalAmount,
+       fin.commissionRate, fin.commissionAmount, fin.vatRate, fin.vatAmount, fin.platformFee, fin.netPayable,
+       tracking_token, notes || null]
     );
     const orderId = result.insertId;
 
@@ -484,6 +501,16 @@ router.put('/:id', async (req, res) => {
 
     const total_amount = _delivery_fee - _discount;
 
+    // ── Financial Engine: commission, VAT, net payout (#60 #61 #62) ──
+    let finConfig;
+    try { finConfig = await getFinancialConfig(req.tenantId); } catch { finConfig = { commissionPercent: 0, vatEnabled: false, vatRate: 0, vatNumber: '', applyVatOnDeliveryFee: true, applyVatOnCod: false }; }
+    const fin = computeOrderFinancials({
+      deliveryFee: _delivery_fee,
+      discount: _discount,
+      codAmount: _cod_amount,
+      config: finConfig,
+    });
+
     await execute(
       `UPDATE orders SET
         zone_id=?, order_type=?, category=?,
@@ -491,15 +518,18 @@ router.put('/:id', async (req, res) => {
         recipient_name=?, recipient_phone=?, recipient_email=?,
         recipient_address=?, recipient_area=?, recipient_emirate=?, recipient_lat=?, recipient_lng=?,
         weight_kg=?, dimensions=?, description=?, special_instructions=?, payment_method=?,
-        cod_amount=?, delivery_fee=?, discount=?, total_amount=?, scheduled_at=?, notes=?
+        cod_amount=?, delivery_fee=?, discount=?, total_amount=?,
+        commission_rate=?, commission_amount=?, vat_rate=?, vat_amount=?, platform_fee=?, net_payable=?,
+        scheduled_at=?, notes=?
        WHERE id = ? AND tenant_id = ?`,
       [zone_id || null, order_type || 'standard', category || 'parcel',
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, recipient_email || null,
        recipient_address, recipient_area || null, recipient_emirate || 'Dubai', recipient_lat || null, recipient_lng || null,
        _weight_kg, dimensions || null, description || null, special_instructions || null, payment_method || 'cod',
-       _cod_amount, _delivery_fee, _discount, total_amount, scheduled_at || null,
-       notes || null, req.params.id, req.tenantId]
+       _cod_amount, _delivery_fee, _discount, fin.totalAmount,
+       fin.commissionRate, fin.commissionAmount, fin.vatRate, fin.vatAmount, fin.platformFee, fin.netPayable,
+       scheduled_at || null, notes || null, req.params.id, req.tenantId]
     );
     const [order] = await query('SELECT * FROM orders WHERE id = ?', [req.params.id]);
     return res.json({ success: true, data: order });

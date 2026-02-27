@@ -54,6 +54,10 @@ import returnsRoutes from './routes/returns.js';
 import codRoutes from './routes/cod.js';
 import webhooksRoutes from './routes/webhooks.js';
 import uploadsRoutes from './routes/uploads.js';
+import auditRoutes from './routes/audit.js';
+import driverEarningsRoutes from './routes/driver-earnings.js';
+import disputesRoutes from './routes/disputes.js';
+import financialAdvancedRoutes from './routes/financial-advanced.js';
 
 const app = express();
 
@@ -153,6 +157,10 @@ app.use('/api/returns', requireRole('admin', 'dispatcher'), returnsRoutes);
 app.use('/api/cod', requireRole('admin', 'dispatcher', 'driver'), codRoutes);
 app.use('/api/webhooks', requireRole('admin'), webhooksRoutes);
 app.use('/api/uploads', requireRole('admin', 'dispatcher', 'driver'), uploadsRoutes);
+app.use('/api/audit', requireRole('admin'), auditRoutes);
+app.use('/api/driver-earnings', requireRole('admin', 'dispatcher'), driverEarningsRoutes);
+app.use('/api/disputes', requireRole('admin', 'dispatcher'), disputesRoutes);
+app.use('/api/financial', requireRole('admin'), financialAdvancedRoutes);
 
 // Serve uploaded files
 app.use('/uploads', express.static('uploads'));

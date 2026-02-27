@@ -254,7 +254,7 @@ export async function sendEmail({ to, subject, html, text, tenantId, fromName, a
 /**
  * Send a branded notification email (order updates, delivery confirmations, etc.)
  */
-export async function sendNotificationEmail({ to, subject, title, body, ctaText, ctaUrl, tenantId, attachments }) {
+export async function sendNotificationEmail({ to, subject, title, body, ctaText, ctaUrl, tenantId, attachments, copyLink, expiryNote }) {
   const branding = await getTenantBranding(tenantId);
 
   const html = buildEmailTemplate({
@@ -265,6 +265,8 @@ export async function sendNotificationEmail({ to, subject, title, body, ctaText,
     bodyHtml: `<div style="color:#6b7280;line-height:1.75;">${body}</div>`,
     ctaText,
     ctaUrl,
+    copyLink,
+    expiryNote,
     footerName: branding.name,
     isSystem: branding.isSystem,
   });

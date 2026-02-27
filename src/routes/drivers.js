@@ -144,19 +144,34 @@ async function createDriverAccount(tenantId, { full_name, phone, email, password
   const base = full_name.toLowerCase().replace(/[^a-z0-9]/g, '').substring(0, 15);
   const suffix = Math.floor(1000 + Math.random() * 9000);
   const username = `${base}${suffix}`;
-  // Always use unique email to avoid duplicate constraint
-  const driverEmail = email ? `${base}${suffix}+${email}` : `${username}@driver.local`;
+  // Store the driver's real email so they can log in with it.
+  // Fall back to an internal-only address only if a UNIQUE constraint error occurs
+  // (e.g. same email used across tenants on a shared users table).
+  const preferredEmail = email || `${username}@driver.local`;
   // Use the password set by admin; fall back to auto-generated default only if empty
   const rawPassword = password && password.trim() ? password.trim() : `Driver@${suffix}`;
   const isDefault = !(password && password.trim());
   const hashed = await bcrypt.hash(rawPassword, 12);
 
-  const result = await execute(
-    `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role)
-     VALUES (?, ?, ?, ?, ?, ?, 'driver')`,
-    [tenantId, full_name, username, driverEmail, phone || null, hashed]
-  );
-  return { userId: result.insertId, username, password: rawPassword, email: driverEmail, isDefault };
+  let storedEmail = preferredEmail;
+  let result;
+  try {
+    result = await execute(
+      `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role)
+       VALUES (?, ?, ?, ?, ?, ?, 'driver')`,
+      [tenantId, full_name, username, preferredEmail, phone || null, hashed]
+    );
+  } catch (e) {
+    if (e.code !== 'ER_DUP_ENTRY') throw e;
+    // UNIQUE constraint on email — fall back to internal-only address
+    storedEmail = `${username}@driver.local`;
+    result = await execute(
+      `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role)
+       VALUES (?, ?, ?, ?, ?, ?, 'driver')`,
+      [tenantId, full_name, username, storedEmail, phone || null, hashed]
+    );
+  }
+  return { userId: result.insertId, username, password: rawPassword, email: storedEmail, isDefault };
 }
 
 // POST /api/drivers

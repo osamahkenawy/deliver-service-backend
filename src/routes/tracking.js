@@ -256,7 +256,10 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
     const [order] = await query(
-      'SELECT * FROM orders WHERE tracking_token = ? AND tenant_id = ?',
+      `SELECT o.*, c.email AS client_email
+       FROM orders o
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE o.tracking_token = ? AND o.tenant_id = ?`,
       [req.params.token, req.tenantId]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });

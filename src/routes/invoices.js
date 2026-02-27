@@ -2,6 +2,8 @@ import express from 'express';
 import PDFDocument from 'pdfkit';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { getFinancialConfig } from '../lib/financial.js';
+import { logAudit } from '../lib/audit.js';
 
 const router = express.Router();
 
@@ -96,11 +98,25 @@ async function createInvoiceFromOrder(orderId, tenantId, createdBy) {
     const [tenant] = await query('SELECT currency FROM tenants WHERE id = ?', [tenantId]);
     const currency = tenant?.currency || 'AED';
 
-    // Build invoice from order details
+    // Build invoice from order details — use real VAT from tenant config (#61)
     const subtotal = order.delivery_fee || 0;
     const discountAmount = order.discount || 0;
-    const taxAmount = 0; // No tax on delivery fees typically
-    const totalAmount = subtotal - discountAmount + taxAmount;
+
+    // Read financial config for VAT
+    let finConfig;
+    try { finConfig = await getFinancialConfig(tenantId); } catch { finConfig = { vatEnabled: false, vatRate: 0 }; }
+
+    // #88 — Tax-exempt client handling
+    let clientTaxExempt = false;
+    try {
+      const [clientInfo] = await query('SELECT tax_exempt FROM clients WHERE id = ? AND tenant_id = ?', [order.client_id, tenantId]);
+      clientTaxExempt = clientInfo?.tax_exempt === 1;
+    } catch {}
+
+    const taxRate = (finConfig.vatEnabled && !clientTaxExempt) ? (finConfig.vatRate || 0) : 0;
+    const taxableBase = Math.max(0, subtotal - discountAmount);
+    const taxAmount = taxRate > 0 ? Math.round(taxableBase * (taxRate / 100) * 100) / 100 : 0;
+    const totalAmount = taxableBase + taxAmount;
 
     const result = await execute(
       `INSERT INTO invoices (tenant_id, order_id, invoice_number, client_id, 
@@ -108,7 +124,7 @@ async function createInvoiceFromOrder(orderId, tenantId, createdBy) {
         currency, status, payment_method, created_by)
        VALUES (?,?,?,?, ?,?,?,?,?, ?,?,?,?)`,
       [tenantId, orderId, invoiceNumber, order.client_id,
-       subtotal, discountAmount, 0, taxAmount, totalAmount,
+       subtotal, discountAmount, taxRate, taxAmount, totalAmount,
        currency, 'sent', order.payment_method || 'cod', createdBy || null]
     );
 
@@ -366,6 +382,13 @@ router.get('/:id/pdf', async (req, res) => {
       [req.tenantId]
     );
 
+    // Load VAT number from settings for invoice display (#61)
+    let vatNumber = '';
+    try {
+      const finCfg = await getFinancialConfig(req.tenantId);
+      vatNumber = finCfg.vatNumber || '';
+    } catch { /* ignore */ }
+
     const doc = new PDFDocument({ margin: 50, size: 'A4' });
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${invoice.invoice_number}.pdf"`);
@@ -382,6 +405,12 @@ router.get('/:id/pdf', async (req, res) => {
     doc.fontSize(10).font('Helvetica').fillColor('#94a3b8')
        .text(tenant?.email || '', 50, 58)
        .text(tenant?.phone || '', 200, 58);
+
+    // Display TRN (VAT Registration Number) if configured (#61)
+    if (vatNumber) {
+      doc.fillColor('#94a3b8').fontSize(9).font('Helvetica')
+         .text(`TRN: ${vatNumber}`, 50, 72);
+    }
 
     doc.fillColor(ORANGE).fontSize(22).font('Helvetica-Bold')
        .text('INVOICE', 400, 30, { align: 'right', width: 145 });
@@ -480,6 +509,330 @@ router.delete('/:id', async (req, res) => {
   } catch (error) {
     console.error('Delete invoice error:', error);
     res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #76 — REFUND & CANCELLATION FINANCIAL ADJUSTMENT
+// ═══════════════════════════════════════════════════════════════
+
+router.post('/refund', async (req, res) => {
+  try {
+    const { order_id, invoice_id, amount, reason, refund_method } = req.body;
+    if (!amount || amount <= 0) return res.status(400).json({ success: false, message: 'Valid amount required' });
+
+    let invoice = null;
+    if (invoice_id) {
+      [invoice] = await query('SELECT * FROM invoices WHERE id = ? AND tenant_id = ?', [invoice_id, req.tenantId]);
+    } else if (order_id) {
+      [invoice] = await query('SELECT * FROM invoices WHERE order_id = ? AND tenant_id = ?', [order_id, req.tenantId]);
+    }
+
+    const refundAmount = invoice ? Math.min(parseFloat(amount), parseFloat(invoice.total_amount)) : parseFloat(amount);
+
+    const result = await execute(
+      `INSERT INTO refunds (tenant_id, order_id, invoice_id, amount, reason, refund_method, status, requested_by, created_at)
+       VALUES (?,?,?,?,?,?,?,?, NOW())`,
+      [req.tenantId, order_id || invoice?.order_id || null, invoice?.id || null,
+       refundAmount, reason || '', refund_method || 'original', 'pending', req.user?.id]
+    );
+
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'refund.created', entityType: 'refund', entityId: result.insertId,
+      newValue: { amount: refundAmount, order_id, reason } });
+
+    return res.status(201).json({ success: true, data: { id: result.insertId, amount: refundAmount, status: 'pending' } });
+  } catch (err) {
+    console.error('Refund error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create refund' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #85 — REFUND APPROVAL WORKFLOW
+// ═══════════════════════════════════════════════════════════════
+
+router.get('/refunds/list', async (req, res) => {
+  try {
+    const { status, page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    let where = 'r.tenant_id = ?';
+    const params = [req.tenantId];
+    if (status) { where += ' AND r.status = ?'; params.push(status); }
+
+    const refunds = await query(
+      `SELECT r.*, i.invoice_number, o.order_number, c.full_name as client_name
+       FROM refunds r
+       LEFT JOIN invoices i ON r.invoice_id = i.id
+       LEFT JOIN orders o ON r.order_id = o.id
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE ${where} ORDER BY r.created_at DESC LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), offset]
+    );
+    const [{ total }] = await query(`SELECT COUNT(*) as total FROM refunds r WHERE ${where}`, params);
+
+    return res.json({ success: true, data: refunds, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch refunds' });
+  }
+});
+
+router.patch('/refunds/:id', async (req, res) => {
+  try {
+    const { action, notes } = req.body; // action: approve | reject
+    if (!['approve', 'reject'].includes(action)) return res.status(400).json({ success: false, message: 'action must be approve or reject' });
+
+    const [refund] = await query('SELECT * FROM refunds WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!refund) return res.status(404).json({ success: false, message: 'Refund not found' });
+    if (refund.status !== 'pending') return res.status(400).json({ success: false, message: `Refund already ${refund.status}` });
+
+    const newStatus = action === 'approve' ? 'approved' : 'rejected';
+
+    await execute(
+      'UPDATE refunds SET status = ?, approved_by = ?, approved_at = NOW(), notes = ? WHERE id = ?',
+      [newStatus, req.user?.id, notes || null, refund.id]
+    );
+
+    // If approved and linked to invoice, create a credit note or adjust invoice
+    if (action === 'approve' && refund.invoice_id) {
+      const [inv] = await query('SELECT * FROM invoices WHERE id = ?', [refund.invoice_id]);
+      if (inv) {
+        const cnNumber = `CN-${inv.invoice_number}`;
+        await execute(
+          `INSERT INTO invoices (tenant_id, order_id, invoice_number, client_id,
+            subtotal, discount_amount, tax_rate, tax_amount, total_amount,
+            currency, status, notes, created_by, invoice_type, original_invoice_id)
+           VALUES (?,?,?,?, ?,?,?,?,?, ?,?,?,?,?,?)`,
+          [req.tenantId, inv.order_id, cnNumber, inv.client_id,
+           -refund.amount, 0, inv.tax_rate, -(refund.amount * (inv.tax_rate / 100) / (1 + inv.tax_rate / 100)),
+           -refund.amount, inv.currency, 'paid', `Refund #${refund.id}: ${notes || refund.reason}`,
+           req.user?.id, 'credit_note', inv.id]
+        );
+      }
+    }
+
+    // If approved, credit merchant wallet
+    if (action === 'approve' && refund.order_id) {
+      try {
+        const [order] = await query('SELECT client_id FROM orders WHERE id = ?', [refund.order_id]);
+        if (order?.client_id) {
+          await execute('UPDATE wallets SET balance = balance - ? WHERE tenant_id = ? AND client_id = ?',
+            [refund.amount, req.tenantId, order.client_id]);
+        }
+      } catch {}
+    }
+
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: `refund.${action}d`, entityType: 'refund', entityId: refund.id,
+      oldValue: { status: 'pending' }, newValue: { status: newStatus, amount: refund.amount } });
+
+    return res.json({ success: true, message: `Refund ${newStatus}`, data: { id: refund.id, status: newStatus } });
+  } catch (err) {
+    console.error('Refund approval error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to process refund' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #89 — CREDIT NOTES GENERATION
+// ═══════════════════════════════════════════════════════════════
+
+router.post('/:id/credit-note', async (req, res) => {
+  try {
+    const [original] = await query(
+      'SELECT * FROM invoices WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!original) return res.status(404).json({ success: false, message: 'Invoice not found' });
+    if (original.invoice_type === 'credit_note') {
+      return res.status(400).json({ success: false, message: 'Cannot create credit note from another credit note' });
+    }
+
+    const { amount, reason } = req.body;
+    const creditAmount = amount ? Math.min(parseFloat(amount), parseFloat(original.total_amount)) : parseFloat(original.total_amount);
+
+    const invoiceNumber = `CN-${original.invoice_number}`;
+
+    const result = await execute(
+      `INSERT INTO invoices (tenant_id, order_id, invoice_number, client_id,
+        subtotal, discount_amount, tax_rate, tax_amount, total_amount,
+        currency, status, payment_method, notes, created_by, invoice_type, original_invoice_id)
+       VALUES (?,?,?,?, ?,?,?,?,?, ?,?,?,?,?,?,?)`,
+      [req.tenantId, original.order_id, invoiceNumber, original.client_id,
+       -creditAmount, 0, original.tax_rate, -(creditAmount * (original.tax_rate / 100) / (1 + original.tax_rate / 100)),
+       -creditAmount, original.currency, 'paid', original.payment_method,
+       reason || `Credit note for ${original.invoice_number}`, req.user?.id, 'credit_note', original.id]
+    );
+
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'invoice.credit_note', entityType: 'invoice', entityId: result.insertId, oldValue: { original_invoice: original.invoice_number }, newValue: { credit_note: invoiceNumber, amount: -creditAmount } });
+
+    const [creditNote] = await query('SELECT * FROM invoices WHERE id = ?', [result.insertId]);
+    return res.status(201).json({ success: true, data: creditNote, message: `Credit note ${invoiceNumber} created` });
+  } catch (err) {
+    console.error('Credit note error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create credit note' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #90 — INVOICE EMAIL DELIVERY
+// ═══════════════════════════════════════════════════════════════
+
+router.post('/:id/send-email', async (req, res) => {
+  try {
+    const [invoice] = await query(
+      `SELECT i.*, c.email as client_email, c.full_name as client_name
+       FROM invoices i LEFT JOIN clients c ON i.client_id = c.id
+       WHERE i.id = ? AND i.tenant_id = ?`,
+      [req.params.id, req.tenantId]
+    );
+    if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+
+    const email = req.body.email || invoice.client_email;
+    if (!email) return res.status(400).json({ success: false, message: 'No email address available' });
+
+    // Try to use the email service
+    try {
+      const { sendEmail: send, getTenantBranding } = await import('../lib/email.js');
+      const branding = await getTenantBranding(req.tenantId);
+      await send({
+        to: email,
+        subject: `Invoice ${invoice.invoice_number} — ${branding?.name || 'Delivery Service'}`,
+        html: `<h2>Invoice ${invoice.invoice_number}</h2>
+               <p>Dear ${invoice.client_name || 'Customer'},</p>
+               <p>Please find your invoice details:</p>
+               <table><tr><td>Subtotal:</td><td>${invoice.currency} ${invoice.subtotal}</td></tr>
+               ${invoice.tax_amount > 0 ? `<tr><td>VAT (${invoice.tax_rate}%):</td><td>${invoice.currency} ${invoice.tax_amount}</td></tr>` : ''}
+               <tr><td><strong>Total:</strong></td><td><strong>${invoice.currency} ${invoice.total_amount}</strong></td></tr></table>
+               <p>Status: ${invoice.status}</p>
+               <p>Thank you for your business.</p>`,
+      }, req.tenantId);
+    } catch (emailErr) {
+      console.error('Email send failed:', emailErr.message);
+      return res.status(500).json({ success: false, message: 'Email delivery failed — check SMTP settings' });
+    }
+
+    // Update invoice status to 'sent' if it was draft
+    if (invoice.status === 'draft') {
+      await execute('UPDATE invoices SET status = ? WHERE id = ?', ['sent', invoice.id]);
+    }
+
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'invoice.email_sent', entityType: 'invoice', entityId: invoice.id, newValue: { email } });
+
+    return res.json({ success: true, message: `Invoice emailed to ${email}` });
+  } catch (err) {
+    console.error('Invoice email error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to send invoice email' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #91 — INVOICE AGING REPORT
+// ═══════════════════════════════════════════════════════════════
+
+router.get('/aging/report', async (req, res) => {
+  try {
+    // Auto-flag overdue invoices
+    await execute(
+      `UPDATE invoices SET status = 'overdue'
+       WHERE tenant_id = ? AND status IN ('draft','sent')
+       AND due_date IS NOT NULL AND due_date < CURDATE()`,
+      [req.tenantId]
+    );
+
+    const aging = await query(
+      `SELECT
+         SUM(CASE WHEN due_date IS NULL OR due_date >= CURDATE() THEN total_amount ELSE 0 END) as current_amount,
+         SUM(CASE WHEN due_date < CURDATE() AND due_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY) THEN total_amount ELSE 0 END) as days_30,
+         SUM(CASE WHEN due_date < DATE_SUB(CURDATE(), INTERVAL 30 DAY) AND due_date >= DATE_SUB(CURDATE(), INTERVAL 60 DAY) THEN total_amount ELSE 0 END) as days_60,
+         SUM(CASE WHEN due_date < DATE_SUB(CURDATE(), INTERVAL 60 DAY) AND due_date >= DATE_SUB(CURDATE(), INTERVAL 90 DAY) THEN total_amount ELSE 0 END) as days_90,
+         SUM(CASE WHEN due_date < DATE_SUB(CURDATE(), INTERVAL 90 DAY) THEN total_amount ELSE 0 END) as over_90,
+         COUNT(CASE WHEN status = 'overdue' THEN 1 END) as overdue_count,
+         COALESCE(SUM(CASE WHEN status = 'overdue' THEN total_amount ELSE 0 END), 0) as overdue_total
+       FROM invoices WHERE tenant_id = ? AND status NOT IN ('paid','void','cancelled')`,
+      [req.tenantId]
+    );
+
+    const overdueInvoices = await query(
+      `SELECT i.*, c.full_name as client_name, DATEDIFF(CURDATE(), i.due_date) as days_overdue
+       FROM invoices i LEFT JOIN clients c ON i.client_id = c.id
+       WHERE i.tenant_id = ? AND i.status = 'overdue'
+       ORDER BY i.due_date ASC LIMIT 50`,
+      [req.tenantId]
+    );
+
+    return res.json({ success: true, data: { buckets: aging[0] || {}, overdue_invoices: overdueInvoices } });
+  } catch (err) {
+    console.error('Invoice aging error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to generate aging report' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #80 — SETTLEMENT INVOICE (auto-generate from settlement)
+// ═══════════════════════════════════════════════════════════════
+
+router.post('/from-settlement', async (req, res) => {
+  try {
+    const { settlement_id, period_start, period_end, order_count, gross_amount, commission, net_paid, reference } = req.body;
+    if (!gross_amount) return res.status(400).json({ success: false, message: 'gross_amount required' });
+
+    const invoiceNumber = await getNextInvoiceNumber(req.tenantId);
+    const [tenant] = await query('SELECT currency FROM tenants WHERE id = ?', [req.tenantId]);
+
+    const result = await execute(
+      `INSERT INTO invoices (tenant_id, invoice_number, subtotal, discount_amount, tax_rate, tax_amount, total_amount,
+        currency, status, notes, created_by, invoice_type)
+       VALUES (?,?,?,?,?,?,?, ?,?,?,?,?)`,
+      [req.tenantId, invoiceNumber, gross_amount, commission || 0, 0, 0, net_paid || gross_amount,
+       tenant?.currency || 'AED', 'paid', `Settlement invoice. Period: ${period_start || '?'} — ${period_end || '?'}. Orders: ${order_count || 0}. Ref: ${reference || ''}`,
+       req.user?.id, 'invoice']
+    );
+
+    // Add line items
+    await execute(
+      'INSERT INTO invoice_items (invoice_id, item_type, description, quantity, unit_price, total) VALUES (?,?,?,?,?,?)',
+      [result.insertId, 'delivery', `Delivery services (${order_count || 0} orders)`, order_count || 1, gross_amount, gross_amount]
+    );
+    if (commission > 0) {
+      await execute(
+        'INSERT INTO invoice_items (invoice_id, item_type, description, quantity, unit_price, total, discount) VALUES (?,?,?,?,?,?,?)',
+        [result.insertId, 'discount', 'Platform commission', 1, 0, -commission, commission]
+      );
+    }
+
+    return res.status(201).json({ success: true, data: { id: result.insertId, invoice_number: invoiceNumber }, message: `Settlement invoice ${invoiceNumber} created` });
+  } catch (err) {
+    console.error('Settlement invoice error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create settlement invoice' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// #92 — PAYMENT-TO-INVOICE RECONCILIATION
+// ═══════════════════════════════════════════════════════════════
+
+router.post('/:id/record-payment', async (req, res) => {
+  try {
+    const { amount, payment_method, reference, notes } = req.body;
+    if (!amount || amount <= 0) return res.status(400).json({ success: false, message: 'Valid amount required' });
+
+    const [invoice] = await query('SELECT * FROM invoices WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+    if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
+
+    const newPaid = parseFloat(invoice.amount_paid || 0) + parseFloat(amount);
+    const totalDue = parseFloat(invoice.total_amount);
+    const newStatus = newPaid >= totalDue ? 'paid' : 'partially_paid';
+
+    await execute(
+      'UPDATE invoices SET amount_paid = ?, status = ?, payment_method = ?, paid_at = ? WHERE id = ?',
+      [newPaid, newStatus, payment_method || invoice.payment_method, newStatus === 'paid' ? new Date() : null, invoice.id]
+    );
+
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'invoice.payment_recorded', entityType: 'invoice', entityId: invoice.id,
+      newValue: { amount, payment_method, reference, new_total_paid: newPaid, status: newStatus } });
+
+    return res.json({ success: true, message: `Payment of ${amount} recorded. Invoice ${newStatus}.`, data: { amount_paid: newPaid, status: newStatus } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to record payment' });
   }
 });
 
