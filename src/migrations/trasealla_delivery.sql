@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS tenants (
   plan_id INT,
   status ENUM('active','suspended','trial','cancelled') DEFAULT 'trial',
   logo_url VARCHAR(500),
+  logo_url_white VARCHAR(500),
   phone VARCHAR(50),
   email VARCHAR(255),
   address TEXT,

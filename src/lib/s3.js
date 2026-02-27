@@ -33,7 +33,6 @@ export async function uploadToS3(body, folder, filename, contentType) {
     Key:         key,
     Body:        body,
     ContentType: contentType,
-    ACL:         'public-read',
   }));
 
   const url = `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;

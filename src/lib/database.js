@@ -90,6 +90,7 @@ async function createTables() {
       email VARCHAR(255),
       phone VARCHAR(50),
       logo_url VARCHAR(500),
+      logo_url_white VARCHAR(500),
       address TEXT,
       city VARCHAR(100),
       country VARCHAR(100) DEFAULT 'UAE',

@@ -47,43 +47,52 @@ const logoUpload  = makeUpload('logos', 2);
 const driverPhoto = makeUpload('drivers', 5);
 const proofPhoto  = makeUpload('proofs', 10);
 
-/* ── POST /api/uploads/logo — company logo (uploads to S3) ──── */
-router.post('/logo', logoUpload.single('file'), async (req, res) => {
+/* ── POST /api/uploads/logo/:variant — company logo upload (colored or white) ── */
+router.post('/logo/:variant?', logoUpload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
 
-    // Upload to S3
-    const fileBuffer = fs.readFileSync(req.file.path);
-    const { url: s3Url } = await uploadToS3(
-      fileBuffer, 'logos', req.file.originalname, req.file.mimetype
-    );
+    const variant = req.params.variant || 'colored'; // 'colored' or 'white'
+    const isWhite = variant === 'white';
+    const dbColumn = isWhite ? 'logo_url_white' : 'logo_url';
+    const settingKey = isWhite ? 'company_logo_white' : 'company_logo';
+    const s3Folder = isWhite ? 'logos/white' : 'logos';
 
-    // Also update tenants.logo_url directly
-    await execute('UPDATE tenants SET logo_url = ? WHERE id = ?', [s3Url, req.tenantId]);
+    // The local file is kept for serving via express.static
+    const localUrl = `/uploads/logos/${req.file.filename}`;
 
-    // Upsert tenant_settings
-    const [existing] = await query(
-      'SELECT id FROM tenant_settings WHERE tenant_id = ? AND key_name = ?', [req.tenantId, 'company_logo']
-    );
-    if (existing) {
-      await execute('UPDATE tenant_settings SET value = ? WHERE tenant_id = ? AND key_name = ?',
-        [s3Url, req.tenantId, 'company_logo']);
-    } else {
-      await execute(
-        'INSERT INTO tenant_settings (tenant_id, key_name, value) VALUES (?, ?, ?)',
-        [req.tenantId, 'company_logo', s3Url]
+    // Upload to S3 as backup (non-blocking)
+    uploadToS3(
+      fs.readFileSync(req.file.path), s3Folder, req.file.originalname, req.file.mimetype
+    ).then(({ url }) => console.log(`✅ S3 backup: ${url}`))
+     .catch(e => console.warn('S3 backup failed (non-critical):', e.message));
+
+    // Store LOCAL url in DB (served via /uploads static)
+    await execute(`UPDATE tenants SET ${dbColumn} = ? WHERE id = ?`, [localUrl, req.tenantId]);
+
+    // Upsert tenant_settings (optional — table may not exist)
+    try {
+      const [existing] = await query(
+        'SELECT id FROM tenant_settings WHERE tenant_id = ? AND key_name = ?', [req.tenantId, settingKey]
       );
+      if (existing) {
+        await execute('UPDATE tenant_settings SET value = ? WHERE tenant_id = ? AND key_name = ?',
+          [localUrl, req.tenantId, settingKey]);
+      } else {
+        await execute(
+          'INSERT INTO tenant_settings (tenant_id, key_name, value) VALUES (?, ?, ?)',
+          [req.tenantId, settingKey, localUrl]
+        );
+      }
+    } catch (settingsErr) {
+      console.warn('tenant_settings upsert skipped:', settingsErr.message);
     }
 
-    // Clean up local temp file
-    try { fs.unlinkSync(req.file.path); } catch {}
-
-    return res.json({ success: true, url: s3Url, message: 'Logo uploaded to S3' });
+    return res.json({ success: true, url: localUrl, variant, message: `${isWhite ? 'White' : 'Colored'} logo uploaded successfully` });
   } catch (err) {
-    console.error('Logo S3 upload error:', err);
-    // Fallback to local URL
+    console.error('Logo upload error:', err);
     const localUrl = `/uploads/logos/${req.file?.filename}`;
-    return res.json({ success: true, url: localUrl, message: 'Logo saved locally (S3 unavailable)' });
+    return res.json({ success: true, url: localUrl, message: 'Logo saved locally' });
   }
 });
 

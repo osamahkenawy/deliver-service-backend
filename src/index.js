@@ -139,6 +139,9 @@ app.use('/api/tenants', tenantsRoutes);
 app.use('/api/tracking', trackingRoutes);
 app.use('/api/super-admin', rateLimit({ windowMs: 15 * 60 * 1000, max: 20, message: { success: false, message: 'Too many requests.' } }), superAdminRoutes);
 
+// Serve uploaded files (public — before tenant middleware)
+app.use('/uploads', express.static('uploads'));
+
 // ── Tenant-scoped routes ──────────────────────────────────────
 app.use(tenantMiddleware);
 app.use(requireTenant); // Reject requests without resolved tenant context
@@ -165,9 +168,6 @@ app.use('/api/audit', requireRole('admin'), auditRoutes);
 app.use('/api/driver-earnings', requireRole('admin', 'dispatcher'), driverEarningsRoutes);
 app.use('/api/disputes', requireRole('admin', 'dispatcher'), disputesRoutes);
 app.use('/api/financial', requireRole('admin'), financialAdvancedRoutes);
-
-// Serve uploaded files
-app.use('/uploads', express.static('uploads'));
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {

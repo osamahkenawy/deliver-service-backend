@@ -192,7 +192,7 @@ router.get('/current', authMiddleware, async (req, res) => {
 router.patch('/current', authMiddleware, tenantOwnerOnly, async (req, res) => {
   try {
     const { 
-      name, email, phone, logo_url, address, city, country, 
+      name, email, phone, logo_url, logo_url_white, address, city, country, 
       timezone, currency, language, settings 
     } = req.body;
     
@@ -202,6 +202,7 @@ router.patch('/current', authMiddleware, tenantOwnerOnly, async (req, res) => {
         email = COALESCE(?, email),
         phone = COALESCE(?, phone),
         logo_url = COALESCE(?, logo_url),
+        logo_url_white = COALESCE(?, logo_url_white),
         address = COALESCE(?, address),
         city = COALESCE(?, city),
         country = COALESCE(?, country),
@@ -210,7 +211,7 @@ router.patch('/current', authMiddleware, tenantOwnerOnly, async (req, res) => {
         language = COALESCE(?, language),
         settings = COALESCE(?, settings)
        WHERE id = ?`,
-      [name, email, phone, logo_url, address, city, country, timezone, currency, language, 
+      [name, email, phone, logo_url, logo_url_white, address, city, country, timezone, currency, language, 
        settings ? JSON.stringify(settings) : null, req.tenantId]
     );
     

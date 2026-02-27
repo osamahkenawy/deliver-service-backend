@@ -89,7 +89,7 @@ async function getFromName(tenantId) {
  * Get tenant branding (name + logo URL).
  */
 async function getTenantBranding(tenantId) {
-  const systemLogoUrl = `${config.frontendUrl}/assets/images/logos/trasealla-solutions-logo.png`;
+  const systemLogoUrl = `${config.frontendUrl}/assets/images/logos/trasealla_logo_logistics_without_bg.png`;
   if (tenantId) {
     try {
       const rows = await query('SELECT name, logo_url, settings FROM tenants WHERE id = ?', [tenantId]);
@@ -167,7 +167,7 @@ function buildEmailTemplate({
 
   const footerHtml = isSystem
     ? `Trasealla Solutions &nbsp;&bull;&nbsp; <a href="https://trasealla.com" style="color:#f97316;text-decoration:none;font-weight:500;">trasealla.com</a>`
-    : `${footerName} &nbsp;&bull;&nbsp; Powered by <a href="https://trasealla.com" style="color:#f97316;text-decoration:none;font-weight:500;">Trasealla</a>`;
+    : `${footerName} &nbsp;&bull;&nbsp; Powered by <a href="https://trasealla.com" style="color:#f97316;text-decoration:none;font-weight:500;">Trasealla Solutions</a>`;
 
   return `<!DOCTYPE html>
 <html lang="en">

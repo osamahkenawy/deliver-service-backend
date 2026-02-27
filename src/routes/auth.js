@@ -20,7 +20,8 @@ router.post('/login', async (req, res) => {
       SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.full_name,
              u.role, u.is_active, u.is_owner, u.avatar_url,
              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
-             t.logo_url as tenant_logo, t.industry as tenant_type
+             t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
+             t.industry as tenant_type
       FROM users u
       LEFT JOIN tenants t ON u.tenant_id = t.id
       LEFT JOIN drivers dr ON dr.user_id = u.id
@@ -78,7 +79,17 @@ router.post('/login', async (req, res) => {
     });
 
     const { password: _p, ...userData } = user;
-    return res.json({ success: true, data: { ...userData, token, role_name, permitted_modules } });
+    // Build nested tenant object for frontend caching
+    const tenant = {
+      id: userData.tenant_id,
+      name: userData.tenant_name,
+      slug: userData.tenant_slug,
+      logo_url: userData.tenant_logo,
+      logo_url_white: userData.tenant_logo_white,
+      industry: userData.tenant_type,
+      status: userData.tenant_status,
+    };
+    return res.json({ success: true, data: { ...userData, tenant, token, role_name, permitted_modules } });
   } catch (err) {
     console.error('Login error:', err);
     return res.status(500).json({ success: false, message: 'Login failed' });
@@ -92,7 +103,8 @@ router.get('/session', authMiddleware, async (req, res) => {
       `SELECT u.id, u.tenant_id, u.username, u.email, u.full_name, u.role, u.role_id,
               u.is_active, u.is_owner, u.avatar_url,
               t.name as tenant_name, t.slug as tenant_slug, t.industry as tenant_type,
-              t.status as tenant_status, t.logo_url as tenant_logo
+              t.status as tenant_status, t.logo_url as tenant_logo,
+              t.logo_url_white as tenant_logo_white
        FROM users u
        LEFT JOIN tenants t ON u.tenant_id = t.id
        WHERE u.id = ?`,
@@ -126,7 +138,17 @@ router.get('/session', authMiddleware, async (req, res) => {
       permitted_modules = null; // null = unrestricted
     }
 
-    return res.json({ success: true, data: { ...user, role_name, permitted_modules } });
+    // Build nested tenant object for frontend caching
+    const tenant = {
+      id: user.tenant_id,
+      name: user.tenant_name,
+      slug: user.tenant_slug,
+      logo_url: user.tenant_logo,
+      logo_url_white: user.tenant_logo_white,
+      industry: user.tenant_type,
+      status: user.tenant_status,
+    };
+    return res.json({ success: true, data: { ...user, tenant, role_name, permitted_modules } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Session check failed' });
   }
@@ -136,6 +158,33 @@ router.get('/session', authMiddleware, async (req, res) => {
 router.post('/logout', (req, res) => {
   res.clearCookie('auth_token');
   return res.json({ success: true, message: 'Logged out' });
+});
+
+// GET /api/auth/branding?slug=xxx — public endpoint, no auth needed
+// Returns tenant logos for login/public pages
+router.get('/branding', async (req, res) => {
+  try {
+    const { slug } = req.query;
+    let tenantRow;
+    if (slug) {
+      [tenantRow] = await query(
+        'SELECT name, logo_url, logo_url_white FROM tenants WHERE slug = ? AND status != ?',
+        [slug, 'cancelled']
+      );
+    } else {
+      // No slug — return first active tenant (single-tenant / localhost fallback)
+      [tenantRow] = await query(
+        'SELECT name, logo_url, logo_url_white FROM tenants WHERE status != ? ORDER BY id ASC LIMIT 1',
+        ['cancelled']
+      );
+    }
+    if (!tenantRow) {
+      return res.json({ success: true, data: { name: 'Trasealla Solutions', logo_url: null, logo_url_white: null } });
+    }
+    return res.json({ success: true, data: { name: tenantRow.name, logo_url: tenantRow.logo_url, logo_url_white: tenantRow.logo_url_white } });
+  } catch (err) {
+    return res.json({ success: true, data: { name: 'Trasealla Solutions', logo_url: null, logo_url_white: null } });
+  }
 });
 
 // POST /api/auth/register-tenant
