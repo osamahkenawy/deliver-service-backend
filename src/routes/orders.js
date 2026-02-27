@@ -300,6 +300,14 @@ router.patch('/:id/status', async (req, res) => {
       });
     }
 
+    // Validate: cannot transition to "assigned" without a driver
+    if (status === 'assigned' && !order.driver_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot assign order without a driver. Please assign a driver first.',
+      });
+    }
+
     const timestamps = {};
     if (status === 'picked_up')  timestamps.picked_up_at  = new Date();
     if (status === 'in_transit') timestamps.in_transit_at = new Date();
