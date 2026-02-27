@@ -152,7 +152,7 @@ router.get('/cod-orders', async (req, res) => {
               d.full_name as driver_name
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
-       WHERE o.tenant_id = ? AND o.payment_method = 'cash' AND o.status = 'delivered'
+       WHERE o.tenant_id = ? AND o.payment_method = 'cod' AND o.status = 'delivered'
        ORDER BY o.created_at DESC LIMIT 100`,
       [req.tenantId]
     );
