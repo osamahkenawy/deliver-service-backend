@@ -137,7 +137,7 @@ const authLimiter = rateLimit({
 app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/tenants', tenantsRoutes);
 app.use('/api/tracking', trackingRoutes);
-app.use('/api/super-admin', rateLimit({ windowMs: 15 * 60 * 1000, max: 20, message: { success: false, message: 'Too many requests.' } }), superAdminRoutes);
+app.use('/api/super-admin', rateLimit({ windowMs: 15 * 60 * 1000, max: 200, standardHeaders: true, legacyHeaders: false, message: { success: false, error: 'Too many requests. Please wait a few minutes and try again.' } }), superAdminRoutes);
 
 // Serve uploaded files (public — before tenant middleware)
 app.use('/uploads', express.static('uploads'));

@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query, execute } from '../lib/database.js';
 import { config } from '../config.js';
+import { sendNotificationEmail } from '../lib/email.js';
 
 const router = express.Router();
 
@@ -138,7 +139,9 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
 
     let sql = `
       SELECT t.*, 
-        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count,
+        (SELECT max_users FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as max_users,
+        (SELECT plan FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as plan
       FROM tenants t
       WHERE 1=1
     `;
@@ -189,13 +192,19 @@ router.get('/tenants/:id', verifySuperAdmin, async (req, res) => {
     }
 
     const users = await query(
-      'SELECT id, username, email, full_name, role, is_active, last_login, created_at FROM users WHERE tenant_id = ?',
+      'SELECT id, username, email, full_name, role, is_active, last_login_at, created_at FROM users WHERE tenant_id = ?',
+      [req.params.id]
+    );
+
+    const subscription = await query(
+      'SELECT * FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
       [req.params.id]
     );
 
     res.json({
-      tenant: tenants[0],
-      users: users || []
+      tenant: { ...tenants[0], max_users: subscription?.[0]?.max_users || 10, plan: subscription?.[0]?.plan || 'trial' },
+      users: users || [],
+      subscription: subscription?.[0] || null
     });
   } catch (error) {
     console.error('Get tenant error:', error);
@@ -206,27 +215,44 @@ router.get('/tenants/:id', verifySuperAdmin, async (req, res) => {
 // Update tenant
 router.put('/tenants/:id', verifySuperAdmin, async (req, res) => {
   try {
-    const { name, status, max_users, allowed_modules, is_active, settings } = req.body;
+    const { name, status, email, phone, city, country, industry, settings, max_users, allowed_modules } = req.body;
 
-    await execute(
-      `UPDATE tenants SET 
-        name = COALESCE(?, name),
-        status = COALESCE(?, status),
-        max_users = COALESCE(?, max_users),
-        allowed_modules = COALESCE(?, allowed_modules),
-        is_active = COALESCE(?, is_active),
-        settings = COALESCE(?, settings)
-      WHERE id = ?`,
-      [
-        name,
-        status,
-        max_users,
-        allowed_modules ? JSON.stringify(allowed_modules) : null,
-        is_active,
-        settings ? JSON.stringify(settings) : null,
-        req.params.id
-      ]
-    );
+    // Update tenant record (only valid columns)
+    const updates = [];
+    const params = [];
+    if (name !== undefined) { updates.push('name = ?'); params.push(name); }
+    if (status !== undefined) { updates.push('status = ?'); params.push(status); }
+    if (email !== undefined) { updates.push('email = ?'); params.push(email); }
+    if (phone !== undefined) { updates.push('phone = ?'); params.push(phone); }
+    if (city !== undefined) { updates.push('city = ?'); params.push(city); }
+    if (country !== undefined) { updates.push('country = ?'); params.push(country); }
+    if (industry !== undefined) { updates.push('industry = ?'); params.push(industry); }
+
+    // Store allowed_modules in settings JSON
+    if (allowed_modules !== undefined || settings !== undefined) {
+      const currentTenant = await query('SELECT settings FROM tenants WHERE id = ?', [req.params.id]);
+      let currentSettings = currentTenant?.[0]?.settings || {};
+      if (typeof currentSettings === 'string') currentSettings = JSON.parse(currentSettings);
+      if (allowed_modules !== undefined) currentSettings.allowed_modules = allowed_modules;
+      if (settings !== undefined) Object.assign(currentSettings, settings);
+      updates.push('settings = ?');
+      params.push(JSON.stringify(currentSettings));
+    }
+
+    if (updates.length > 0) {
+      params.push(req.params.id);
+      await execute(`UPDATE tenants SET ${updates.join(', ')} WHERE id = ?`, params);
+    }
+
+    // Update max_users in subscriptions if provided
+    if (max_users !== undefined) {
+      const sub = await query('SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1', [req.params.id]);
+      if (sub && sub.length > 0) {
+        await execute('UPDATE subscriptions SET max_users = ? WHERE id = ?', [max_users, sub[0].id]);
+      } else {
+        await execute('INSERT INTO subscriptions (tenant_id, plan, status, max_users) VALUES (?, "starter", "active", ?)', [req.params.id, max_users]);
+      }
+    }
 
     const updated = await query('SELECT * FROM tenants WHERE id = ?', [req.params.id]);
     res.json(updated[0]);
@@ -243,9 +269,12 @@ router.post('/tenants/:id/toggle-status', verifySuperAdmin, async (req, res) => 
 
     await execute('UPDATE tenants SET status = ? WHERE id = ?', [status, req.params.id]);
 
-    // If suspending, also deactivate all users
     if (status === 'suspended') {
+      // Deactivate all users when suspending
       await execute('UPDATE users SET is_active = 0 WHERE tenant_id = ?', [req.params.id]);
+    } else if (status === 'active') {
+      // Reactivate all users when activating
+      await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [req.params.id]);
     }
 
     res.json({ success: true, message: `Tenant ${status === 'active' ? 'activated' : 'suspended'}` });
@@ -255,12 +284,19 @@ router.post('/tenants/:id/toggle-status', verifySuperAdmin, async (req, res) => 
   }
 });
 
-// Set max users for tenant
+// Set max users for tenant (stored in subscriptions table)
 router.post('/tenants/:id/max-users', verifySuperAdmin, async (req, res) => {
   try {
     const { max_users } = req.body;
+    const tenantId = req.params.id;
 
-    await execute('UPDATE tenants SET max_users = ? WHERE id = ?', [max_users, req.params.id]);
+    // Update existing subscription or create one
+    const sub = await query('SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1', [tenantId]);
+    if (sub && sub.length > 0) {
+      await execute('UPDATE subscriptions SET max_users = ? WHERE id = ?', [max_users, sub[0].id]);
+    } else {
+      await execute('INSERT INTO subscriptions (tenant_id, plan, status, max_users) VALUES (?, "starter", "active", ?)', [tenantId, max_users]);
+    }
 
     res.json({ success: true, message: `Max users set to ${max_users}` });
   } catch (error) {
@@ -269,15 +305,19 @@ router.post('/tenants/:id/max-users', verifySuperAdmin, async (req, res) => {
   }
 });
 
-// Set allowed modules for tenant
+// Set allowed modules for tenant (stored in settings JSON)
 router.post('/tenants/:id/modules', verifySuperAdmin, async (req, res) => {
   try {
     const { modules } = req.body;
+    const tenantId = req.params.id;
 
-    await execute(
-      'UPDATE tenants SET allowed_modules = ? WHERE id = ?',
-      [JSON.stringify(modules), req.params.id]
-    );
+    // Get current settings and merge allowed_modules into it
+    const tenant = await query('SELECT settings FROM tenants WHERE id = ?', [tenantId]);
+    let currentSettings = tenant?.[0]?.settings || {};
+    if (typeof currentSettings === 'string') currentSettings = JSON.parse(currentSettings);
+    currentSettings.allowed_modules = modules;
+
+    await execute('UPDATE tenants SET settings = ? WHERE id = ?', [JSON.stringify(currentSettings), tenantId]);
 
     res.json({ success: true, message: 'Modules updated' });
   } catch (error) {
@@ -286,23 +326,28 @@ router.post('/tenants/:id/modules', verifySuperAdmin, async (req, res) => {
   }
 });
 
-// Get available modules list
+// Get available modules list — IDs MUST match Layout.jsx moduleKey values
 router.get('/modules', verifySuperAdmin, (req, res) => {
   const modules = [
-    { id: 'dashboard',      name: 'Dashboard',      nameAr: 'لوحة التحكم',     category: 'Core' },
-    { id: 'orders',         name: 'Orders',          nameAr: 'الطلبات',          category: 'Operations' },
-    { id: 'drivers',        name: 'Drivers',         nameAr: 'السائقين',         category: 'Operations' },
-    { id: 'dispatch',       name: 'Dispatch',        nameAr: 'الإرسال',          category: 'Operations' },
-    { id: 'clients',        name: 'Clients',         nameAr: 'العملاء',          category: 'Operations' },
-    { id: 'zones',          name: 'Zones',           nameAr: 'المناطق',          category: 'Configuration' },
-    { id: 'pricing',        name: 'Pricing',         nameAr: 'التسعير',          category: 'Configuration' },
-    { id: 'tracking',       name: 'Tracking',        nameAr: 'التتبع',           category: 'Operations' },
-    { id: 'notifications',  name: 'Notifications',   nameAr: 'الإشعارات',        category: 'Communication' },
-    { id: 'wallet',         name: 'Wallet',          nameAr: 'المحفظة',          category: 'Finance' },
-    { id: 'invoices',       name: 'Invoices',        nameAr: 'الفواتير',         category: 'Finance' },
-    { id: 'reports',        name: 'Reports',         nameAr: 'التقارير',         category: 'Analytics' },
-    { id: 'settings',       name: 'Settings',        nameAr: 'الإعدادات',        category: 'Configuration' },
-    { id: 'integrations',   name: 'API Keys',        nameAr: 'مفاتيح API',       category: 'Configuration' }
+    { id: 'dashboard',           name: 'Dashboard',           nameAr: 'لوحة التحكم',       category: 'Core' },
+    { id: 'orders',              name: 'Orders',              nameAr: 'الطلبات',            category: 'Operations' },
+    { id: 'dispatch',            name: 'Dispatch',            nameAr: 'الإرسال',            category: 'Operations' },
+    { id: 'drivers',             name: 'Drivers',             nameAr: 'السائقين',           category: 'Operations' },
+    { id: 'clients',             name: 'Clients',             nameAr: 'العملاء',            category: 'Operations' },
+    { id: 'live-map',            name: 'Live Map',            nameAr: 'الخريطة الحية',      category: 'Operations' },
+    { id: 'shipment-tracking',   name: 'Shipment Tracking',   nameAr: 'تتبع الشحنات',       category: 'Operations' },
+    { id: 'bulk-import',         name: 'Bulk Import',         nameAr: 'الاستيراد الجماعي',  category: 'Operations' },
+    { id: 'returns',             name: 'Returns',             nameAr: 'المرتجعات',          category: 'Operations' },
+    { id: 'wallet',              name: 'Wallet',              nameAr: 'المحفظة',            category: 'Finance' },
+    { id: 'invoices',            name: 'Invoices',            nameAr: 'الفواتير',           category: 'Finance' },
+    { id: 'cod',                 name: 'COD Reconciliation',  nameAr: 'تسوية الدفع عند الاستلام', category: 'Finance' },
+    { id: 'reports',             name: 'Reports',             nameAr: 'التقارير',           category: 'Analytics' },
+    { id: 'performance',         name: 'Performance',         nameAr: 'الأداء',             category: 'Analytics' },
+    { id: 'zones',               name: 'Zones',               nameAr: 'المناطق',            category: 'Configuration' },
+    { id: 'pricing',             name: 'Pricing',             nameAr: 'التسعير',            category: 'Configuration' },
+    { id: 'notifications',       name: 'Notifications',       nameAr: 'الإشعارات',          category: 'Communication' },
+    { id: 'settings',            name: 'Settings',            nameAr: 'الإعدادات',          category: 'Configuration' },
+    { id: 'integrations',        name: 'API Keys',            nameAr: 'مفاتيح API',         category: 'Configuration' },
   ];
 
   res.json(modules);
@@ -370,6 +415,411 @@ router.post('/tenants/:id/impersonate', verifySuperAdmin, async (req, res) => {
   } catch (error) {
     console.error('Impersonate error:', error);
     res.status(500).json({ error: 'Failed to impersonate' });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  CREATE TENANT
+// ══════════════════════════════════════════════════════════════
+router.post('/tenants', verifySuperAdmin, async (req, res) => {
+  try {
+    const { name, slug, email, phone, city, country, industry, max_users = 10, status = 'active' } = req.body;
+
+    if (!name || !email) {
+      return res.status(400).json({ error: 'Name and email are required' });
+    }
+
+    const tenantSlug = slug || name.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-');
+
+    // Check slug uniqueness
+    const existing = await query('SELECT id FROM tenants WHERE slug = ?', [tenantSlug]);
+    if (existing && existing.length > 0) {
+      return res.status(409).json({ error: 'A tenant with this slug already exists' });
+    }
+
+    const trialEnds = new Date();
+    trialEnds.setDate(trialEnds.getDate() + 30);
+
+    const result = await execute(
+      `INSERT INTO tenants (name, slug, subdomain, email, phone, city, country, industry, status, trial_ends_at, settings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [name, tenantSlug, tenantSlug, email, phone || null, city || null, country || null, industry || null, status, trialEnds.toISOString().slice(0, 19).replace('T', ' '), JSON.stringify({})]
+    );
+
+    const tenantId = result.insertId;
+
+    // Create default admin user for the tenant (unique username/email per tenant)
+    const adminUsername = `admin_${tenantSlug}`;
+    const adminHash = await bcrypt.hash('Admin@123', 10);
+    await execute(
+      `INSERT INTO users (tenant_id, full_name, username, email, password, role, is_active, is_owner) VALUES (?, ?, ?, ?, ?, 'admin', TRUE, TRUE)`,
+      [tenantId, `${name} Admin`, adminUsername, email, adminHash]
+    );
+
+    // Create a subscription
+    await execute(
+      `INSERT INTO subscriptions (tenant_id, plan, status, max_users, features) VALUES (?, 'starter', 'active', ?, ?)`,
+      [tenantId, max_users, JSON.stringify({ all: true })]
+    );
+
+    const newTenant = await query('SELECT * FROM tenants WHERE id = ?', [tenantId]);
+
+    // Send welcome email to the tenant admin (fire-and-forget)
+    if (email) {
+      try {
+        const loginUrl = config.frontendUrl + '/login';
+        const bodyHtml = `
+          <p>Hi <strong>${name} Admin</strong>,</p>
+          <p>Your tenant <strong>${name}</strong> has been created on <strong>Trasealla Solutions</strong>. You can now log in and start managing your delivery operations.</p>
+          <table cellpadding="0" cellspacing="0" style="margin:16px 0 20px;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;width:100%;">
+            <tr style="background:#f8fafc;">
+              <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Tenant</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;border-bottom:1px solid #e2e8f0;">${name}</td>
+            </tr>
+            <tr>
+              <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Username</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;font-family:'Courier New',monospace;border-bottom:1px solid #e2e8f0;">${adminUsername}</td>
+            </tr>
+            <tr style="background:#f8fafc;">
+              <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Password</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;font-family:'Courier New',monospace;border-bottom:1px solid #e2e8f0;">Admin@123</td>
+            </tr>
+            <tr>
+              <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;">Plan</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;">Starter (${max_users} users max)</td>
+            </tr>
+          </table>
+          <p style="color:#ef4444;font-size:13px;">&#9888; Please change your password after your first login for security.</p>
+        `;
+        sendNotificationEmail({
+          to: email,
+          subject: `Welcome to Trasealla — Your Tenant "${name}" is Ready!`,
+          title: 'Welcome to Trasealla Solutions!',
+          body: bodyHtml,
+          ctaText: 'Login Now',
+          ctaUrl: loginUrl,
+          tenantId: tenantId,
+        }).catch(err => console.error('Tenant welcome email failed:', err.message));
+      } catch (emailErr) {
+        console.error('Tenant welcome email setup error:', emailErr.message);
+      }
+    }
+
+    res.status(201).json({ tenant: newTenant[0], defaultPassword: 'Admin@123' });
+  } catch (error) {
+    console.error('Create tenant error:', error);
+    res.status(500).json({ error: 'Failed to create tenant' });
+  }
+});
+
+// DELETE tenant
+router.delete('/tenants/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+
+    // Prevent deleting the platform owner
+    const tenant = await query('SELECT settings FROM tenants WHERE id = ?', [tenantId]);
+    if (tenant[0]?.settings) {
+      const settings = typeof tenant[0].settings === 'string' ? JSON.parse(tenant[0].settings) : tenant[0].settings;
+      if (settings.isPlatformOwner) {
+        return res.status(403).json({ error: 'Cannot delete the platform owner tenant' });
+      }
+    }
+
+    // Cascade-delete all tenant data
+    await execute('DELETE FROM orders WHERE tenant_id = ?', [tenantId]);
+    await execute('DELETE FROM drivers WHERE tenant_id = ?', [tenantId]);
+    await execute('DELETE FROM clients WHERE tenant_id = ?', [tenantId]);
+    await execute('DELETE FROM zones WHERE tenant_id = ?', [tenantId]);
+    try { await execute('DELETE FROM pricing_rules WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
+    try { await execute('DELETE FROM roles WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
+    try { await execute('DELETE FROM notifications WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
+    try { await execute('DELETE FROM audit_logs WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
+    await execute('DELETE FROM users WHERE tenant_id = ?', [tenantId]);
+    await execute('DELETE FROM subscriptions WHERE tenant_id = ?', [tenantId]);
+    await execute('DELETE FROM tenants WHERE id = ?', [tenantId]);
+
+    res.json({ success: true, message: 'Tenant deleted' });
+  } catch (error) {
+    console.error('Delete tenant error:', error);
+    res.status(500).json({ error: 'Failed to delete tenant' });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  PLATFORM ANALYTICS
+// ══════════════════════════════════════════════════════════════
+router.get('/analytics', verifySuperAdmin, async (req, res) => {
+  try {
+    // Overall platform stats
+    const tenantStats = await query(`
+      SELECT 
+        COUNT(*) as total_tenants,
+        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active,
+        SUM(CASE WHEN status = 'trial' THEN 1 ELSE 0 END) as trial,
+        SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspended
+      FROM tenants
+    `);
+
+    const userStats = await query(`
+      SELECT 
+        COUNT(*) as total_users,
+        SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) as active_users,
+        SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END) as admins,
+        SUM(CASE WHEN role = 'driver' THEN 1 ELSE 0 END) as drivers,
+        SUM(CASE WHEN role = 'dispatcher' THEN 1 ELSE 0 END) as dispatchers
+      FROM users
+    `);
+
+    const orderStats = await query(`
+      SELECT 
+        COUNT(*) as total_orders,
+        SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
+        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
+        SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled,
+        SUM(CASE WHEN status = 'in_transit' OR status = 'picked_up' THEN 1 ELSE 0 END) as in_progress,
+        COALESCE(SUM(total_amount), 0) as total_revenue,
+        COALESCE(AVG(total_amount), 0) as avg_order_value
+      FROM orders
+    `);
+
+    // Orders by month (last 6 months)
+    const ordersByMonth = await query(`
+      SELECT 
+        DATE_FORMAT(created_at, '%Y-%m') as month,
+        COUNT(*) as orders,
+        COALESCE(SUM(total_amount), 0) as revenue
+      FROM orders
+      WHERE created_at >= DATE_SUB(NOW(), INTERVAL 6 MONTH)
+      GROUP BY DATE_FORMAT(created_at, '%Y-%m')
+      ORDER BY month ASC
+    `);
+
+    // Top tenants by orders
+    const topTenants = await query(`
+      SELECT t.id, t.name, t.status, COUNT(o.id) as order_count,
+        COALESCE(SUM(o.total_amount), 0) as revenue,
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id AND is_active = 1) as users
+      FROM tenants t
+      LEFT JOIN orders o ON o.tenant_id = t.id
+      GROUP BY t.id
+      ORDER BY order_count DESC
+      LIMIT 10
+    `);
+
+    // Recent signups (last 30 days)
+    const recentSignups = await query(`
+      SELECT DATE(created_at) as date, COUNT(*) as count
+      FROM tenants
+      WHERE created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+      GROUP BY DATE(created_at)
+      ORDER BY date ASC
+    `);
+
+    // Active sessions (users who logged in last 24h)
+    const activeSessions = await query(`
+      SELECT COUNT(*) as count FROM users WHERE last_login_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
+    `);
+
+    res.json({
+      tenants: tenantStats[0] || {},
+      users: userStats[0] || {},
+      orders: orderStats[0] || {},
+      ordersByMonth: ordersByMonth || [],
+      topTenants: topTenants || [],
+      recentSignups: recentSignups || [],
+      activeSessions: activeSessions[0]?.count || 0
+    });
+  } catch (error) {
+    console.error('Analytics error:', error);
+    res.status(500).json({ error: 'Failed to fetch analytics' });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  PLATFORM SETTINGS
+// ══════════════════════════════════════════════════════════════
+router.get('/settings', verifySuperAdmin, async (req, res) => {
+  try {
+    // Check if platform_settings table exists, create if not
+    await execute(`
+      CREATE TABLE IF NOT EXISTS platform_settings (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        setting_key VARCHAR(100) NOT NULL UNIQUE,
+        setting_value TEXT,
+        category VARCHAR(50) DEFAULT 'general',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    const settings = await query('SELECT * FROM platform_settings ORDER BY category, setting_key');
+
+    // Return settings grouped by category, with defaults
+    const defaults = {
+      platform_name: 'Trasealla Solutions',
+      platform_email: 'info@trasealla.com',
+      support_email: 'support@trasealla.com',
+      default_currency: 'AED',
+      default_language: 'en',
+      max_tenants: '100',
+      trial_days: '14',
+      maintenance_mode: 'false',
+      allow_registration: 'true',
+      smtp_host: '',
+      smtp_port: '587',
+      smtp_user: '',
+      smtp_from: 'noreply@trasealla.com',
+    };
+
+    const result = { ...defaults };
+    for (const s of settings) {
+      result[s.setting_key] = s.setting_value;
+    }
+
+    res.json(result);
+  } catch (error) {
+    console.error('Get settings error:', error);
+    res.status(500).json({ error: 'Failed to fetch settings' });
+  }
+});
+
+router.put('/settings', verifySuperAdmin, async (req, res) => {
+  try {
+    const updates = req.body;
+
+    // Ensure table exists
+    await execute(`
+      CREATE TABLE IF NOT EXISTS platform_settings (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        setting_key VARCHAR(100) NOT NULL UNIQUE,
+        setting_value TEXT,
+        category VARCHAR(50) DEFAULT 'general',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    for (const [key, value] of Object.entries(updates)) {
+      await execute(
+        `INSERT INTO platform_settings (setting_key, setting_value) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+        [key, String(value)]
+      );
+    }
+
+    res.json({ success: true, message: 'Settings updated' });
+  } catch (error) {
+    console.error('Update settings error:', error);
+    res.status(500).json({ error: 'Failed to update settings' });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  PLATFORM USERS (Super Admin accounts)
+// ══════════════════════════════════════════════════════════════
+router.get('/platform-users', verifySuperAdmin, async (req, res) => {
+  try {
+    const users = await query(
+      'SELECT id, username, email, full_name, role, is_active, last_login, created_at FROM super_admins ORDER BY created_at DESC'
+    );
+    res.json(users || []);
+  } catch (error) {
+    console.error('Get platform users error:', error);
+    res.status(500).json({ error: 'Failed to fetch platform users' });
+  }
+});
+
+router.post('/platform-users', verifySuperAdmin, async (req, res) => {
+  try {
+    const { username, email, password, full_name, role = 'support' } = req.body;
+
+    if (!username || !email || !password) {
+      return res.status(400).json({ error: 'Username, email and password are required' });
+    }
+
+    const hash = await bcrypt.hash(password, 10);
+    const result = await execute(
+      'INSERT INTO super_admins (username, email, password, full_name, role, is_active) VALUES (?, ?, ?, ?, ?, TRUE)',
+      [username, email, hash, full_name || username, role]
+    );
+
+    res.status(201).json({ id: result.insertId, username, email, full_name, role });
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'Username or email already exists' });
+    }
+    console.error('Create platform user error:', error);
+    res.status(500).json({ error: 'Failed to create user' });
+  }
+});
+
+router.put('/platform-users/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const { full_name, email, role, is_active, password } = req.body;
+
+    if (password) {
+      const hash = await bcrypt.hash(password, 10);
+      await execute(
+        'UPDATE super_admins SET full_name = COALESCE(?, full_name), email = COALESCE(?, email), role = COALESCE(?, role), is_active = COALESCE(?, is_active), password = ? WHERE id = ?',
+        [full_name, email, role, is_active, hash, req.params.id]
+      );
+    } else {
+      await execute(
+        'UPDATE super_admins SET full_name = COALESCE(?, full_name), email = COALESCE(?, email), role = COALESCE(?, role), is_active = COALESCE(?, is_active) WHERE id = ?',
+        [full_name, email, role, is_active, req.params.id]
+      );
+    }
+
+    const updated = await query('SELECT id, username, email, full_name, role, is_active FROM super_admins WHERE id = ?', [req.params.id]);
+    res.json(updated[0]);
+  } catch (error) {
+    console.error('Update platform user error:', error);
+    res.status(500).json({ error: 'Failed to update user' });
+  }
+});
+
+router.delete('/platform-users/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    // Prevent self-deletion
+    if (parseInt(req.params.id) === req.superAdmin.id) {
+      return res.status(400).json({ error: 'Cannot delete your own account' });
+    }
+
+    await execute('DELETE FROM super_admins WHERE id = ?', [req.params.id]);
+    res.json({ success: true, message: 'User deleted' });
+  } catch (error) {
+    console.error('Delete platform user error:', error);
+    res.status(500).json({ error: 'Failed to delete user' });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  ACTIVITY LOG
+// ══════════════════════════════════════════════════════════════
+router.get('/activity-log', verifySuperAdmin, async (req, res) => {
+  try {
+    const { page = 1, limit = 50 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    // Try fetching from audit_logs if it exists
+    let logs = [];
+    try {
+      logs = await query(
+        `SELECT al.*, u.full_name as user_name, t.name as tenant_name
+         FROM audit_logs al
+         LEFT JOIN users u ON al.user_id = u.id
+         LEFT JOIN tenants t ON al.tenant_id = t.id
+         ORDER BY al.created_at DESC
+         LIMIT ? OFFSET ?`,
+        [parseInt(limit), offset]
+      );
+    } catch (e) {
+      // audit_logs table may not exist, return empty
+    }
+
+    res.json(logs || []);
+  } catch (error) {
+    console.error('Activity log error:', error);
+    res.status(500).json({ error: 'Failed to fetch activity log' });
   }
 });
 

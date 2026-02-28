@@ -82,6 +82,19 @@ router.post('/users', async (req, res) => {
     if (!full_name || !username || !email || !password) {
       return res.status(400).json({ success: false, message: 'Name, username, email and password required' });
     }
+
+    // ── Max Users Restriction ──────────────────────────────────
+    const [sub] = await query('SELECT max_users FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1', [req.tenantId]);
+    const maxUsers = sub?.max_users || 10;
+    const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ?', [req.tenantId]);
+    const currentUsers = countRow?.cnt || 0;
+    if (currentUsers >= maxUsers) {
+      return res.status(403).json({
+        success: false,
+        message: `User limit reached. Your plan allows a maximum of ${maxUsers} users. Current: ${currentUsers}. Please contact your administrator to upgrade.`
+      });
+    }
+
     const hashed = await bcrypt.default.hash(password, 12);
     // Resolve role_id if provided, otherwise look up by slug
     let resolvedRoleId = role_id || null;

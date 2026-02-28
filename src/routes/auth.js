@@ -71,6 +71,23 @@ router.post('/login', async (req, res) => {
       }
     }
 
+    // Apply tenant-level module restrictions from settings.allowed_modules
+    const [tenantRow] = await query('SELECT settings FROM tenants WHERE id = ?', [user.tenant_id]);
+    if (tenantRow) {
+      let tenantSettings = tenantRow.settings || {};
+      if (typeof tenantSettings === 'string') try { tenantSettings = JSON.parse(tenantSettings); } catch { tenantSettings = {}; }
+      if (Array.isArray(tenantSettings.allowed_modules) && tenantSettings.allowed_modules.length > 0) {
+        const tenantModules = tenantSettings.allowed_modules;
+        if (Array.isArray(permitted_modules)) {
+          // Intersect role modules with tenant modules
+          permitted_modules = permitted_modules.filter(m => tenantModules.includes(m));
+        } else {
+          // Admin/owner with unrestricted role → restrict to tenant modules
+          permitted_modules = tenantModules;
+        }
+      }
+    }
+
     res.cookie('auth_token', token, {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
@@ -136,6 +153,21 @@ router.get('/session', authMiddleware, async (req, res) => {
     // Admin/owner gets all modules by default
     if (user.is_owner && (!permitted_modules || permitted_modules.length === 0)) {
       permitted_modules = null; // null = unrestricted
+    }
+
+    // Apply tenant-level module restrictions from settings.allowed_modules
+    const tenantData = await query('SELECT settings FROM tenants WHERE id = ?', [user.tenant_id]);
+    if (tenantData && tenantData[0]) {
+      let tenantSettings = tenantData[0].settings || {};
+      if (typeof tenantSettings === 'string') try { tenantSettings = JSON.parse(tenantSettings); } catch { tenantSettings = {}; }
+      if (Array.isArray(tenantSettings.allowed_modules) && tenantSettings.allowed_modules.length > 0) {
+        const tenantModules = tenantSettings.allowed_modules;
+        if (Array.isArray(permitted_modules)) {
+          permitted_modules = permitted_modules.filter(m => tenantModules.includes(m));
+        } else {
+          permitted_modules = tenantModules;
+        }
+      }
     }
 
     // Build nested tenant object for frontend caching
