@@ -4,7 +4,7 @@
  * 
  * Credentials created:
  *  - Delivery login  (/login):             admin / Admin@123
- *  - Super admin     (/super-admin/login): superadmin / Super@123
+ *  - Super admin     (/super-admin/login): info@trasealla.com / ALPHa251611@
  */
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
@@ -57,7 +57,7 @@ try {
 
   // 5. Hash passwords
   const adminHash = await bcrypt.hash('Admin@123', 10);
-  const superHash = await bcrypt.hash('Super@123', 10);
+  const superHash = await bcrypt.hash('ALPHa251611@', 10);
 
   // 6. Insert admin user
   await conn.execute(`
@@ -69,9 +69,9 @@ try {
   // 7. Insert super admin
   await conn.execute(`
     INSERT IGNORE INTO super_admins (username, email, password, full_name, role, is_active)
-    VALUES ('superadmin', 'superadmin@trasealla.com', ?, 'Super Admin', 'super_admin', TRUE)
+    VALUES ('superadmin', 'info@trasealla.com', ?, 'Super Admin', 'super_admin', TRUE)
   `, [superHash]);
-  console.log('✓ Super admin ready → username: superadmin / password: Super@123');
+  console.log('✓ Super admin ready → email: info@trasealla.com / password: ALPHa251611@');
 
   // 8. Print final state
   const [users] = await conn.execute('SELECT id, username, email, role FROM users');

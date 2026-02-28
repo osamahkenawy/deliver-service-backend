@@ -169,6 +169,15 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Recipient name, phone and address required' });
     }
 
+    // Coerce empty-string ENUM fields to their defaults (CSV/bulk-import often sends "")
+    const VALID_ORDER_TYPES = ['standard', 'express', 'same_day', 'scheduled', 'return'];
+    const VALID_CATEGORIES  = ['parcel', 'document', 'food', 'grocery', 'medicine', 'electronics', 'fragile', 'other'];
+    const VALID_PAY_METHODS = ['cod', 'prepaid', 'credit', 'wallet'];
+
+    const _order_type = (!order_type || !VALID_ORDER_TYPES.includes(order_type)) ? 'standard' : order_type;
+    const _category   = (!category   || !VALID_CATEGORIES.includes(category))    ? 'parcel'   : category;
+    const _payment_method = (!payment_method || !VALID_PAY_METHODS.includes(payment_method)) ? 'cod' : payment_method;
+
     // Coerce numeric fields — empty strings from forms must become numbers/null
     const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0   : parseFloat(cod_amount)   || 0;
     const _delivery_fee = delivery_fee === '' || delivery_fee == null ? 0   : parseFloat(delivery_fee) || 0;
@@ -213,12 +222,12 @@ router.post('/', async (req, res) => {
         commission_rate, commission_amount, vat_rate, vat_amount, platform_fee, net_payable,
         status, tracking_token, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      [req.tenantId, order_number, client_id || null, zone_id || null, order_type, category,
+      [req.tenantId, order_number, client_id || null, zone_id || null, _order_type, _category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, resolvedEmail || null, recipient_address, recipient_area || null, recipient_emirate,
        recipient_lat || null, recipient_lng || null, _weight_kg, dimensions || null,
        description || null, special_instructions || null, scheduled_at || null,
-       payment_method, _cod_amount, _delivery_fee, _discount, fin.totalAmount,
+       _payment_method, _cod_amount, _delivery_fee, _discount, fin.totalAmount,
        fin.commissionRate, fin.commissionAmount, fin.vatRate, fin.vatAmount, fin.platformFee, fin.netPayable,
        tracking_token, notes || null]
     );
@@ -250,8 +259,10 @@ router.post('/', async (req, res) => {
     console.error('[Orders] Create error:', err);
     // Return a more descriptive message for common DB errors
     let msg = 'Failed to create order';
-    if (err.code === 'ER_WARN_DATA_OUT_OF_RANGE' || err.code === 'WARN_DATA_TRUNCATED') {
+    if (err.code === 'ER_WARN_DATA_OUT_OF_RANGE') {
       msg = 'One or more numeric values are out of range. Please check weight, amounts, and coordinates.';
+    } else if (err.code === 'WARN_DATA_TRUNCATED') {
+      msg = 'Invalid value for one or more fields. Please check order type, category, and payment method.';
     } else if (err.code === 'ER_DUP_ENTRY') {
       msg = 'Duplicate order number generated. Please try again.';
     } else if (err.code === 'ER_NO_REFERENCED_ROW' || err.code === 'ER_NO_REFERENCED_ROW_2') {
@@ -506,6 +517,15 @@ router.put('/:id', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Recipient name, phone and address required' });
     }
 
+    // Validate ENUM fields (same whitelist as POST)
+    const VALID_ORDER_TYPES = ['standard', 'express', 'same_day', 'scheduled', 'return'];
+    const VALID_CATEGORIES  = ['parcel', 'document', 'food', 'grocery', 'medicine', 'electronics', 'fragile', 'other'];
+    const VALID_PAY_METHODS = ['cod', 'prepaid', 'credit', 'wallet'];
+
+    const _order_type = (!order_type || !VALID_ORDER_TYPES.includes(order_type)) ? 'standard' : order_type;
+    const _category   = (!category   || !VALID_CATEGORIES.includes(category))    ? 'parcel'   : category;
+    const _payment_method = (!payment_method || !VALID_PAY_METHODS.includes(payment_method)) ? 'cod' : payment_method;
+
     // Coerce numeric fields (same as POST)
     const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0    : parseFloat(cod_amount)   || 0;
     const _delivery_fee = delivery_fee === '' || delivery_fee == null ? 0    : parseFloat(delivery_fee) || 0;
@@ -542,11 +562,11 @@ router.put('/:id', async (req, res) => {
         commission_rate=?, commission_amount=?, vat_rate=?, vat_amount=?, platform_fee=?, net_payable=?,
         scheduled_at=?, notes=?
        WHERE id = ? AND tenant_id = ?`,
-      [zone_id || null, order_type || 'standard', category || 'parcel',
+      [zone_id || null, _order_type, _category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, recipient_email || null,
        recipient_address, recipient_area || null, recipient_emirate || 'Dubai', recipient_lat || null, recipient_lng || null,
-       _weight_kg, dimensions || null, description || null, special_instructions || null, payment_method || 'cod',
+       _weight_kg, dimensions || null, description || null, special_instructions || null, _payment_method,
        _cod_amount, _delivery_fee, _discount, fin.totalAmount,
        fin.commissionRate, fin.commissionAmount, fin.vatRate, fin.vatAmount, fin.platformFee, fin.netPayable,
        scheduled_at || null, notes || null, req.params.id, req.tenantId]
@@ -556,8 +576,10 @@ router.put('/:id', async (req, res) => {
   } catch (err) {
     console.error('[Orders] Update error:', err);
     let msg = 'Failed to update order';
-    if (err.code === 'ER_WARN_DATA_OUT_OF_RANGE' || err.code === 'WARN_DATA_TRUNCATED') {
+    if (err.code === 'ER_WARN_DATA_OUT_OF_RANGE') {
       msg = 'One or more numeric values are out of range.';
+    } else if (err.code === 'WARN_DATA_TRUNCATED') {
+      msg = 'Invalid value for one or more fields. Please check order type, category, and payment method.';
     }
     return res.status(500).json({ success: false, message: msg });
   }
