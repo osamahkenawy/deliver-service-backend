@@ -76,10 +76,23 @@ init_server() {
 
   # ── 3. MySQL database & user ────────────────────────────────
   log "Step 3: Setting up MySQL database..."
-  if mysql -u root -e "USE $DB_NAME" 2>/dev/null; then
+
+  # Detect how to connect as MySQL root (auth_socket on Ubuntu 24.04)
+  if sudo mysql -e "SELECT 1" &>/dev/null; then
+    MYSQL_ROOT="sudo mysql"
+  elif mysql -u root -e "SELECT 1" &>/dev/null; then
+    MYSQL_ROOT="mysql -u root"
+  else
+    echo -e "  ${YELLOW}Enter MySQL root password:${NC}"
+    read -s -p "  Root password: " MYSQL_ROOT_PASS
+    echo ""
+    MYSQL_ROOT="mysql -u root -p$MYSQL_ROOT_PASS"
+  fi
+
+  if $MYSQL_ROOT -e "USE $DB_NAME" 2>/dev/null; then
     warn "Database '$DB_NAME' already exists"
   else
-    mysql -u root <<EOSQL
+    $MYSQL_ROOT <<EOSQL
 CREATE DATABASE IF NOT EXISTS $DB_NAME
   CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 EOSQL
@@ -91,7 +104,7 @@ EOSQL
   read -s -p "  Password: " DB_PASS
   echo ""
 
-  mysql -u root <<EOSQL
+  $MYSQL_ROOT <<EOSQL
 CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';
 ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';
 GRANT ALL PRIVILEGES ON $DB_NAME.* TO '$DB_USER'@'localhost';
