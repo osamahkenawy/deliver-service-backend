@@ -1,11 +1,13 @@
+import 'dotenv/config';
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 
 const conn = await mysql.createConnection({
-  host: 'localhost',
-  user: 'root',
-  password: 'RootPassword123!',
-  database: 'trasealla_delivery',
+  host: process.env.DB_HOST || '127.0.0.1',
+  port: process.env.DB_PORT || 3306,
+  user: process.env.DB_USER || 'root',
+  password: process.env.DB_PASSWORD || 'RootPassword123!',
+  database: process.env.DB_NAME || 'trasealla_delivery',
 });
 
 const NEW_EMAIL = 'info@trasealla.com';

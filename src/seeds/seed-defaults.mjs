@@ -6,11 +6,12 @@
  *  - Delivery login  (/login):             admin / Admin@123
  *  - Super admin     (/super-admin/login): info@trasealla.com / ALPHa251611@
  */
+import 'dotenv/config';
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 
 const conn = await mysql.createConnection({
-  host: process.env.DB_HOST || 'localhost',
+  host: process.env.DB_HOST || '127.0.0.1',
   port: process.env.DB_PORT || 3306,
   user: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || 'RootPassword123!',
