@@ -112,6 +112,15 @@ FLUSH PRIVILEGES;
 EOSQL
   ok "MySQL user '$DB_USER' ready"
 
+  # Import the full database schema (creates plans, users, orders, drivers, etc.)
+  log "Importing database schema..."
+  if [ -f "$BACKEND_DIR/src/migrations/trasealla_delivery.sql" ]; then
+    $MYSQL_ROOT < "$BACKEND_DIR/src/migrations/trasealla_delivery.sql"
+    ok "Database schema imported"
+  else
+    warn "No migration SQL found — tables will be created by backend auto-init"
+  fi
+
   # ── 4. Backend setup ────────────────────────────────────────
   log "Step 4: Setting up backend..."
   cd "$BACKEND_DIR"
