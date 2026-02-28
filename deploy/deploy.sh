@@ -214,7 +214,7 @@ ENVEOF
   # ── 7. Build frontend ──────────────────────────────────────
   log "Step 7: Building frontend..."
   cd "$FRONTEND_DIR"
-  npm ci
+  npm ci --legacy-peer-deps
   npm run build
   ok "Frontend built and deployed"
 
@@ -352,7 +352,7 @@ update_deploy() {
   # 3. Frontend — build
   log "Step 3: Building frontend..."
   cd "$FRONTEND_DIR"
-  npm ci 2>&1 | tail -3
+  npm ci --legacy-peer-deps 2>&1 | tail -3
   npm run build
   ok "Frontend built"
 
