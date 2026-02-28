@@ -166,14 +166,8 @@ ENVEOF
     warn ".env already exists — not overwriting"
   fi
 
-  # ── 5. Seed super admin ────────────────────────────────────
-  log "Step 5: Seeding database (super admin + defaults)..."
-  cd "$BACKEND_DIR"
-  node src/seeds/seed-defaults.mjs
-  ok "Super Admin: info@trasealla.com / ALPHa251611@"
-
-  # ── 6. Start backend with PM2 ──────────────────────────────
-  log "Step 6: Starting backend with PM2..."
+  # ── 5. Start backend with PM2 (auto-creates all tables) ───
+  log "Step 5: Starting backend with PM2..."
   pm2 delete delivery-backend 2>/dev/null || true
   cd "$BACKEND_DIR"
   pm2 start src/index.js \
@@ -185,14 +179,28 @@ ENVEOF
     --time
   pm2 save
 
-  sleep 3
+  # Wait for backend to start and auto-create tables
+  log "Waiting for backend to initialize tables..."
+  sleep 5
   if curl -sf http://127.0.0.1:$BACKEND_PORT/api/health > /dev/null; then
     ok "Backend is running on port $BACKEND_PORT"
   else
-    fail "Backend failed to start!"
-    pm2 logs delivery-backend --lines 30 --nostream
-    exit 1
+    warn "Backend not ready yet, waiting 10 more seconds..."
+    sleep 10
+    if curl -sf http://127.0.0.1:$BACKEND_PORT/api/health > /dev/null; then
+      ok "Backend is running on port $BACKEND_PORT"
+    else
+      fail "Backend failed to start!"
+      pm2 logs delivery-backend --lines 30 --nostream
+      exit 1
+    fi
   fi
+
+  # ── 6. Seed super admin ────────────────────────────────────
+  log "Step 6: Seeding database (super admin + defaults)..."
+  cd "$BACKEND_DIR"
+  node src/seeds/seed-defaults.mjs
+  ok "Super Admin: info@trasealla.com / ALPHa251611@"
 
   # ── 7. Build frontend ──────────────────────────────────────
   log "Step 7: Building frontend..."
