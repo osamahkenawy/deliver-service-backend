@@ -9,19 +9,30 @@ router.use(authMiddleware);
 // GET /api/wallet — get wallet info + recent transactions
 router.get('/', async (req, res) => {
   try {
-    const [wallet] = await query('SELECT * FROM wallets WHERE tenant_id = ?', [req.tenantId]);
+    let [wallet] = await query('SELECT * FROM wallets WHERE tenant_id = ?', [req.tenantId]);
     if (!wallet) {
       await execute('INSERT INTO wallets (tenant_id) VALUES (?)', [req.tenantId]);
-      return res.json({ success: true, data: { balance: 0, cod_pending: 0, transactions: [] } });
+      return res.json({ success: true, data: { balance: 0, cod_pending: 0, held_balance: 0, total_credited: 0, total_debited: 0, transactions: [] } });
     }
+
+    // Compute aggregated totals from transactions
+    const [agg] = await query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN type IN ('topup','credit','cod_settled','release','prepaid_settled') THEN ABS(amount) ELSE 0 END), 0) AS total_credited,
+         COALESCE(SUM(CASE WHEN type IN ('debit','charge','withdrawal') THEN ABS(amount) ELSE 0 END), 0) AS total_debited
+       FROM wallet_transactions WHERE tenant_id = ?`,
+      [req.tenantId]
+    );
+
     const transactions = await query(
       `SELECT wt.*, o.order_number FROM wallet_transactions wt
        LEFT JOIN orders o ON wt.order_id = o.id
        WHERE wt.tenant_id = ? ORDER BY wt.created_at DESC LIMIT 50`,
       [req.tenantId]
     );
-    return res.json({ success: true, data: { ...wallet, transactions } });
+    return res.json({ success: true, data: { ...wallet, total_credited: agg.total_credited, total_debited: agg.total_debited, transactions } });
   } catch (err) {
+    console.error('Wallet fetch error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch wallet' });
   }
 });
@@ -102,7 +113,7 @@ router.post('/collect-cod', async (req, res) => {
       [wallet.id, req.tenantId, amount, wallet.balance, wallet.balance, order_id,
        `COD-${order.order_number}`, note || `COD collected for ${order.order_number}`, req.user.id]
     );
-    await execute("UPDATE orders SET cod_collected = ? WHERE id = ?", [amount, order_id]);
+    await execute("UPDATE orders SET cod_collected = ?, cod_collected_at = NOW() WHERE id = ?", [amount, order_id]);
 
     return res.json({ success: true, message: 'COD collected', data: { cod_pending: codPending } });
   } catch (err) {
@@ -148,7 +159,7 @@ router.get('/cod-orders', async (req, res) => {
   try {
     const orders = await query(
       `SELECT o.id, o.order_number, o.recipient_name, o.cod_amount, o.cod_collected,
-              o.created_at, o.delivery_fee,
+              o.created_at, o.delivery_fee, o.cod_collected_at,
               d.full_name as driver_name
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id

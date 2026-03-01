@@ -331,6 +331,12 @@ async function runMultiTenantMigrations() {
   // ── #79 held_balance on wallets ──
   try { await execute(`ALTER TABLE wallets ADD COLUMN held_balance DECIMAL(12,2) DEFAULT 0`); } catch (e) {}
 
+  // ── Wallet type ENUM → VARCHAR to support all transaction types ──
+  try { await execute(`ALTER TABLE wallet_transactions MODIFY COLUMN type VARCHAR(30) NOT NULL`); } catch (e) {}
+
+  // ── cod_collected_at on orders ──
+  try { await execute(`ALTER TABLE orders ADD COLUMN cod_collected_at TIMESTAMP NULL DEFAULT NULL`); } catch (e) {}
+
   // ── #84 Commission rules table ──
   try {
     await execute(`CREATE TABLE IF NOT EXISTS commission_rules (
