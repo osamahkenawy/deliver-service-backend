@@ -157,9 +157,11 @@ app.use('/api/super-admin', superAdminLimiter, superAdminEnhancedRoutes);
 
 // Serve uploaded files (public — before tenant middleware)
 app.use('/uploads', express.static(uploadsDir));
-// Also serve at /api/file/ so Nginx's /api/ proxy handles it (bypasses static asset regex)
-app.get('/api/file/*', (req, res) => {
-  const filePath = path.join(uploadsDir, req.params[0]);
+// Serve via /api/file?path=logos/xxx.png (query param avoids Nginx static asset regex match)
+app.get('/api/file', (req, res) => {
+  const reqPath = req.query.path;
+  if (!reqPath) return res.status(400).json({ success: false, message: 'path required' });
+  const filePath = path.join(uploadsDir, reqPath);
   const resolved = path.resolve(filePath);
   if (!resolved.startsWith(path.resolve(uploadsDir))) return res.status(403).end();
   res.sendFile(resolved, err => { if (err) res.status(404).end(); });
