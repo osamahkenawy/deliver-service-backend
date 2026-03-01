@@ -417,6 +417,23 @@ async function runMultiTenantMigrations() {
   // ── #109 Late fee config column on cod_settlements ──
   try { await execute(`ALTER TABLE cod_settlements ADD COLUMN late_penalty DECIMAL(12,2) DEFAULT 0`); } catch (e) {}
 
+  // ── Zones table: add missing columns for radius-based zones + pricing ──
+  try { await execute(`ALTER TABLE zones ADD COLUMN city VARCHAR(255) DEFAULT NULL AFTER emirate`); } catch (e) {}
+  try { await execute(`ALTER TABLE zones ADD COLUMN base_delivery_fee DECIMAL(10,2) DEFAULT 0 AFTER city`); } catch (e) {}
+  try { await execute(`ALTER TABLE zones ADD COLUMN extra_km_fee DECIMAL(10,2) DEFAULT 0 AFTER base_delivery_fee`); } catch (e) {}
+  try { await execute(`ALTER TABLE zones ADD COLUMN max_weight_kg DECIMAL(8,2) DEFAULT NULL AFTER extra_km_fee`); } catch (e) {}
+  try { await execute(`ALTER TABLE zones ADD COLUMN estimated_minutes INT DEFAULT NULL AFTER max_weight_kg`); } catch (e) {}
+  try { await execute(`ALTER TABLE zones ADD COLUMN radius DECIMAL(10,2) DEFAULT 5000 AFTER polygon`); } catch (e) {}
+  try { await execute(`ALTER TABLE zones ADD COLUMN center_lat DECIMAL(10,7) DEFAULT NULL AFTER radius`); } catch (e) {}
+  try { await execute(`ALTER TABLE zones ADD COLUMN center_lng DECIMAL(10,7) DEFAULT NULL AFTER center_lat`); } catch (e) {}
+
+  // ── Orders table: add missing columns used by routes but not in original CREATE TABLE ──
+  try { await execute(`ALTER TABLE orders ADD COLUMN recipient_email VARCHAR(255) DEFAULT NULL AFTER recipient_phone`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN in_transit_at TIMESTAMP NULL AFTER failed_at`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN returned_at TIMESTAMP NULL AFTER in_transit_at`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN cancelled_at TIMESTAMP NULL AFTER returned_at`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN cod_collected DECIMAL(10,2) DEFAULT 0 AFTER cod_amount`); } catch (e) {}
+
   console.log('Migrations completed');
 }
 

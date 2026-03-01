@@ -162,8 +162,17 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
     const tenants = await query(sql, params);
     const countResult = await query('SELECT COUNT(*) as total FROM tenants');
 
+    // Parse settings JSON and expose allowed_modules at top level
+    const tenantsWithModules = (tenants || []).map(t => {
+      let settings = t.settings || {};
+      if (typeof settings === 'string') {
+        try { settings = JSON.parse(settings); } catch (e) { settings = {}; }
+      }
+      return { ...t, allowed_modules: settings.allowed_modules || null, settings };
+    });
+
     res.json({
-      tenants: tenants || [],
+      tenants: tenantsWithModules,
       pagination: {
         page: pg,
         limit: lim,
@@ -201,8 +210,14 @@ router.get('/tenants/:id', verifySuperAdmin, async (req, res) => {
       [req.params.id]
     );
 
+    // Parse settings JSON and expose allowed_modules at top level
+    let tSettings = tenants[0].settings || {};
+    if (typeof tSettings === 'string') {
+      try { tSettings = JSON.parse(tSettings); } catch (e) { tSettings = {}; }
+    }
+
     res.json({
-      tenant: { ...tenants[0], max_users: subscription?.[0]?.max_users || 10, plan: subscription?.[0]?.plan || 'trial' },
+      tenant: { ...tenants[0], allowed_modules: tSettings.allowed_modules || null, settings: tSettings, max_users: subscription?.[0]?.max_users || 10, plan: subscription?.[0]?.plan || 'trial' },
       users: users || [],
       subscription: subscription?.[0] || null
     });

@@ -35,6 +35,7 @@ import { sanitizeBody } from './lib/sanitize.js';
 import authRoutes from './routes/auth.js';
 import tenantsRoutes from './routes/tenants.js';
 import superAdminRoutes from './routes/super-admin.js';
+import superAdminEnhancedRoutes from './routes/super-admin-enhanced.js';
 import driversRoutes from './routes/drivers.js';
 import clientsRoutes from './routes/clients.js';
 import ordersRoutes from './routes/orders.js';
@@ -137,7 +138,16 @@ const authLimiter = rateLimit({
 app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/tenants', tenantsRoutes);
 app.use('/api/tracking', trackingRoutes);
-app.use('/api/super-admin', rateLimit({ windowMs: 15 * 60 * 1000, max: 200, standardHeaders: true, legacyHeaders: false, message: { success: false, error: 'Too many requests. Please wait a few minutes and try again.' } }), superAdminRoutes);
+
+const superAdminLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 1000,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many requests. Please wait a few minutes and try again.' }
+});
+app.use('/api/super-admin', superAdminLimiter, superAdminRoutes);
+app.use('/api/super-admin', superAdminLimiter, superAdminEnhancedRoutes);
 
 // Serve uploaded files (public — before tenant middleware)
 app.use('/uploads', express.static('uploads'));
