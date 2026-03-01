@@ -156,9 +156,14 @@ app.use('/api/super-admin', superAdminLimiter, superAdminRoutes);
 app.use('/api/super-admin', superAdminLimiter, superAdminEnhancedRoutes);
 
 // Serve uploaded files (public — before tenant middleware)
-// Served at both /uploads and /api/uploads-static so Nginx proxy rules work correctly
 app.use('/uploads', express.static(uploadsDir));
-app.use('/api/uploads-static', express.static(uploadsDir));
+// Also serve at /api/file/ so Nginx's /api/ proxy handles it (bypasses static asset regex)
+app.get('/api/file/*', (req, res) => {
+  const filePath = path.join(uploadsDir, req.params[0]);
+  const resolved = path.resolve(filePath);
+  if (!resolved.startsWith(path.resolve(uploadsDir))) return res.status(403).end();
+  res.sendFile(resolved, err => { if (err) res.status(404).end(); });
+});
 
 // ── Tenant-scoped routes ──────────────────────────────────────
 app.use(tenantMiddleware);
