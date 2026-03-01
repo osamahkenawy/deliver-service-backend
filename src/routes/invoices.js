@@ -295,7 +295,8 @@ async function generateInvoicePDF(res, { invoice, tenant, client, items, order, 
   const qrY = Math.max(totY + 50, footY + 80);
   try {
     const publicToken = generatePublicToken(tenantId, invoice.id);
-    const baseUrl = process.env.BACKEND_URL || process.env.BASE_URL || `http://localhost:${process.env.PORT || 4001}`;
+    const baseUrl = process.env.BACKEND_URL || process.env.BASE_URL
+      || (process.env.NODE_ENV === 'production' ? 'https://delivery.trasealla.com' : `http://localhost:${process.env.PORT || 4001}`);
     const publicUrl = `${baseUrl}/api/invoices/public/${publicToken}/pdf`;
 
     const qrDataUrl = await QRCode.toDataURL(publicUrl, {
