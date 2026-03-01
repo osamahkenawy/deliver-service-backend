@@ -145,7 +145,11 @@ async function logNotification({
 
 // ─── Helper: build tracking URL ───────────────────────────────
 function trackingUrl(token) {
-  const base = config.frontendUrl || 'http://localhost:5173';
+  let base = config.frontendUrl || 'http://localhost:5173';
+  // Production safety fallback — never send localhost links in prod emails
+  if (process.env.NODE_ENV === 'production' && base.includes('localhost')) {
+    base = 'https://delivery.trasealla.com';
+  }
   return `${base}/track/${token}`;
 }
 

@@ -86,10 +86,38 @@ async function getFromName(tenantId) {
 }
 
 /**
+ * Get the public base URL for constructing absolute links.
+ * In production uses FRONTEND_URL; locally falls back to localhost.
+ */
+function getBaseUrl() {
+  if (config.frontendUrl && config.frontendUrl !== 'http://localhost:5173') return config.frontendUrl;
+  if (process.env.NODE_ENV === 'production') return 'https://delivery.trasealla.com';
+  return config.frontendUrl || 'http://localhost:5173';
+}
+
+/**
+ * Convert a stored logo path (e.g. /uploads/logos/xxx.png) to an
+ * absolute URL that works inside email clients.
+ */
+function absoluteLogoUrl(rawUrl) {
+  if (!rawUrl) return null;
+  // Already absolute
+  if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) return rawUrl;
+  const base = getBaseUrl();
+  // /uploads/logos/xxx.png  →  /api/file?path=logos/xxx.png
+  if (rawUrl.startsWith('/uploads/')) {
+    const relPath = rawUrl.replace(/^\/uploads\//, '');
+    return `${base}/api/file?path=${encodeURIComponent(relPath)}`;
+  }
+  // Any other relative path — just prepend base
+  return `${base}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+}
+
+/**
  * Get tenant branding (name + logo URL).
  */
 async function getTenantBranding(tenantId) {
-  const systemLogoUrl = `${config.frontendUrl}/assets/images/logos/trasealla_logo_logistics_without_bg.png`;
+  const systemLogoUrl = `${getBaseUrl()}/assets/images/logos/trasealla_logo_logistics_without_bg.png`;
   if (tenantId) {
     try {
       const rows = await query('SELECT name, logo_url, settings FROM tenants WHERE id = ?', [tenantId]);
@@ -101,7 +129,7 @@ async function getTenantBranding(tenantId) {
             : {};
         } catch (e) { /* ignore */ }
         const name = settings.company_name || rows[0].name || 'Trasealla Solutions';
-        const logoUrl = rows[0].logo_url || systemLogoUrl;
+        const logoUrl = absoluteLogoUrl(rows[0].logo_url) || systemLogoUrl;
         return { name, logoUrl, isSystem: false };
       }
     } catch (e) { /* ignore */ }
