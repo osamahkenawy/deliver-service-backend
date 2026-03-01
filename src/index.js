@@ -150,7 +150,9 @@ app.use('/api/super-admin', superAdminLimiter, superAdminRoutes);
 app.use('/api/super-admin', superAdminLimiter, superAdminEnhancedRoutes);
 
 // Serve uploaded files (public — before tenant middleware)
+// Served at both /uploads and /api/uploads so Nginx proxy rules work correctly
 app.use('/uploads', express.static('uploads'));
+app.use('/api/uploads-static', express.static('uploads'));
 
 // ── Tenant-scoped routes ──────────────────────────────────────
 app.use(tenantMiddleware);

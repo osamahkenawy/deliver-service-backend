@@ -13,18 +13,21 @@ CREATE TABLE IF NOT EXISTS plans (
   id INT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(100) NOT NULL,
   slug VARCHAR(100) NOT NULL UNIQUE,
+  description VARCHAR(500) DEFAULT NULL,
   max_drivers INT DEFAULT 10,
+  max_users INT DEFAULT 5,
   max_orders_per_month INT DEFAULT 1000,
   price_aed DECIMAL(10,2) DEFAULT 0.00,
+  setup_fee_aed DECIMAL(10,2) DEFAULT 15000.00,
   features JSON,
   is_active BOOLEAN DEFAULT TRUE,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-INSERT INTO plans (name, slug, max_drivers, max_orders_per_month, price_aed, features) VALUES
-('Starter', 'starter', 5, 500, 299.00, '["basic_tracking","email_support"]'),
-('Growth', 'growth', 20, 3000, 899.00, '["basic_tracking","live_map","whatsapp_notifications","email_support"]'),
-('Enterprise', 'enterprise', 999, 999999, 0.00, '["all_features","dedicated_support","custom_integration","api_access"]');
+INSERT INTO plans (name, slug, description, max_drivers, max_users, max_orders_per_month, price_aed, setup_fee_aed, features) VALUES
+('Starter', 'starter', 'Perfect for small companies getting started', 10, 5, 1000, 750.00, 15000.00, '["Dedicated Company Portal","Basic Dashboard","General Reporting","Barcode / QR Management","Basic Map Integration","Up to 5 Users","Standard Support (Business Hours)","Hosting & Maintenance"]'),
+('Pro', 'professional', 'For growing companies needing more control', 50, 15, 5000, 1350.00, 15000.00, '["Everything in Starter","Up to 15 Users","Advanced Reporting & Analytics","Admin Permissions & Controls","Export Reports (Excel / PDF)","Smart Notifications & Alerts","Priority Support","Enhanced Operations Management"]'),
+('Enterprise', 'enterprise', 'For large companies requiring full control', 999, 999, 999999, 2500.00, 15000.00, '["Everything in Pro","Mobile App for Drivers","Live Tracking","Task Management for Drivers","API Integration","Full Branding Customization","Dedicated Account Manager","SLA Priority Support"]');
 
 -- ============================================================
 -- 2. TENANTS (businesses using the platform)
