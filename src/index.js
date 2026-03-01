@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
@@ -7,6 +9,10 @@ import rateLimit from 'express-rate-limit';
 import { config } from './config.js';
 import { initDatabase, execute } from './lib/database.js';
 import { startScheduledReports } from './lib/scheduled-reports.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uploadsDir = path.join(__dirname, '..', 'uploads');
 
 // Add DB performance indexes at startup (safe — uses IF NOT EXISTS logic)
 async function addPerformanceIndexes() {
@@ -150,9 +156,9 @@ app.use('/api/super-admin', superAdminLimiter, superAdminRoutes);
 app.use('/api/super-admin', superAdminLimiter, superAdminEnhancedRoutes);
 
 // Serve uploaded files (public — before tenant middleware)
-// Served at both /uploads and /api/uploads so Nginx proxy rules work correctly
-app.use('/uploads', express.static('uploads'));
-app.use('/api/uploads-static', express.static('uploads'));
+// Served at both /uploads and /api/uploads-static so Nginx proxy rules work correctly
+app.use('/uploads', express.static(uploadsDir));
+app.use('/api/uploads-static', express.static(uploadsDir));
 
 // ── Tenant-scoped routes ──────────────────────────────────────
 app.use(tenantMiddleware);
