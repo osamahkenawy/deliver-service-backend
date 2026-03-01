@@ -178,12 +178,22 @@ router.get('/', authMiddleware, async (req, res) => {
     const calcDelta = (curr, prev) => prev > 0 ? Math.round(((curr - prev) / prev) * 100) : (curr > 0 ? 100 : 0);
 
     // Map orders_chart → daily_chart with `orders` field name frontend expects
-    const dailyChart = ordersChart.map(row => ({
-      date: row.date,
-      orders: row.total || 0,
-      delivered: row.delivered || 0,
-      failed: row.failed || 0,
-    }));
+    // Fill all 7 days so the chart always shows a complete week
+    const dailyChart = Array.from({ length: 7 }, (_, i) => {
+      const d = new Date();
+      d.setDate(d.getDate() - (6 - i));          // -6 … 0
+      const iso = d.toISOString().slice(0, 10);   // YYYY-MM-DD
+      const row = ordersChart.find(r => {
+        const rd = r.date instanceof Date ? r.date.toISOString().slice(0, 10) : String(r.date).slice(0, 10);
+        return rd === iso;
+      });
+      return {
+        date: iso,
+        orders: row ? (row.total || 0) : 0,
+        delivered: row ? (row.delivered || 0) : 0,
+        failed: row ? (row.failed || 0) : 0,
+      };
+    });
 
     return res.json({
       success: true,
