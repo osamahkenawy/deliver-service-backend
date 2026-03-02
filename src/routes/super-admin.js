@@ -334,6 +334,34 @@ router.post('/tenants/:id/modules', verifySuperAdmin, async (req, res) => {
 
     await execute('UPDATE tenants SET settings = ? WHERE id = ?', [JSON.stringify(currentSettings), tenantId]);
 
+    // Also sync modules into the tenant's roles so sidebar visibility matches
+    // Admin role gets all assigned modules; dispatcher gets non-config modules;
+    // driver role gets driver-specific modules only.
+    const DRIVER_MODULES = ['driver-dashboard', 'my-deliveries', 'driver-scan', 'barcode'];
+    const CONFIG_MODULES = ['zones', 'pricing', 'notifications', 'settings', 'integrations'];
+
+    const adminModules  = modules; // admin sees everything enabled
+    const driverModules = modules.filter(m => DRIVER_MODULES.includes(m));
+    const dispatchModules = modules.filter(m => !CONFIG_MODULES.includes(m) && !DRIVER_MODULES.includes(m) || m === 'barcode');
+
+    // Update existing roles (don't fail if roles don't exist yet)
+    try {
+      await execute(
+        'UPDATE roles SET modules = ? WHERE tenant_id = ? AND slug = ?',
+        [JSON.stringify(adminModules), tenantId, 'admin']
+      );
+      await execute(
+        'UPDATE roles SET modules = ? WHERE tenant_id = ? AND slug = ?',
+        [JSON.stringify(dispatchModules), tenantId, 'dispatcher']
+      );
+      await execute(
+        'UPDATE roles SET modules = ? WHERE tenant_id = ? AND slug = ?',
+        [JSON.stringify(driverModules), tenantId, 'driver']
+      );
+    } catch (roleErr) {
+      console.warn('[SuperAdmin] Role module sync warning:', roleErr.message);
+    }
+
     res.json({ success: true, message: 'Modules updated' });
   } catch (error) {
     console.error('Set modules error:', error);
@@ -363,6 +391,10 @@ router.get('/modules', verifySuperAdmin, (req, res) => {
     { id: 'notifications',       name: 'Notifications',       nameAr: 'الإشعارات',          category: 'Communication' },
     { id: 'settings',            name: 'Settings',            nameAr: 'الإعدادات',          category: 'Configuration' },
     { id: 'integrations',        name: 'API Keys',            nameAr: 'مفاتيح API',         category: 'Configuration' },
+    { id: 'barcode',             name: 'Barcodes',            nameAr: 'الباركود',           category: 'Operations' },
+    { id: 'driver-scan',         name: 'Driver Scan',         nameAr: 'مسح السائق',         category: 'Operations' },
+    { id: 'driver-dashboard',    name: 'Driver Dashboard',    nameAr: 'لوحة تحكم السائق',   category: 'Operations' },
+    { id: 'my-deliveries',       name: 'My Deliveries',       nameAr: 'توصيلاتي',           category: 'Operations' },
   ];
 
   res.json(modules);
@@ -835,6 +867,139 @@ router.get('/activity-log', verifySuperAdmin, async (req, res) => {
   } catch (error) {
     console.error('Activity log error:', error);
     res.status(500).json({ error: 'Failed to fetch activity log' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════
+// SUPER ADMIN — BARCODE / PRE-GENERATED TOKEN MANAGEMENT
+// ═══════════════════════════════════════════════════════════
+
+// GET /api/super-admin/barcodes/overview — aggregated stats across all tenants
+router.get('/barcodes/overview', verifySuperAdmin, async (req, res) => {
+  try {
+    const rows = await query(
+      `SELECT
+         t.id as tenant_id, t.name as tenant_name, t.slug,
+         COUNT(pt.id) as total_tokens,
+         SUM(pt.is_used = 0 AND (pt.expires_at IS NULL OR pt.expires_at > NOW())) as available,
+         SUM(pt.is_used = 1) as used,
+         SUM(pt.is_used = 0 AND pt.expires_at IS NOT NULL AND pt.expires_at <= NOW()) as expired
+       FROM tenants t
+       LEFT JOIN pregenerated_tokens pt ON t.id = pt.tenant_id
+       GROUP BY t.id
+       ORDER BY total_tokens DESC`
+    );
+    const totals = rows.reduce((acc, r) => ({
+      total: acc.total + (Number(r.total_tokens) || 0),
+      available: acc.available + (Number(r.available) || 0),
+      used: acc.used + (Number(r.used) || 0),
+      expired: acc.expired + (Number(r.expired) || 0),
+    }), { total: 0, available: 0, used: 0, expired: 0 });
+    res.json({ success: true, data: { tenants: rows, totals } });
+  } catch (err) {
+    console.error('[SuperAdmin] Barcodes overview error:', err);
+    res.status(500).json({ success: false, error: 'Failed to fetch barcode overview' });
+  }
+});
+
+// GET /api/super-admin/barcodes/tenant/:tenantId — list tokens for a specific tenant
+router.get('/barcodes/tenant/:tenantId', verifySuperAdmin, async (req, res) => {
+  try {
+    const { tenantId } = req.params;
+    const { used, batch_name, page = 1, limit = 100 } = req.query;
+    const pg  = Math.max(1, parseInt(page) || 1);
+    const lim = Math.min(Math.max(1, parseInt(limit) || 100), 500);
+    const offset = (pg - 1) * lim;
+
+    let where = 'WHERE pt.tenant_id = ?';
+    const params = [tenantId];
+
+    if (used === 'false' || used === '0') {
+      where += ' AND pt.is_used = 0 AND (pt.expires_at IS NULL OR pt.expires_at > NOW())';
+    } else if (used === 'true' || used === '1') {
+      where += ' AND pt.is_used = 1';
+    }
+    if (batch_name) {
+      where += ' AND pt.batch_name = ?';
+      params.push(batch_name);
+    }
+
+    const [{ total }] = await query(
+      `SELECT COUNT(*) as total FROM pregenerated_tokens pt ${where}`, params
+    );
+    const tokens = await query(
+      `SELECT pt.*,
+              o.order_number, o.recipient_name, o.status as order_status,
+              DATEDIFF(pt.expires_at, NOW()) as days_remaining
+       FROM pregenerated_tokens pt
+       LEFT JOIN orders o ON pt.order_id = o.id
+       ${where} ORDER BY pt.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
+      params
+    );
+
+    // also fetch tenant name
+    const [tenant] = await query('SELECT name FROM tenants WHERE id = ?', [tenantId]);
+
+    res.json({ success: true, data: tokens, tenant_name: tenant?.name || 'Unknown', pagination: { total, page: pg, limit: lim } });
+  } catch (err) {
+    console.error('[SuperAdmin] Tenant barcodes error:', err);
+    res.status(500).json({ success: false, error: 'Failed to fetch tenant barcodes' });
+  }
+});
+
+// POST /api/super-admin/barcodes/tenant/:tenantId/generate — generate tokens for a tenant
+router.post('/barcodes/tenant/:tenantId/generate', verifySuperAdmin, async (req, res) => {
+  try {
+    const { tenantId } = req.params;
+    const { count = 10, batch_name = '' } = req.body;
+    const n = Math.min(Math.max(1, parseInt(count) || 10), 200);
+
+    // Verify tenant exists
+    const [tenant] = await query('SELECT id, name FROM tenants WHERE id = ?', [tenantId]);
+    if (!tenant) return res.status(404).json({ success: false, error: 'Tenant not found' });
+
+    const { default: crypto } = await import('crypto');
+    const genToken = () => 'TRS-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+    const tokens = [];
+    for (let i = 0; i < n; i++) {
+      let token, inserted = false, attempts = 0;
+      while (!inserted && attempts < 5) {
+        token = genToken();
+        try {
+          const result = await execute(
+            `INSERT INTO pregenerated_tokens (tenant_id, tracking_token, barcode_value, batch_name, expires_at)
+             VALUES (?, ?, ?, ?, ?)`,
+            [tenantId, token, token, batch_name || null, expiresAt]
+          );
+          tokens.push({ id: result.insertId, tracking_token: token, barcode_value: token });
+          inserted = true;
+        } catch (e) {
+          if (e.code === 'ER_DUP_ENTRY') { attempts++; continue; }
+          throw e;
+        }
+      }
+    }
+
+    res.json({ success: true, message: `Generated ${tokens.length} tokens for ${tenant.name}`, data: tokens });
+  } catch (err) {
+    console.error('[SuperAdmin] Generate barcodes error:', err);
+    res.status(500).json({ success: false, error: 'Failed to generate tokens' });
+  }
+});
+
+// DELETE /api/super-admin/barcodes/:id — delete unused token
+router.delete('/barcodes/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const [token] = await query('SELECT id, is_used FROM pregenerated_tokens WHERE id = ?', [req.params.id]);
+    if (!token) return res.status(404).json({ success: false, error: 'Token not found' });
+    if (token.is_used) return res.status(400).json({ success: false, error: 'Cannot delete used token' });
+    await execute('DELETE FROM pregenerated_tokens WHERE id = ?', [req.params.id]);
+    res.json({ success: true, message: 'Token deleted' });
+  } catch (err) {
+    console.error('[SuperAdmin] Delete barcode error:', err);
+    res.status(500).json({ success: false, error: 'Failed to delete token' });
   }
 });
 

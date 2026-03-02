@@ -115,6 +115,173 @@ router.get('/', async (req, res) => {
   }
 });
 
+/* ══════════════════════════════════════════════════════════════
+   MODULE A — Pre-Order Barcode Pre-Printing
+   ══════════════════════════════════════════════════════════════ */
+
+// Helper — generate unique tracking token (same TRS-XXXXXXXX format)
+function genTrackingToken() {
+  return 'TRS-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+}
+
+// POST /api/orders/pre-generate — create N blank tracking tokens without an order
+router.post('/pre-generate', async (req, res) => {
+  try {
+    const count = Math.min(Math.max(parseInt(req.body.count) || 1, 1), 200);
+    const batch_name = req.body.batch_name || null;
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 30); // tokens expire in 30 days
+    const expiresStr = expiresAt.toISOString().slice(0, 19).replace('T', ' ');
+
+    const tokens = [];
+    for (let i = 0; i < count; i++) {
+      // Generate unique token — retry on collision
+      let token, attempts = 0;
+      while (attempts < 5) {
+        token = genTrackingToken();
+        const [exists] = await query(
+          'SELECT id FROM pregenerated_tokens WHERE tracking_token = ? UNION SELECT id FROM orders WHERE tracking_token = ?',
+          [token, token]
+        );
+        if (!exists) break;
+        attempts++;
+      }
+      if (attempts >= 5) {
+        return res.status(500).json({ success: false, message: 'Failed to generate unique tokens. Please try again.' });
+      }
+
+      const result = await execute(
+        `INSERT INTO pregenerated_tokens (tenant_id, tracking_token, barcode_value, batch_name, expires_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        [req.tenantId, token, token, batch_name, expiresStr]
+      );
+
+      tokens.push({
+        id: result.insertId,
+        tracking_token: token,
+        barcode_value: token,
+        batch_name,
+        expires_at: expiresStr,
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: `Generated ${tokens.length} pre-printed barcode tokens`,
+      data: tokens,
+    });
+  } catch (err) {
+    console.error('[Orders] Pre-generate error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to pre-generate tokens' });
+  }
+});
+
+// GET /api/orders/pre-generated — list pre-generated tokens for this tenant
+router.get('/pre-generated', async (req, res) => {
+  try {
+    const { used, batch_name, page = 1, limit = 100 } = req.query;
+    const pg  = Math.max(1, parseInt(page) || 1);
+    const lim = Math.min(Math.max(1, parseInt(limit) || 100), 500);
+    const offset = (pg - 1) * lim;
+
+    let where = 'WHERE pt.tenant_id = ?';
+    const params = [req.tenantId];
+
+    if (used === 'false' || used === '0') {
+      where += ' AND pt.is_used = 0 AND (pt.expires_at IS NULL OR pt.expires_at > NOW())';
+    } else if (used === 'true' || used === '1') {
+      where += ' AND pt.is_used = 1';
+    }
+    if (batch_name) {
+      where += ' AND pt.batch_name = ?';
+      params.push(batch_name);
+    }
+
+    const [{ total }] = await query(
+      `SELECT COUNT(*) as total FROM pregenerated_tokens pt ${where}`,
+      params
+    );
+    const tokens = await query(
+      `SELECT pt.*,
+              o.order_number, o.recipient_name, o.status as order_status,
+              DATEDIFF(pt.expires_at, NOW()) as days_remaining
+       FROM pregenerated_tokens pt
+       LEFT JOIN orders o ON pt.order_id = o.id
+       ${where} ORDER BY pt.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
+      params
+    );
+
+    return res.json({ success: true, data: tokens, pagination: { total, page: pg, limit: lim } });
+  } catch (err) {
+    console.error('[Orders] Pre-generated list error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch pre-generated tokens' });
+  }
+});
+
+// GET /api/orders/pre-generated/stats — summary counts for pre-generated tokens
+router.get('/pre-generated/stats', async (req, res) => {
+  try {
+    const [counts] = await query(
+      `SELECT
+         COUNT(*) as total,
+         SUM(is_used = 0 AND (expires_at IS NULL OR expires_at > NOW())) as available,
+         SUM(is_used = 1) as used,
+         SUM(is_used = 0 AND expires_at IS NOT NULL AND expires_at <= NOW()) as expired
+       FROM pregenerated_tokens WHERE tenant_id = ?`,
+      [req.tenantId]
+    );
+    return res.json({ success: true, data: counts });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch stats' });
+  }
+});
+
+// DELETE /api/orders/pre-generated/:id — delete a single unused pre-generated token
+router.delete('/pre-generated/:id', async (req, res) => {
+  try {
+    const [token] = await query(
+      'SELECT id, is_used FROM pregenerated_tokens WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!token) return res.status(404).json({ success: false, message: 'Token not found' });
+    if (token.is_used) return res.status(400).json({ success: false, message: 'Cannot delete a token that has been linked to an order' });
+
+    await execute('DELETE FROM pregenerated_tokens WHERE id = ?', [req.params.id]);
+    return res.json({ success: true, message: 'Token deleted' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to delete token' });
+  }
+});
+
+// POST /api/orders/validate-pregenerated — check if a token is valid and available
+router.post('/validate-pregenerated', async (req, res) => {
+  try {
+    const { tracking_token } = req.body;
+    if (!tracking_token) return res.status(400).json({ success: false, message: 'tracking_token required' });
+
+    const [token] = await query(
+      `SELECT pt.*, o.order_number
+       FROM pregenerated_tokens pt
+       LEFT JOIN orders o ON pt.order_id = o.id
+       WHERE pt.tracking_token = ? AND pt.tenant_id = ?`,
+      [tracking_token.trim().toUpperCase(), req.tenantId]
+    );
+
+    if (!token) {
+      return res.json({ success: true, data: { valid: false, reason: 'not_found' } });
+    }
+    if (token.is_used) {
+      return res.json({ success: true, data: { valid: false, reason: 'already_used', order_number: token.order_number } });
+    }
+    if (token.expires_at && new Date(token.expires_at) <= new Date()) {
+      return res.json({ success: true, data: { valid: false, reason: 'expired' } });
+    }
+    return res.json({ success: true, data: { valid: true, token_id: token.id, tracking_token: token.tracking_token } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Validation failed' });
+  }
+});
+
 // GET /api/orders/:id
 router.get('/:id', async (req, res) => {
   try {
@@ -155,7 +322,8 @@ router.post('/', async (req, res) => {
       recipient_emirate = 'Dubai', recipient_lat, recipient_lng,
       weight_kg, dimensions, description, special_instructions, scheduled_at,
       payment_method = 'cod', cod_amount = 0, delivery_fee = 0,
-      discount = 0, items = [], notes
+      discount = 0, items = [], notes,
+      pregenerated_token // MODULE A — optional pre-printed barcode token
     } = req.body;
 
     // If no recipient_email provided but client has email, use that
@@ -211,7 +379,30 @@ router.post('/', async (req, res) => {
     });
 
     const order_number = genOrderNumber();
-    const tracking_token = crypto.randomBytes(6).toString('hex').toUpperCase();
+
+    // ── MODULE A: Use pre-generated token if provided, else generate new one ──
+    let tracking_token;
+    let pregeneratedTokenId = null;
+    if (pregenerated_token) {
+      const tokenVal = pregenerated_token.trim().toUpperCase();
+      const [pt] = await query(
+        'SELECT id, tracking_token, is_used, expires_at FROM pregenerated_tokens WHERE tracking_token = ? AND tenant_id = ?',
+        [tokenVal, req.tenantId]
+      );
+      if (!pt) {
+        return res.status(400).json({ success: false, message: 'Pre-generated token not found' });
+      }
+      if (pt.is_used) {
+        return res.status(400).json({ success: false, message: 'This barcode token is already linked to an order' });
+      }
+      if (pt.expires_at && new Date(pt.expires_at) <= new Date()) {
+        return res.status(400).json({ success: false, message: 'This barcode token has expired' });
+      }
+      tracking_token = pt.tracking_token;
+      pregeneratedTokenId = pt.id;
+    } else {
+      tracking_token = crypto.randomBytes(6).toString('hex').toUpperCase();
+    }
 
     const result = await execute(
       `INSERT INTO orders (tenant_id, order_number, client_id, zone_id, order_type, category,
@@ -220,8 +411,8 @@ router.post('/', async (req, res) => {
         recipient_lat, recipient_lng, weight_kg, dimensions, description, special_instructions,
         scheduled_at, payment_method, cod_amount, delivery_fee, discount, total_amount,
         commission_rate, commission_amount, vat_rate, vat_amount, platform_fee, net_payable,
-        status, tracking_token, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        status, tracking_token, pregenerated_token_id, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
       [req.tenantId, order_number, client_id || null, zone_id || null, _order_type, _category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, resolvedEmail || null, recipient_address, recipient_area || null, recipient_emirate,
@@ -229,9 +420,17 @@ router.post('/', async (req, res) => {
        description || null, special_instructions || null, scheduled_at || null,
        _payment_method, _cod_amount, _delivery_fee, _discount, fin.totalAmount,
        fin.commissionRate, fin.commissionAmount, fin.vatRate, fin.vatAmount, fin.platformFee, fin.netPayable,
-       tracking_token, notes || null]
+       tracking_token, pregeneratedTokenId, notes || null]
     );
     const orderId = result.insertId;
+
+    // MODULE A: Mark pre-generated token as used
+    if (pregeneratedTokenId) {
+      await execute(
+        'UPDATE pregenerated_tokens SET is_used = 1, order_id = ?, used_at = NOW() WHERE id = ?',
+        [orderId, pregeneratedTokenId]
+      );
+    }
 
     // Insert items
     for (const item of items) {

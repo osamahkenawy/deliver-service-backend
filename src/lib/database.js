@@ -440,6 +440,35 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE orders ADD COLUMN cancelled_at TIMESTAMP NULL AFTER returned_at`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN cod_collected DECIMAL(10,2) DEFAULT 0 AFTER cod_amount`); } catch (e) {}
 
+  // ── MODULE A: Pre-generated barcode tokens (pre-print before order creation) ──
+  try {
+    await execute(`
+      CREATE TABLE IF NOT EXISTS pregenerated_tokens (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        tenant_id INT NOT NULL,
+        tracking_token VARCHAR(20) NOT NULL,
+        barcode_value VARCHAR(20) NOT NULL,
+        batch_name VARCHAR(100) DEFAULT NULL,
+        is_used TINYINT(1) DEFAULT 0,
+        order_id INT DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        used_at DATETIME DEFAULT NULL,
+        expires_at DATETIME DEFAULT NULL,
+        INDEX idx_tenant (tenant_id),
+        INDEX idx_tenant_unused (tenant_id, is_used),
+        INDEX idx_token (tracking_token),
+        INDEX idx_barcode (barcode_value),
+        UNIQUE KEY unique_token (tracking_token),
+        UNIQUE KEY unique_barcode (barcode_value),
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    console.log('pregenerated_tokens table ready');
+  } catch (e) { /* exists */ }
+
+  // Add pregenerated_token column to orders table for linking
+  try { await execute(`ALTER TABLE orders ADD COLUMN pregenerated_token_id INT DEFAULT NULL`); } catch (e) {}
+
   console.log('Migrations completed');
 }
 

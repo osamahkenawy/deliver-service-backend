@@ -159,9 +159,9 @@ async function runOrders() {
   console.log('\n\ud83d\udccb  ORDERS');
   await test('POST /orders - create', async () => {
     const r = await req('POST', '/orders', {
-      recipient_name: `Customer ${TS}`, recipient_phone: '+97150' + (TS % 10000000),
-      recipient_address: 'Downtown Dubai, Dubai', recipient_emirate: 'Dubai',
-      cod_amount: 150, weight_kg: 2.5, special_instructions: 'Test order',
+      customer_name: `Customer ${TS}`, customer_phone: '+97150' + (TS % 10000000),
+      pickup_address: 'Dubai Marina, Dubai', delivery_address: 'Downtown Dubai, Dubai',
+      delivery_emirate: 'Dubai', cod_amount: 150, weight: 2.5, notes: 'Test order',
     });
     if (r.status !== 201 && r.status !== 200) return fail(`HTTP ${r.status}: ${JSON.stringify(r.body).slice(0,120)}`);
     orderId = r.body.data?.id || r.body.id;
@@ -251,8 +251,9 @@ async function runReturns() {
   let deliveredOrderId;
   await test('Create and deliver order for return test', async () => {
     const r1 = await req('POST', '/orders', {
-      recipient_name: 'Return Test', recipient_phone: '+971500000001',
-      recipient_address: 'JBR, Dubai', recipient_emirate: 'Dubai', cod_amount: 0,
+      customer_name: 'Return Test', customer_phone: '+971500000001',
+      pickup_address: 'Al Barsha, Dubai', delivery_address: 'JBR, Dubai',
+      delivery_emirate: 'Dubai', cod_amount: 0,
     });
     if (r1.status !== 201 && r1.status !== 200) return fail(`Create: HTTP ${r1.status}`);
     const oid = r1.body.data?.id;
