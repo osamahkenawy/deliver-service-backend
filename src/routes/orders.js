@@ -7,6 +7,7 @@ import { notifyOrderStatus } from '../lib/notify.js';
 import { dispatchWebhook, orderStatusToEvent } from '../lib/webhook-dispatcher.js';
 import { createInvoiceFromOrder } from './invoices.js';
 import { getFinancialConfig, computeOrderFinancials } from '../lib/financial.js';
+import { generateShippingLabelPDF } from '../lib/shipping-labels.js';
 import crypto from 'crypto';
 
 const router = express.Router();
@@ -17,6 +18,64 @@ function genOrderNumber() {
   const stamp = `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
   const rand = Math.floor(Math.random() * 9000) + 1000;
   return `TRS-${stamp}-${rand}`;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   MODULE B — AWB Number Generation & Shipping Labels
+   ══════════════════════════════════════════════════════════════ */
+
+// Ensure awb_number column + AWB sequence table exist
+async function ensureAWBSchema() {
+  try {
+    await execute(`ALTER TABLE orders ADD COLUMN awb_number VARCHAR(40) NULL AFTER tracking_token`);
+  } catch (_) { /* column already exists */ }
+  try {
+    await execute(`ALTER TABLE orders ADD INDEX idx_awb_number (awb_number)`);
+  } catch (_) { /* index already exists */ }
+  await execute(`
+    CREATE TABLE IF NOT EXISTS awb_sequences (
+      tenant_id INT NOT NULL PRIMARY KEY,
+      last_sequence INT NOT NULL DEFAULT 0,
+      tenant_code VARCHAR(10) NOT NULL DEFAULT '',
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+}
+ensureAWBSchema().catch(e => console.error('AWB schema init:', e.message));
+
+/**
+ * Generate next sequential AWB number for a tenant.
+ * Format: AWB-{TENANT_CODE}-{SEQUENCE_ZERO_PADDED}
+ */
+async function generateAWB(tenantId) {
+  // Get or create tenant code
+  const [tenant] = await query('SELECT id, name FROM tenants WHERE id = ?', [tenantId]);
+  const tenantCode = (tenant?.name || 'TRS').replace(/[^A-Z0-9]/gi, '').substring(0, 5).toUpperCase() || 'TRS';
+
+  // Atomic increment using LAST_INSERT_ID to avoid race conditions
+  await execute(
+    `INSERT INTO awb_sequences (tenant_id, last_sequence, tenant_code)
+     VALUES (?, LAST_INSERT_ID(1), ?)
+     ON DUPLICATE KEY UPDATE last_sequence = LAST_INSERT_ID(last_sequence + 1), tenant_code = VALUES(tenant_code)`,
+    [tenantId, tenantCode]
+  );
+  const [seq] = await query('SELECT LAST_INSERT_ID() as last_sequence');
+  const seqNum = String(seq.last_sequence).padStart(7, '0');
+  return `AWB-${tenantCode}-${seqNum}`;
+}
+
+/**
+ * Get label template for a tenant from settings, or return defaults.
+ */
+async function getLabelTemplate(tenantId) {
+  try {
+    const [row] = await query(
+      "SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'label_template'",
+      [tenantId]
+    );
+    if (row?.value) return JSON.parse(row.value);
+  } catch (_) {}
+  return null; // will use defaults in the generator
 }
 
 // GET /api/orders/stats — aggregate KPIs for the tenant
@@ -546,6 +605,17 @@ router.patch('/:id/status', async (req, res) => {
         console.error('⚠️ Failed to auto-create invoice:', invoiceErr.message);
         // Don't fail the order status update if invoice creation fails
       }
+
+      // ✨ MODULE B: AUTO-ASSIGN AWB NUMBER ON CONFIRMATION ✨
+      try {
+        if (!order.awb_number) {
+          const awbNumber = await generateAWB(req.tenantId);
+          await execute('UPDATE orders SET awb_number = ? WHERE id = ? AND tenant_id = ?', [awbNumber, req.params.id, req.tenantId]);
+          console.log(`✅ AWB ${awbNumber} assigned to order ${order.order_number}`);
+        }
+      } catch (awbErr) {
+        console.error('⚠️ Failed to auto-assign AWB:', awbErr.message);
+      }
     }
 
     // ✨ SAFETY NET: Also generate invoice when delivered if none exists yet ✨
@@ -606,6 +676,88 @@ router.patch('/:id/status', async (req, res) => {
   }
 });
 
+/* ══════════════════════════════════════════════════════════════
+   MODULE B — Shipping Label Endpoints
+   ══════════════════════════════════════════════════════════════ */
+
+// GET /api/orders/:id/label — generate shipping label PDF for a single order
+router.get('/:id/label', async (req, res) => {
+  try {
+    const [order] = await query(
+      `SELECT o.*, z.name as zone_name, c.full_name as client_name
+       FROM orders o
+       LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE o.id = ? AND o.tenant_id = ?`,
+      [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Count items
+    const [itemCount] = await query('SELECT COUNT(*) as cnt FROM order_items WHERE order_id = ?', [order.id]);
+    order.item_count = itemCount?.cnt || 0;
+
+    // Get tenant info
+    const [tenant] = await query('SELECT * FROM tenants WHERE id = ?', [req.tenantId]);
+
+    // Get label template
+    const template = await getLabelTemplate(req.tenantId);
+
+    await generateShippingLabelPDF(res, { orders: [order], tenant, template });
+  } catch (err) {
+    console.error('[Label] Single label error:', err);
+    if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate shipping label' });
+  }
+});
+
+// POST /api/orders/labels — batch: generate multi-page shipping label PDF
+router.post('/labels', async (req, res) => {
+  try {
+    const { order_ids } = req.body;
+    if (!order_ids || !Array.isArray(order_ids) || order_ids.length === 0) {
+      return res.status(400).json({ success: false, message: 'order_ids array required' });
+    }
+    if (order_ids.length > 200) {
+      return res.status(400).json({ success: false, message: 'Maximum 200 labels per batch' });
+    }
+
+    const placeholders = order_ids.map(() => '?').join(',');
+    const orders = await query(
+      `SELECT o.*, z.name as zone_name, c.full_name as client_name
+       FROM orders o
+       LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE o.id IN (${placeholders}) AND o.tenant_id = ?
+       ORDER BY FIELD(o.id, ${placeholders})`,
+      [...order_ids, req.tenantId, ...order_ids]
+    );
+
+    if (orders.length === 0) {
+      return res.status(404).json({ success: false, message: 'No orders found' });
+    }
+
+    // Get item counts for all orders in a single query
+    const idList = orders.map(o => o.id);
+    const countPlaceholders = idList.map(() => '?').join(',');
+    const itemCounts = await query(
+      `SELECT order_id, COUNT(*) as cnt FROM order_items WHERE order_id IN (${countPlaceholders}) GROUP BY order_id`,
+      idList
+    );
+    const countMap = Object.fromEntries(itemCounts.map(c => [c.order_id, c.cnt]));
+    for (const order of orders) {
+      order.item_count = countMap[order.id] || 0;
+    }
+
+    const [tenant] = await query('SELECT * FROM tenants WHERE id = ?', [req.tenantId]);
+    const template = await getLabelTemplate(req.tenantId);
+
+    await generateShippingLabelPDF(res, { orders, tenant, template });
+  } catch (err) {
+    console.error('[Label] Batch label error:', err);
+    if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate shipping labels' });
+  }
+});
+
 // GET /api/orders/:id/barcode — generate barcode SVG for the order
 router.get('/:id/barcode', async (req, res) => {
   try {
@@ -653,7 +805,7 @@ router.patch('/:id/assign-driver', async (req, res) => {
     if (!driver_id) return res.status(400).json({ success: false, message: 'driver_id required' });
 
     const [order] = await query(
-      'SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?',
+      'SELECT id, status, awb_number FROM orders WHERE id = ? AND tenant_id = ?',
       [req.params.id, req.tenantId]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
@@ -690,6 +842,17 @@ router.patch('/:id/assign-driver', async (req, res) => {
       } catch (invoiceErr) {
         console.error('⚠️ Failed to auto-create invoice:', invoiceErr.message);
         // Don't fail the assignment if invoice creation fails
+      }
+
+      // ✨ MODULE B: AUTO-ASSIGN AWB NUMBER (only if not already assigned) ✨
+      try {
+        if (!order.awb_number) {
+          const awbNumber = await generateAWB(req.tenantId);
+          await execute('UPDATE orders SET awb_number = ? WHERE id = ? AND tenant_id = ?', [awbNumber, req.params.id, req.tenantId]);
+          console.log(`✅ AWB ${awbNumber} assigned to order ${order.id}`);
+        }
+      } catch (awbErr) {
+        console.error('⚠️ Failed to auto-assign AWB:', awbErr.message);
       }
     }
 

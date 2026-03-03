@@ -66,6 +66,8 @@ import auditRoutes from './routes/audit.js';
 import driverEarningsRoutes from './routes/driver-earnings.js';
 import disputesRoutes from './routes/disputes.js';
 import financialAdvancedRoutes from './routes/financial-advanced.js';
+import clientAuthRoutes from './routes/client-auth.js';
+import clientPortalRoutes from './routes/client-portal.js';
 
 const app = express();
 
@@ -142,6 +144,7 @@ const authLimiter = rateLimit({
 });
 
 app.use('/api/auth', authLimiter, authRoutes);
+app.use('/api/client-portal/auth', authLimiter, clientAuthRoutes);
 app.use('/api/tenants', tenantsRoutes);
 app.use('/api/tracking', trackingRoutes);
 
@@ -193,6 +196,7 @@ app.use('/api/audit', requireRole('admin'), auditRoutes);
 app.use('/api/driver-earnings', requireRole('admin', 'dispatcher'), driverEarningsRoutes);
 app.use('/api/disputes', requireRole('admin', 'dispatcher'), disputesRoutes);
 app.use('/api/financial', requireRole('admin'), financialAdvancedRoutes);
+app.use('/api/client-portal', requireRole('client'), clientPortalRoutes);
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {
