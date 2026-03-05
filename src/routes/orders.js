@@ -8,6 +8,7 @@ import { dispatchWebhook, orderStatusToEvent } from '../lib/webhook-dispatcher.j
 import { createInvoiceFromOrder } from './invoices.js';
 import { getFinancialConfig, computeOrderFinancials } from '../lib/financial.js';
 import { generateShippingLabelPDF } from '../lib/shipping-labels.js';
+import { checkLimit as checkLimitFn, getUsageStats } from '../middleware/plan-gate.js';
 import crypto from 'crypto';
 
 const router = express.Router();
@@ -283,13 +284,13 @@ router.get('/pre-generated/stats', async (req, res) => {
     const [counts] = await query(
       `SELECT
          COUNT(*) as total,
-         SUM(is_used = 0 AND (expires_at IS NULL OR expires_at > NOW())) as available,
-         SUM(is_used = 1) as used,
-         SUM(is_used = 0 AND expires_at IS NOT NULL AND expires_at <= NOW()) as expired
+         CAST(COALESCE(SUM(is_used = 0 AND (expires_at IS NULL OR expires_at > NOW())), 0) AS UNSIGNED) as available,
+         CAST(COALESCE(SUM(is_used = 1), 0) AS UNSIGNED) as used,
+         CAST(COALESCE(SUM(is_used = 0 AND expires_at IS NOT NULL AND expires_at <= NOW()), 0) AS UNSIGNED) as expired
        FROM pregenerated_tokens WHERE tenant_id = ?`,
       [req.tenantId]
     );
-    return res.json({ success: true, data: counts });
+    return res.json({ success: true, data: { total: Number(counts.total), available: Number(counts.available), used: Number(counts.used), expired: Number(counts.expired) } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch stats' });
   }
@@ -309,6 +310,112 @@ router.delete('/pre-generated/:id', async (req, res) => {
     return res.json({ success: true, message: 'Token deleted' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to delete token' });
+  }
+});
+
+// POST /api/orders/pre-generated/:id/link — link an available token to an existing order
+router.post('/pre-generated/:id/link', async (req, res) => {
+  try {
+    const { order_id } = req.body;
+    if (!order_id) return res.status(400).json({ success: false, message: 'order_id is required' });
+
+    const [token] = await query(
+      'SELECT id, tracking_token, is_used, expires_at FROM pregenerated_tokens WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!token) return res.status(404).json({ success: false, message: 'Token not found' });
+    if (token.is_used) return res.status(400).json({ success: false, message: 'Token is already linked to an order' });
+    if (token.expires_at && new Date(token.expires_at) <= new Date()) {
+      return res.status(400).json({ success: false, message: 'Token has expired' });
+    }
+
+    const [order] = await query(
+      'SELECT id, order_number, tracking_token FROM orders WHERE id = ? AND tenant_id = ?',
+      [order_id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Update the order's tracking_token to the pre-generated token
+    await execute(
+      'UPDATE orders SET tracking_token = ?, pregenerated_token_id = ? WHERE id = ?',
+      [token.tracking_token, token.id, order.id]
+    );
+
+    // Mark token as used
+    await execute(
+      'UPDATE pregenerated_tokens SET is_used = 1, order_id = ?, used_at = NOW() WHERE id = ?',
+      [order.id, token.id]
+    );
+
+    return res.json({
+      success: true,
+      message: `Token ${token.tracking_token} linked to order ${order.order_number}`,
+      data: { token_id: token.id, order_id: order.id, order_number: order.order_number, tracking_token: token.tracking_token }
+    });
+  } catch (err) {
+    console.error('[Orders] Link token error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to link token to order' });
+  }
+});
+
+// POST /api/orders/pre-generated/:id/unlink — unlink a token from its linked order
+router.post('/pre-generated/:id/unlink', async (req, res) => {
+  try {
+    const [token] = await query(
+      'SELECT id, tracking_token, is_used, order_id FROM pregenerated_tokens WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!token) return res.status(404).json({ success: false, message: 'Token not found' });
+    if (!token.is_used || !token.order_id) {
+      return res.status(400).json({ success: false, message: 'Token is not linked to any order' });
+    }
+
+    // Generate a new random tracking_token for the order so it's not left empty
+    const newToken = 'TRS-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    await execute(
+      'UPDATE orders SET tracking_token = ?, pregenerated_token_id = NULL WHERE id = ? AND tenant_id = ?',
+      [newToken, token.order_id, req.tenantId]
+    );
+
+    // Mark token as available again
+    await execute(
+      'UPDATE pregenerated_tokens SET is_used = 0, order_id = NULL, used_at = NULL WHERE id = ?',
+      [token.id]
+    );
+
+    return res.json({
+      success: true,
+      message: `Token ${token.tracking_token} unlinked`,
+      data: { token_id: token.id, tracking_token: token.tracking_token }
+    });
+  } catch (err) {
+    console.error('[Orders] Unlink token error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to unlink token' });
+  }
+});
+
+// GET /api/orders/linkable — search orders that can be linked (for barcode link modal)
+router.get('/linkable', async (req, res) => {
+  try {
+    const { q = '' } = req.query;
+    const search = q.trim();
+    let where = 'WHERE o.tenant_id = ?';
+    const params = [req.tenantId];
+
+    if (search) {
+      where += ' AND (o.order_number LIKE ? OR o.recipient_name LIKE ? OR o.tracking_token LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const orders = await query(
+      `SELECT o.id, o.order_number, o.recipient_name, o.status, o.tracking_token, o.created_at
+       FROM orders o ${where}
+       ORDER BY o.created_at DESC LIMIT 20`,
+      params
+    );
+    return res.json({ success: true, data: orders });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch orders' });
   }
 });
 
@@ -374,6 +481,24 @@ router.get('/:id', async (req, res) => {
 // POST /api/orders
 router.post('/', async (req, res) => {
   try {
+    // D.2 — Check monthly order limit before creating
+    if (req.subscription && !req.subscription.bypass) {
+      const tenantId = req.tenantId || req.user?.tenant_id;
+      const usage = await getUsageStats(tenantId);
+      const maxOrders = req.subscription.limits?.max_orders_per_month || 1000;
+      if (usage.orders_this_month >= maxOrders) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          limit_type: 'max_orders_per_month',
+          current_usage: usage.orders_this_month,
+          limit: maxOrders,
+          current_plan: req.subscription.plan,
+          message: `Order limit reached (${usage.orders_this_month}/${maxOrders}). Upgrade your plan for more orders.`,
+        });
+      }
+    }
+
     const {
       client_id, zone_id, order_type = 'standard', category = 'parcel',
       sender_name, sender_phone, sender_address, sender_lat, sender_lng,

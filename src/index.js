@@ -9,6 +9,7 @@ import rateLimit from 'express-rate-limit';
 import { config } from './config.js';
 import { initDatabase, execute } from './lib/database.js';
 import { startScheduledReports } from './lib/scheduled-reports.js';
+import { startTrialEnforcer } from './lib/trial-enforcer.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,6 +37,7 @@ import { ensurePushTable } from './lib/push.js';
 import { tenantMiddleware, requireTenant } from './middleware/tenant.js';
 import { verifyToken, requireRole } from './middleware/auth.js';
 import { sanitizeBody } from './lib/sanitize.js';
+import { loadSubscription, checkTenantActive, checkLimit, requireFeature, getPlanUsageHandler } from './middleware/plan-gate.js';
 
 // Routes
 import authRoutes from './routes/auth.js';
@@ -68,6 +70,10 @@ import disputesRoutes from './routes/disputes.js';
 import financialAdvancedRoutes from './routes/financial-advanced.js';
 import clientAuthRoutes from './routes/client-auth.js';
 import clientPortalRoutes from './routes/client-portal.js';
+import pickupRoutes from './routes/pickup.js';
+import { apiKeyAuth } from './middleware/api-key-auth.js';
+import apiV1Routes from './routes/api-v1.js';
+import publicApiRoutes from './routes/public-api.js';
 
 const app = express();
 
@@ -135,6 +141,32 @@ app.get('/api/health', (_req, res) => {
 // Public invoice PDF download — QR code scanning (no auth/tenant required)
 app.use('/api/invoices/public', invoicePublicRouter);
 
+// ── Landing Page public API (pricing, contact, trial signup) ──
+const publicApiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many requests. Please try again later.' },
+});
+app.use('/api/public', publicApiLimiter, publicApiRoutes);
+
+// ── MODULE E — External API v1 (API-key auth, before tenant middleware) ──
+const apiV1Limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 500,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'API rate limit exceeded. Max 500 requests per 15 minutes.' },
+});
+// Docs endpoint — no auth needed (self-describing API)
+app.get('/api/v1/docs', (req, res, next) => {
+  // Forward to the router's /docs handler
+  req.url = '/docs';
+  apiV1Routes(req, res, next);
+});
+app.use('/api/v1', apiV1Limiter, apiKeyAuth, apiV1Routes);
+
 const authLimiter = rateLimit({
   windowMs: 30 * 60 * 1000, // 30 minutes
   max: 100,                  // 100 attempts per window per IP
@@ -173,29 +205,37 @@ app.get('/api/file', (req, res) => {
 // ── Tenant-scoped routes ──────────────────────────────────────
 app.use(tenantMiddleware);
 app.use(requireTenant); // Reject requests without resolved tenant context
+app.use(loadSubscription); // D.1 — Load subscription/plan for every tenant request
+app.use(checkTenantActive()); // D.4 — Block suspended/cancelled tenants + trial grace period
 
+// D.2/D.5 — Plan usage endpoint (for frontend badges & indicators)
+app.get('/api/plan-usage', requireRole('admin', 'dispatcher', 'client'), getPlanUsageHandler);
+
+// D.2 — Limit-enforced routes
 app.use('/api/drivers', requireRole('admin', 'dispatcher', 'driver'), driversRoutes);
 app.use('/api/clients', requireRole('admin', 'dispatcher'), clientsRoutes);
 app.use('/api/orders', requireRole('admin', 'dispatcher', 'driver'), ordersRoutes);
 app.use('/api/zones', requireRole('admin'), zonesRoutes);
 app.use('/api/pricing', requireRole('admin'), pricingRoutes);
 app.use('/api/dispatch', requireRole('admin', 'dispatcher'), dispatchRoutes);
+app.use('/api/pickup', requireRole('admin', 'dispatcher', 'driver'), pickupRoutes);
 app.use('/api/notifications', requireRole('admin', 'dispatcher'), notificationsRoutes);
 app.use('/api/user-notifications', requireRole('admin', 'dispatcher', 'driver'), userNotificationsRoutes);
 app.use('/api/wallet', requireRole('admin', 'dispatcher', 'driver'), walletRoutes);
 app.use('/api/invoices', requireRole('admin', 'dispatcher'), invoicesRoutes);
 app.use('/api/reports', requireRole('admin', 'dispatcher'), reportsRoutes);
-app.use('/api/integrations', requireRole('admin'), integrationsRoutes);
+// D.3 — Feature-gated routes (Premium+)
+app.use('/api/integrations', requireRole('admin'), requireFeature('api_access'), integrationsRoutes);
 app.use('/api/settings', requireRole('admin'), settingsRoutes);
 app.use('/api/stats', requireRole('admin', 'dispatcher'), statsRoutes);
 app.use('/api/returns', requireRole('admin', 'dispatcher'), returnsRoutes);
 app.use('/api/cod', requireRole('admin', 'dispatcher', 'driver'), codRoutes);
-app.use('/api/webhooks', requireRole('admin'), webhooksRoutes);
+app.use('/api/webhooks', requireRole('admin'), requireFeature('api_access'), webhooksRoutes);
 app.use('/api/uploads', requireRole('admin', 'dispatcher', 'driver'), uploadsRoutes);
 app.use('/api/audit', requireRole('admin'), auditRoutes);
 app.use('/api/driver-earnings', requireRole('admin', 'dispatcher'), driverEarningsRoutes);
 app.use('/api/disputes', requireRole('admin', 'dispatcher'), disputesRoutes);
-app.use('/api/financial', requireRole('admin'), financialAdvancedRoutes);
+app.use('/api/financial', requireRole('admin'), requireFeature('advanced_reporting'), financialAdvancedRoutes);
 app.use('/api/client-portal', requireRole('client'), clientPortalRoutes);
 
 // ── 404 / Error ───────────────────────────────────────────────
@@ -228,6 +268,8 @@ async function start() {
       `);
       // Start scheduled email reports (non-blocking)
       startScheduledReports().catch(err => console.error('Scheduler init warning:', err.message));
+      // D.4 — Start daily trial expiry enforcement cron
+      startTrialEnforcer();
     });
   } catch (error) {
     console.error('Failed to start server:', error);

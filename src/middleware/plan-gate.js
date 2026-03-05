@@ -1,0 +1,536 @@
+/**
+ * plan-gate.js — Subscription Plan Enforcement & Feature Gating Middleware
+ * 
+ * Module D.1 — Reads tenant's active subscription and plan,
+ * enforces limits, and gates premium features.
+ * 
+ * Exports:
+ *   loadSubscription  — populates req.subscription (auto-runs once per request)
+ *   requirePlan(slug)    — 403 if tenant plan is below required level
+ *   requireFeature(name) — 403 if tenant plan doesn't include feature
+ *   checkLimit(type)     — 403 if limit exceeded (max_drivers, max_users, max_orders_per_month)
+ *   checkTenantActive()  — 403 if tenant is suspended / cancelled
+ *   getUsageStats        — helper that returns current usage numbers
+ */
+
+import { query } from '../lib/database.js';
+
+/* ── Plan hierarchy & feature matrix ──────────────────────────── */
+const PLAN_LEVEL = {
+  trial:        0,
+  starter:      1,
+  professional: 2,
+  enterprise:   3,
+  self_hosted:  4,
+};
+
+const PLAN_FEATURES = {
+  trial: {
+    route_optimization: false,
+    custom_sms_sender: false,
+    branded_tracking: false,
+    custom_stop_properties: 1,
+    photo_capture_limit: 5,
+    data_retention_days: 30,
+    customizable_manifests: false,
+    notification_quiet_hours: false,
+    api_access: false,
+    bulk_import: true,
+    advanced_reporting: false,
+    driver_app: false,
+    live_tracking: false,
+  },
+  starter: {
+    route_optimization: false,
+    custom_sms_sender: false,
+    branded_tracking: false,
+    custom_stop_properties: 1,
+    photo_capture_limit: 5,
+    data_retention_days: 30,
+    customizable_manifests: false,
+    notification_quiet_hours: false,
+    api_access: false,
+    bulk_import: true,
+    advanced_reporting: false,
+    driver_app: false,
+    live_tracking: false,
+  },
+  professional: {
+    route_optimization: true,
+    custom_sms_sender: true,
+    branded_tracking: true,
+    custom_stop_properties: 3,
+    photo_capture_limit: 10,
+    data_retention_days: 365,
+    customizable_manifests: true,
+    notification_quiet_hours: true,
+    api_access: true,
+    bulk_import: true,
+    advanced_reporting: true,
+    driver_app: true,
+    live_tracking: true,
+  },
+  enterprise: {
+    route_optimization: true,
+    custom_sms_sender: true,
+    branded_tracking: true,
+    custom_stop_properties: 10,
+    photo_capture_limit: 10,
+    data_retention_days: 1825,
+    customizable_manifests: true,
+    notification_quiet_hours: true,
+    api_access: true,
+    bulk_import: true,
+    advanced_reporting: true,
+    driver_app: true,
+    live_tracking: true,
+  },
+  self_hosted: {
+    route_optimization: true,
+    custom_sms_sender: true,
+    branded_tracking: true,
+    custom_stop_properties: 999,
+    photo_capture_limit: 999,
+    data_retention_days: 99999,
+    customizable_manifests: true,
+    notification_quiet_hours: true,
+    api_access: true,
+    bulk_import: true,
+    advanced_reporting: true,
+    driver_app: true,
+    live_tracking: true,
+  },
+};
+
+/* Human-readable plan names */
+const PLAN_DISPLAY = {
+  trial: 'Trial',
+  starter: 'Starter',
+  professional: 'Pro',
+  enterprise: 'Enterprise',
+  self_hosted: 'Self-Hosted',
+};
+
+/* ── Load subscription (once per request) ─────────────────────── */
+
+/**
+ * Middleware that loads the tenant's active subscription + plan limits.
+ * Populates req.subscription with plan info, limits, and features.
+ * Skips gracefully for super_admin / platform_owner requests.
+ */
+export async function loadSubscription(req, _res, next) {
+  try {
+    // Already loaded this request
+    if (req.subscription) return next();
+
+    const tenantId = req.tenantId || req.user?.tenant_id;
+    if (!tenantId) return next(); // No tenant context (e.g., public routes)
+
+    // Super admins / platform owners bypass plan checks
+    if (req.user?.role === 'super_admin' || req.user?.permissions?.platform_owner) {
+      req.subscription = {
+        plan: 'self_hosted',
+        plan_level: 4,
+        status: 'active',
+        features: PLAN_FEATURES.self_hosted,
+        limits: { max_drivers: 999999, max_users: 999999, max_orders_per_month: 999999 },
+        display_name: 'Platform Admin',
+        is_trial: false,
+        trial_days_remaining: null,
+        bypass: true,
+      };
+      return next();
+    }
+
+    // Load tenant + subscription + plan in one query
+    const rows = await query(`
+      SELECT 
+        t.status AS tenant_status,
+        t.trial_ends_at,
+        s.id AS subscription_id,
+        s.plan AS subscription_plan,
+        s.status AS subscription_status,
+        s.max_users AS sub_max_users,
+        s.current_users,
+        s.features AS sub_features,
+        s.current_period_end,
+        p.id AS plan_id,
+        p.name AS plan_name,
+        p.slug AS plan_slug,
+        p.max_drivers AS plan_max_drivers,
+        p.max_users AS plan_max_users,
+        p.max_orders_per_month AS plan_max_orders
+      FROM tenants t
+      LEFT JOIN subscriptions s ON s.tenant_id = t.id AND s.status = 'active'
+      LEFT JOIN plans p ON p.slug = s.plan AND p.is_active = 1
+      WHERE t.id = ?
+      LIMIT 1
+    `, [tenantId]);
+
+    const row = rows[0];
+    if (!row) {
+      req.subscription = _defaultSubscription('trial');
+      return next();
+    }
+
+    const planSlug = row.subscription_plan || 'trial';
+    const planLevel = PLAN_LEVEL[planSlug] ?? 0;
+    const features = PLAN_FEATURES[planSlug] || PLAN_FEATURES.trial;
+
+    // Check if sub_features has an "all" override
+    let subFeatures = null;
+    try {
+      subFeatures = typeof row.sub_features === 'string' ? JSON.parse(row.sub_features) : row.sub_features;
+    } catch { subFeatures = null; }
+    const hasAllOverride = subFeatures?.all === true;
+
+    // Calculate trial days remaining
+    let trialDaysRemaining = null;
+    let isTrialExpired = false;
+    if (row.tenant_status === 'trial' && row.trial_ends_at) {
+      const now = new Date();
+      const trialEnd = new Date(row.trial_ends_at);
+      trialDaysRemaining = Math.ceil((trialEnd - now) / (1000 * 60 * 60 * 24));
+      isTrialExpired = trialDaysRemaining < 0;
+    }
+
+    // Resolve limits — prefer plan table values, fallback to subscription values
+    const maxDrivers = row.plan_max_drivers ?? 10;
+    const maxUsers = row.sub_max_users ?? row.plan_max_users ?? 5;
+    const maxOrdersPerMonth = row.plan_max_orders ?? 1000;
+
+    req.subscription = {
+      subscription_id: row.subscription_id,
+      plan: planSlug,
+      plan_level: planLevel,
+      plan_id: row.plan_id,
+      plan_name: row.plan_name || PLAN_DISPLAY[planSlug] || planSlug,
+      display_name: PLAN_DISPLAY[planSlug] || planSlug,
+      status: row.subscription_status || 'none',
+      tenant_status: row.tenant_status,
+      is_trial: row.tenant_status === 'trial',
+      trial_days_remaining: trialDaysRemaining,
+      trial_expired: isTrialExpired,
+      current_period_end: row.current_period_end,
+      features: hasAllOverride ? PLAN_FEATURES.self_hosted : features,
+      has_all_features: hasAllOverride,
+      limits: {
+        max_drivers: maxDrivers,
+        max_users: maxUsers,
+        max_orders_per_month: maxOrdersPerMonth,
+      },
+      bypass: false,
+    };
+
+    next();
+  } catch (err) {
+    console.error('loadSubscription error:', err.message);
+    // Non-blocking — set defaults so the app keeps working
+    req.subscription = _defaultSubscription('trial');
+    next();
+  }
+}
+
+function _defaultSubscription(plan = 'trial') {
+  return {
+    plan,
+    plan_level: PLAN_LEVEL[plan] ?? 0,
+    status: 'none',
+    features: PLAN_FEATURES[plan] || PLAN_FEATURES.trial,
+    limits: { max_drivers: 10, max_users: 5, max_orders_per_month: 1000 },
+    display_name: PLAN_DISPLAY[plan] || plan,
+    is_trial: true,
+    trial_days_remaining: null,
+    bypass: false,
+  };
+}
+
+/* ── checkTenantActive — block suspended/cancelled tenants ──── */
+
+export function checkTenantActive() {
+  return async (req, res, next) => {
+    // Ensure subscription is loaded
+    if (!req.subscription) await _ensureLoaded(req, res);
+    if (res.headersSent) return;
+
+    const sub = req.subscription;
+    if (sub?.bypass) return next();
+
+    // Check tenant status
+    if (sub?.tenant_status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        upgrade_required: true,
+        suspended: true,
+        message: 'Your account has been suspended. Please subscribe to a plan to continue.',
+        current_plan: sub.plan,
+      });
+    }
+    if (sub?.tenant_status === 'cancelled') {
+      return res.status(403).json({
+        success: false,
+        upgrade_required: true,
+        cancelled: true,
+        message: 'Your account has been cancelled. Please contact support.',
+        current_plan: sub.plan,
+      });
+    }
+
+    // Grace period: trial expired but within 7-day grace
+    if (sub?.trial_expired && sub?.trial_days_remaining !== null) {
+      const daysOverdue = Math.abs(sub.trial_days_remaining);
+      if (daysOverdue > 7) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          trial_expired: true,
+          message: 'Your trial has expired. Please subscribe to continue using the platform.',
+          current_plan: sub.plan,
+        });
+      }
+      // Within grace period — add warning header
+      res.set('X-Trial-Warning', `Trial expired ${daysOverdue} day(s) ago. Subscribe within ${7 - daysOverdue} day(s).`);
+    }
+
+    next();
+  };
+}
+
+/* ── requirePlan — minimum plan level ─────────────────────────── */
+
+export function requirePlan(minPlan) {
+  const minLevel = PLAN_LEVEL[minPlan] ?? 0;
+
+  return async (req, res, next) => {
+    if (!req.subscription) await _ensureLoaded(req, res);
+    if (res.headersSent) return;
+
+    const sub = req.subscription;
+    if (sub?.bypass || sub?.has_all_features) return next();
+
+    if ((sub?.plan_level ?? 0) < minLevel) {
+      return res.status(403).json({
+        success: false,
+        upgrade_required: true,
+        current_plan: sub?.plan,
+        current_plan_name: sub?.display_name,
+        required_plan: minPlan,
+        required_plan_name: PLAN_DISPLAY[minPlan],
+        message: `This feature requires the ${PLAN_DISPLAY[minPlan]} plan or higher. You are currently on the ${sub?.display_name} plan.`,
+      });
+    }
+    next();
+  };
+}
+
+/* ── requireFeature — specific feature check ──────────────────── */
+
+export function requireFeature(featureName) {
+  return async (req, res, next) => {
+    if (!req.subscription) await _ensureLoaded(req, res);
+    if (res.headersSent) return;
+
+    const sub = req.subscription;
+    if (sub?.bypass || sub?.has_all_features) return next();
+
+    const featureValue = sub?.features?.[featureName];
+
+    // Boolean features
+    if (featureValue === false || featureValue === undefined) {
+      // Find which plan first enables this feature
+      const requiredPlan = _findRequiredPlan(featureName);
+      return res.status(403).json({
+        success: false,
+        upgrade_required: true,
+        feature: featureName,
+        current_plan: sub?.plan,
+        current_plan_name: sub?.display_name,
+        required_plan: requiredPlan,
+        required_plan_name: PLAN_DISPLAY[requiredPlan],
+        message: `"${_humanize(featureName)}" requires the ${PLAN_DISPLAY[requiredPlan]} plan. Upgrade to unlock this feature.`,
+      });
+    }
+
+    // Numeric features (e.g., custom_stop_properties: 3)
+    // Store the allowed value on req so route handlers can use it
+    if (typeof featureValue === 'number') {
+      req.featureLimit = req.featureLimit || {};
+      req.featureLimit[featureName] = featureValue;
+    }
+
+    next();
+  };
+}
+
+/* ── checkLimit — usage limit enforcement ─────────────────────── */
+
+export function checkLimit(limitType) {
+  return async (req, res, next) => {
+    if (!req.subscription) await _ensureLoaded(req, res);
+    if (res.headersSent) return;
+
+    const sub = req.subscription;
+    if (sub?.bypass || sub?.has_all_features) return next();
+
+    const tenantId = req.tenantId || req.user?.tenant_id;
+    if (!tenantId) return next();
+
+    try {
+      const usage = await getUsageStats(tenantId);
+      const limits = sub?.limits || {};
+
+      let current, max, label;
+
+      switch (limitType) {
+        case 'max_orders_per_month': {
+          current = usage.orders_this_month;
+          max = limits.max_orders_per_month || 1000;
+          label = 'Orders this month';
+          break;
+        }
+        case 'max_drivers': {
+          current = usage.active_drivers;
+          max = limits.max_drivers || 10;
+          label = 'Active drivers';
+          break;
+        }
+        case 'max_users': {
+          current = usage.active_users;
+          max = limits.max_users || 5;
+          label = 'Active users';
+          break;
+        }
+        default:
+          return next();
+      }
+
+      if (current >= max) {
+        // Find which plan offers more
+        const upgradePlan = _suggestUpgrade(sub?.plan);
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          limit_type: limitType,
+          current_usage: current,
+          limit: max,
+          current_plan: sub?.plan,
+          current_plan_name: sub?.display_name,
+          suggested_plan: upgradePlan,
+          suggested_plan_name: PLAN_DISPLAY[upgradePlan],
+          message: `${label} limit reached (${current}/${max}). Upgrade to ${PLAN_DISPLAY[upgradePlan]} for higher limits.`,
+        });
+      }
+
+      // Store usage on request for frontend badges
+      req.planUsage = usage;
+      next();
+    } catch (err) {
+      console.error(`checkLimit(${limitType}) error:`, err.message);
+      next(); // Non-blocking on error
+    }
+  };
+}
+
+/* ── getUsageStats — compute current usage for a tenant ───────── */
+
+export async function getUsageStats(tenantId) {
+  const now = new Date();
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 19).replace('T', ' ');
+
+  const [[orderCount], [driverCount], [userCount]] = await Promise.all([
+    query(
+      'SELECT COUNT(*) AS cnt FROM orders WHERE tenant_id = ? AND created_at >= ?',
+      [tenantId, monthStart]
+    ),
+    query(
+      "SELECT COUNT(*) AS cnt FROM drivers WHERE tenant_id = ? AND status = 'active'",
+      [tenantId]
+    ),
+    query(
+      'SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND is_active = 1',
+      [tenantId]
+    ),
+  ]);
+
+  return {
+    orders_this_month: orderCount?.cnt || 0,
+    active_drivers: driverCount?.cnt || 0,
+    active_users: userCount?.cnt || 0,
+  };
+}
+
+/* ── Plan usage endpoint — frontend calls this for badges ─────── */
+
+export async function getPlanUsageHandler(req, res) {
+  try {
+    const tenantId = req.tenantId || req.user?.tenant_id;
+    if (!tenantId) {
+      return res.status(400).json({ success: false, message: 'No tenant context' });
+    }
+
+    // Ensure subscription is loaded
+    if (!req.subscription) {
+      await new Promise((resolve) => loadSubscription(req, res, resolve));
+    }
+    const sub = req.subscription;
+    const usage = await getUsageStats(tenantId);
+
+    return res.json({
+      success: true,
+      data: {
+        plan: sub.plan,
+        plan_name: sub.display_name,
+        plan_level: sub.plan_level,
+        status: sub.status,
+        tenant_status: sub.tenant_status,
+        is_trial: sub.is_trial,
+        trial_days_remaining: sub.trial_days_remaining,
+        trial_expired: sub.trial_expired,
+        current_period_end: sub.current_period_end,
+        features: sub.features,
+        limits: sub.limits,
+        usage: {
+          orders_this_month: usage.orders_this_month,
+          orders_limit: sub.limits.max_orders_per_month,
+          orders_pct: Math.round((usage.orders_this_month / (sub.limits.max_orders_per_month || 1)) * 100),
+          active_drivers: usage.active_drivers,
+          drivers_limit: sub.limits.max_drivers,
+          drivers_pct: Math.round((usage.active_drivers / (sub.limits.max_drivers || 1)) * 100),
+          active_users: usage.active_users,
+          users_limit: sub.limits.max_users,
+          users_pct: Math.round((usage.active_users / (sub.limits.max_users || 1)) * 100),
+        },
+      },
+    });
+  } catch (err) {
+    console.error('getPlanUsage error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to load plan usage' });
+  }
+}
+
+/* ── Helpers ──────────────────────────────────────────────────── */
+
+async function _ensureLoaded(req, res) {
+  return new Promise((resolve) => loadSubscription(req, res, resolve));
+}
+
+function _findRequiredPlan(featureName) {
+  const planOrder = ['starter', 'professional', 'enterprise'];
+  for (const plan of planOrder) {
+    const val = PLAN_FEATURES[plan]?.[featureName];
+    if (val === true || (typeof val === 'number' && val > 0)) return plan;
+  }
+  return 'enterprise';
+}
+
+function _suggestUpgrade(currentPlan) {
+  const order = ['trial', 'starter', 'professional', 'enterprise'];
+  const idx = order.indexOf(currentPlan);
+  return order[Math.min(idx + 1, order.length - 1)] || 'professional';
+}
+
+function _humanize(str) {
+  return str.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
+export { PLAN_LEVEL, PLAN_FEATURES, PLAN_DISPLAY };

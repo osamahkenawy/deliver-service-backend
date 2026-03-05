@@ -367,15 +367,16 @@ router.get('/audit-log/stats', verifySuperAdmin, async (req, res) => {
 //  2. SUBSCRIPTION & BILLING MANAGEMENT
 // ══════════════════════════════════════════════════════════════
 
-// Get all plans
+// Get all plans (include landing pricing fields)
 router.get('/plans', verifySuperAdmin, async (req, res) => {
   try {
-    const plans = await query('SELECT * FROM plans ORDER BY price_aed ASC');
-    // Parse features JSON for each plan
+    const plans = await query('SELECT * FROM plans ORDER BY sort_order ASC, price_aed ASC');
     const parsed = (plans || []).map(p => {
       let features = p.features;
       if (typeof features === 'string') { try { features = JSON.parse(features); } catch { features = []; } }
-      return { ...p, features: features || [] };
+      let landing_features = p.landing_features;
+      if (typeof landing_features === 'string') { try { landing_features = JSON.parse(landing_features); } catch { landing_features = []; } }
+      return { ...p, features: features || [], landing_features: landing_features || [] };
     });
     res.json(parsed);
   } catch (error) {
@@ -383,23 +384,38 @@ router.get('/plans', verifySuperAdmin, async (req, res) => {
   }
 });
 
-// Create / update plan
+// Create / update plan (includes landing page pricing fields)
 router.post('/plans', verifySuperAdmin, async (req, res) => {
   try {
-    const { id, name, slug, description, max_drivers, max_users, max_orders_per_month, price_aed, setup_fee_aed, features, is_active } = req.body;
+    const { id, name, slug, description, max_drivers, max_users, max_orders_per_month,
+      price_aed, setup_fee_aed, features, is_active,
+      base_stops, extra_rate_aed, is_featured, badge_key, landing_features, landing_visible, sort_order
+    } = req.body;
     if (!name || !slug) return res.status(400).json({ error: 'Name and slug are required' });
 
     if (id) {
       await execute(
-        `UPDATE plans SET name=?, slug=?, description=?, max_drivers=?, max_users=?, max_orders_per_month=?, price_aed=?, setup_fee_aed=?, features=?, is_active=? WHERE id=?`,
-        [name, slug, description || null, max_drivers || 10, max_users || 5, max_orders_per_month || 1000, price_aed || 0, setup_fee_aed || 15000, JSON.stringify(features || []), is_active !== false ? 1 : 0, id]
+        `UPDATE plans SET name=?, slug=?, description=?, max_drivers=?, max_users=?, max_orders_per_month=?,
+         price_aed=?, setup_fee_aed=?, features=?, is_active=?,
+         base_stops=?, extra_rate_aed=?, is_featured=?, badge_key=?, landing_features=?, landing_visible=?, sort_order=?
+         WHERE id=?`,
+        [name, slug, description || null, max_drivers || 10, max_users || 5, max_orders_per_month || 1000,
+         price_aed || 0, setup_fee_aed || 0, JSON.stringify(features || []), is_active !== false ? 1 : 0,
+         base_stops || 0, extra_rate_aed || 0, is_featured ? 1 : 0, badge_key || null,
+         JSON.stringify(landing_features || []), landing_visible !== false ? 1 : 0, sort_order || 0, id]
       );
       await logAudit(req, 'plan_updated', 'plan', id, { name });
       res.json({ success: true, message: 'Plan updated' });
     } else {
       const result = await execute(
-        `INSERT INTO plans (name, slug, description, max_drivers, max_users, max_orders_per_month, price_aed, setup_fee_aed, features, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [name, slug, description || null, max_drivers || 10, max_users || 5, max_orders_per_month || 1000, price_aed || 0, setup_fee_aed || 15000, JSON.stringify(features || []), 1]
+        `INSERT INTO plans (name, slug, description, max_drivers, max_users, max_orders_per_month,
+         price_aed, setup_fee_aed, features, is_active,
+         base_stops, extra_rate_aed, is_featured, badge_key, landing_features, landing_visible, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [name, slug, description || null, max_drivers || 10, max_users || 5, max_orders_per_month || 1000,
+         price_aed || 0, setup_fee_aed || 0, JSON.stringify(features || []), 1,
+         base_stops || 0, extra_rate_aed || 0, is_featured ? 1 : 0, badge_key || null,
+         JSON.stringify(landing_features || []), 1, sort_order || 0]
       );
       await logAudit(req, 'plan_created', 'plan', result.insertId, { name });
       res.status(201).json({ id: result.insertId, success: true });
@@ -966,11 +982,11 @@ router.get('/revenue', verifySuperAdmin, async (req, res) => {
     const topPayers = await query(`
       SELECT t.id, t.name, t.status,
         COALESCE(SUM(pi.amount), 0) as total_paid,
-        s.plan, s.price_monthly
+        MAX(s.plan) as plan, MAX(s.price_monthly) as price_monthly
       FROM tenants t
       LEFT JOIN platform_invoices pi ON pi.tenant_id = t.id AND pi.status = 'paid'
       LEFT JOIN subscriptions s ON s.tenant_id = t.id
-      GROUP BY t.id
+      GROUP BY t.id, t.name, t.status
       ORDER BY total_paid DESC
       LIMIT 10
     `);
@@ -1462,5 +1478,116 @@ router.delete('/branding/:tenantId', verifySuperAdmin, async (req, res) => {
   }
 });
 
+// ══════════════════════════════════════════════════════════════
+//  LANDING PAGE — CONTACTS & TRIAL REQUESTS MANAGEMENT
+// ══════════════════════════════════════════════════════════════
+
+// GET /landing-contacts — list all contact form submissions
+router.get('/landing-contacts', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status, page = 1, limit = 50 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    let where = '1=1';
+    const params = [];
+    if (status) { where += ' AND status = ?'; params.push(status); }
+
+    const [rows] = await Promise.all([
+      query(`SELECT * FROM landing_contacts WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+        [...params, parseInt(limit), offset]),
+    ]);
+    const countResult = await query(`SELECT COUNT(*) as total FROM landing_contacts WHERE ${where}`, params);
+    res.json({ contacts: rows || [], total: countResult?.[0]?.total || 0 });
+  } catch (error) {
+    console.error('Landing contacts error:', error.message);
+    res.status(500).json({ error: 'Failed to fetch landing contacts' });
+  }
+});
+
+// PUT /landing-contacts/:id — update contact status/notes
+router.put('/landing-contacts/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status, notes } = req.body;
+    await execute(
+      'UPDATE landing_contacts SET status = COALESCE(?, status), notes = COALESCE(?, notes) WHERE id = ?',
+      [status || null, notes || null, req.params.id]
+    );
+    await logAudit(req, 'landing_contact_updated', 'landing_contact', parseInt(req.params.id), { status });
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to update contact' });
+  }
+});
+
+// DELETE /landing-contacts/:id
+router.delete('/landing-contacts/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    await execute('DELETE FROM landing_contacts WHERE id = ?', [req.params.id]);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to delete contact' });
+  }
+});
+
+// GET /trial-requests — list all trial signup requests
+router.get('/trial-requests', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status, page = 1, limit = 50 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    let where = '1=1';
+    const params = [];
+    if (status) { where += ' AND status = ?'; params.push(status); }
+
+    const rows = await query(
+      `SELECT * FROM trial_requests WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), offset]
+    );
+    const countResult = await query(`SELECT COUNT(*) as total FROM trial_requests WHERE ${where}`, params);
+    res.json({ requests: rows || [], total: countResult?.[0]?.total || 0 });
+  } catch (error) {
+    console.error('Trial requests error:', error.message);
+    res.status(500).json({ error: 'Failed to fetch trial requests' });
+  }
+});
+
+// PUT /trial-requests/:id — update status
+router.put('/trial-requests/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status, notes } = req.body;
+    await execute(
+      'UPDATE trial_requests SET status = COALESCE(?, status), notes = COALESCE(?, notes) WHERE id = ?',
+      [status || null, notes || null, req.params.id]
+    );
+    await logAudit(req, 'trial_request_updated', 'trial_request', parseInt(req.params.id), { status });
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to update trial request' });
+  }
+});
+
+// DELETE /trial-requests/:id
+router.delete('/trial-requests/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    await execute('DELETE FROM trial_requests WHERE id = ?', [req.params.id]);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to delete trial request' });
+  }
+});
+
+// GET /landing-stats — quick summary of landing page activity
+router.get('/landing-stats', verifySuperAdmin, async (req, res) => {
+  try {
+    const [contacts, trials] = await Promise.all([
+      query(`SELECT status, COUNT(*) as count FROM landing_contacts GROUP BY status`),
+      query(`SELECT status, COUNT(*) as count FROM trial_requests GROUP BY status`),
+    ]);
+    res.json({
+      contacts: (contacts || []).reduce((acc, r) => { acc[r.status] = r.count; acc.total = (acc.total || 0) + r.count; return acc; }, {}),
+      trials: (trials || []).reduce((acc, r) => { acc[r.status] = r.count; acc.total = (acc.total || 0) + r.count; return acc; }, {}),
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch landing stats' });
+  }
+});
 
 export default router;

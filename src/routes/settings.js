@@ -83,16 +83,38 @@ router.post('/users', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Name, username, email and password required' });
     }
 
-    // ── Max Users Restriction ──────────────────────────────────
-    const [sub] = await query('SELECT max_users FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1', [req.tenantId]);
-    const maxUsers = sub?.max_users || 10;
-    const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ?', [req.tenantId]);
-    const currentUsers = countRow?.cnt || 0;
-    if (currentUsers >= maxUsers) {
-      return res.status(403).json({
-        success: false,
-        message: `User limit reached. Your plan allows a maximum of ${maxUsers} users. Current: ${currentUsers}. Please contact your administrator to upgrade.`
-      });
+    // ── D.2 Max Users Restriction (plan-gate aware) ─────────────
+    if (req.subscription && !req.subscription.bypass) {
+      const maxUsers = req.subscription.limits?.max_users || 5;
+      const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ? AND is_active = 1', [req.tenantId]);
+      const currentUsers = countRow?.cnt || 0;
+      if (currentUsers >= maxUsers) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          limit_type: 'max_users',
+          current_usage: currentUsers,
+          limit: maxUsers,
+          current_plan: req.subscription.plan,
+          message: `User limit reached (${currentUsers}/${maxUsers}). Upgrade your plan for more users.`
+        });
+      }
+    } else {
+      // Fallback for when subscription middleware hasn't loaded
+      const [sub] = await query('SELECT max_users FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1', [req.tenantId]);
+      const maxUsers = sub?.max_users || 10;
+      const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ?', [req.tenantId]);
+      const currentUsers = countRow?.cnt || 0;
+      if (currentUsers >= maxUsers) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          limit_type: 'max_users',
+          current_usage: currentUsers,
+          limit: maxUsers,
+          message: `User limit reached (${currentUsers}/${maxUsers}). Upgrade your plan.`
+        });
+      }
     }
 
     const hashed = await bcrypt.default.hash(password, 12);
@@ -233,6 +255,12 @@ const ensureCategoriesTable = async () => {
       UNIQUE KEY uniq_tenant_slug (tenant_id, slug)
     )
   `);
+  // Migrate: add slug column if table existed before this migration
+  try {
+    await execute(`ALTER TABLE order_categories ADD COLUMN slug VARCHAR(100) DEFAULT NULL AFTER name_ar`);
+    await execute(`UPDATE order_categories SET slug = LOWER(REPLACE(REPLACE(name, ' ', '_'), '-', '_')) WHERE slug IS NULL OR slug = ''`);
+    await execute(`ALTER TABLE order_categories ADD UNIQUE KEY uniq_tenant_slug (tenant_id, slug)`);
+  } catch (_) { /* column/key already exists — ignore */ }
 };
 
 const DEFAULT_CATEGORIES = [

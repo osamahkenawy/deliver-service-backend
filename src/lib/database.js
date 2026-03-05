@@ -469,6 +469,53 @@ async function runMultiTenantMigrations() {
   // Add pregenerated_token column to orders table for linking
   try { await execute(`ALTER TABLE orders ADD COLUMN pregenerated_token_id INT DEFAULT NULL`); } catch (e) {}
 
+  // ── MODULE R: Order Pickup Workflow ──
+  // Add pickup columns to orders table
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders MODIFY COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_scheduled_at DATETIME DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_scheduled_end DATETIME DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_driver_id INT DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_confirmed_at DATETIME DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_notes TEXT DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_proof_url VARCHAR(500) DEFAULT NULL`); } catch (e) {}
+
+  // Pickup requests table — detailed tracking of each pickup request
+  try {
+    await execute(`
+      CREATE TABLE IF NOT EXISTS pickup_requests (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        tenant_id INT NOT NULL,
+        order_id INT NOT NULL,
+        driver_id INT DEFAULT NULL,
+        status ENUM('pending','scheduled','driver_assigned','arrived','picked_up','failed','cancelled') DEFAULT 'pending',
+        scheduled_at DATETIME DEFAULT NULL,
+        scheduled_end DATETIME DEFAULT NULL,
+        arrived_at DATETIME DEFAULT NULL,
+        picked_up_at DATETIME DEFAULT NULL,
+        failed_at DATETIME DEFAULT NULL,
+        cancelled_at DATETIME DEFAULT NULL,
+        proof_photo_url VARCHAR(500) DEFAULT NULL,
+        barcode_scanned VARCHAR(100) DEFAULT NULL,
+        notes TEXT DEFAULT NULL,
+        failure_reason TEXT DEFAULT NULL,
+        lat DECIMAL(10,7) DEFAULT NULL,
+        lng DECIMAL(10,7) DEFAULT NULL,
+        created_by INT DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_tenant (tenant_id),
+        INDEX idx_order (order_id),
+        INDEX idx_driver (driver_id),
+        INDEX idx_status (status),
+        INDEX idx_scheduled (scheduled_at),
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+        FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    console.log('pickup_requests table ready');
+  } catch (e) { /* exists */ }
+
   console.log('Migrations completed');
 }
 

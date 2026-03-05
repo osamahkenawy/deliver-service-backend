@@ -4,6 +4,7 @@ import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { getIO } from '../lib/socket.js';
 import { sendNotificationEmail } from '../lib/email.js';
+import { getUsageStats } from '../middleware/plan-gate.js';
 import { config } from '../config.js';
 
 const router = express.Router();
@@ -177,6 +178,24 @@ async function createDriverAccount(tenantId, { full_name, phone, email, password
 // POST /api/drivers
 router.post('/', async (req, res) => {
   try {
+    // D.2 — Check driver limit before creating
+    if (req.subscription && !req.subscription.bypass) {
+      const tenantId = req.tenantId || req.user?.tenant_id;
+      const usage = await getUsageStats(tenantId);
+      const maxDrivers = req.subscription.limits?.max_drivers || 10;
+      if (usage.active_drivers >= maxDrivers) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          limit_type: 'max_drivers',
+          current_usage: usage.active_drivers,
+          limit: maxDrivers,
+          current_plan: req.subscription.plan,
+          message: `Driver limit reached (${usage.active_drivers}/${maxDrivers}). Upgrade your plan for more drivers.`,
+        });
+      }
+    }
+
     const {
       full_name, phone, email, vehicle_type, vehicle_plate, vehicle_model,
       vehicle_color, zone_id, national_id, license_number, notes, joined_at

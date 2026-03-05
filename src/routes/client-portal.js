@@ -253,7 +253,7 @@ router.post('/orders', async (req, res) => {
 
     // Status log
     await execute(
-      'INSERT INTO order_status_logs (order_id, status, changed_by, notes) VALUES (?, ?, ?, ?)',
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
       [orderId, 'pending', `client:${req.client.id}`, 'Order created by merchant']
     );
 
@@ -331,7 +331,7 @@ router.delete('/orders/:id', async (req, res) => {
 
     await execute('UPDATE orders SET status = "cancelled", updated_at = NOW() WHERE id = ?', [order.id]);
     await execute(
-      'INSERT INTO order_status_logs (order_id, status, changed_by, notes) VALUES (?, ?, ?, ?)',
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
       [order.id, 'cancelled', `client:${req.client.id}`, 'Cancelled by merchant']
     );
 
@@ -346,25 +346,35 @@ router.delete('/orders/:id', async (req, res) => {
 router.get('/orders/:id/label', async (req, res) => {
   try {
     const [order] = await query(
-      `SELECT o.*, c.company_name, c.full_name as client_name
+      `SELECT o.*, z.name as zone_name, c.company_name, c.full_name as client_name
        FROM orders o
+       LEFT JOIN zones z ON o.zone_id = z.id
        LEFT JOIN clients c ON o.client_id = c.id
        WHERE o.id = ? AND o.client_id = ? AND o.tenant_id = ?`,
       [req.params.id, req.client.id, req.tenantId]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    // Dynamically import the label generator
-    const { generateShippingLabel, getLabelTemplate } = await import('../lib/shipping-labels.js');
-    const template = await getLabelTemplate(req.tenantId);
-    const pdfBuffer = await generateShippingLabel(order, template);
+    // Count items
+    const [itemCount] = await query('SELECT COUNT(*) as cnt FROM order_items WHERE order_id = ?', [order.id]);
+    order.item_count = itemCount?.cnt || 0;
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="label-${order.order_number}.pdf"`);
-    return res.send(pdfBuffer);
+    // Get tenant info
+    const [tenant] = await query('SELECT * FROM tenants WHERE id = ?', [req.tenantId]);
+
+    // Get label template from settings
+    let template = null;
+    try {
+      const [row] = await query("SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'label_template'", [req.tenantId]);
+      if (row?.value) template = JSON.parse(row.value);
+    } catch (_) {}
+
+    // Dynamically import the label generator
+    const { generateShippingLabelPDF } = await import('../lib/shipping-labels.js');
+    await generateShippingLabelPDF(res, { orders: [order], tenant, template });
   } catch (err) {
     console.error('[ClientPortal] Label error:', err);
-    return res.status(500).json({ success: false, message: 'Failed to generate label' });
+    if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate label' });
   }
 });
 
@@ -374,7 +384,7 @@ router.get('/orders/:id/tracking', async (req, res) => {
     const [order] = await query(
       `SELECT o.id, o.order_number, o.status, o.tracking_token, o.awb_number,
               o.recipient_name, o.recipient_address, o.recipient_emirate,
-              o.estimated_delivery_at, o.delivered_at,
+              o.scheduled_at, o.delivered_at,
               d.full_name as driver_name, d.phone as driver_phone
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
@@ -384,7 +394,7 @@ router.get('/orders/:id/tracking', async (req, res) => {
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
     const timeline = await query(
-      'SELECT status, notes, created_at FROM order_status_logs WHERE order_id = ? ORDER BY created_at ASC',
+      'SELECT status, note, created_at FROM order_status_logs WHERE order_id = ? ORDER BY created_at ASC',
       [order.id]
     );
 
@@ -405,7 +415,7 @@ router.get('/tracking/:query', async (req, res) => {
               o.sender_name, o.sender_phone, o.sender_address,
               o.payment_method, o.cod_amount, o.delivery_fee, o.total_amount,
               o.weight_kg, o.description, o.special_instructions,
-              o.estimated_delivery_at, o.delivered_at, o.created_at,
+              o.scheduled_at, o.delivered_at, o.created_at,
               d.full_name as driver_name, d.phone as driver_phone
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
@@ -415,7 +425,7 @@ router.get('/tracking/:query', async (req, res) => {
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
     const timeline = await query(
-      'SELECT status, notes, created_at FROM order_status_logs WHERE order_id = ? ORDER BY created_at ASC',
+      'SELECT status, note, created_at FROM order_status_logs WHERE order_id = ? ORDER BY created_at ASC',
       [order.id]
     );
 
@@ -441,10 +451,11 @@ router.post('/pre-generate', async (req, res) => {
       const tracking_token = crypto.randomBytes(6).toString('hex').toUpperCase();
       const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000); // 30 days
 
+      const barcode_value = tracking_token; // use tracking_token as barcode
       await execute(
-        `INSERT INTO pregenerated_tokens (tenant_id, tracking_token, created_by, client_id, expires_at)
+        `INSERT INTO pregenerated_tokens (tenant_id, tracking_token, barcode_value, client_id, expires_at)
          VALUES (?, ?, ?, ?, ?)`,
-        [req.tenantId, tracking_token, req.user.id, req.client.id, expiresAt]
+        [req.tenantId, tracking_token, barcode_value, req.client.id, expiresAt]
       );
       tokens.push({ tracking_token, expires_at: expiresAt });
     }
@@ -634,8 +645,8 @@ router.get('/stats', async (req, res) => {
 router.get('/invoices', async (req, res) => {
   try {
     const invoices = await query(
-      `SELECT id, invoice_number, client_id, period_start, period_end,
-              subtotal, vat_amount, total_amount, status, due_date, created_at
+      `SELECT id, invoice_number, client_id, order_id,
+              subtotal, tax_amount, total_amount, status, due_date, created_at
        FROM invoices
        WHERE client_id = ? AND tenant_id = ?
        ORDER BY created_at DESC`,
@@ -674,9 +685,9 @@ router.get('/wallet', async (req, res) => {
 
     const transactions = await query(
       `SELECT wt.* FROM wallet_transactions wt
-       WHERE wt.tenant_id = ? AND (wt.reference_type = 'order' AND wt.reference_id IN (
+       WHERE wt.tenant_id = ? AND wt.order_id IN (
          SELECT id FROM orders WHERE client_id = ?
-       ))
+       )
        ORDER BY wt.created_at DESC LIMIT 50`,
       [req.tenantId, req.client.id]
     );
@@ -685,7 +696,7 @@ router.get('/wallet', async (req, res) => {
     const [codBalance] = await query(
       `SELECT
          COALESCE(SUM(CASE WHEN status='delivered' AND payment_method='cod' THEN cod_amount ELSE 0 END), 0) as total_cod_collected,
-         COALESCE(SUM(CASE WHEN status='delivered' AND payment_method='cod' AND cod_settled=1 THEN cod_amount ELSE 0 END), 0) as cod_settled
+         COALESCE(SUM(CASE WHEN status='delivered' AND payment_method='cod' AND cod_collected=1 THEN cod_amount ELSE 0 END), 0) as cod_settled
        FROM orders WHERE client_id = ? AND tenant_id = ?`,
       [req.client.id, req.tenantId]
     );

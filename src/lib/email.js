@@ -24,17 +24,21 @@ function getTransporter() {
     port,
     secure,                         // true for 465, false for 587
     auth: { user, pass },
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 30000,
   };
 
-  // Office 365 / Outlook needs STARTTLS on port 587
-  if (tls && !secure) {
+  // For secure (port 465) — just allow self-signed certs in dev
+  if (secure) {
+    opts.tls = { rejectUnauthorized: false };
+  }
+  // STARTTLS (port 587) — Office 365, Outlook, etc.
+  else if (tls) {
     opts.requireTLS = true;
     opts.tls = {
       ciphers: 'SSLv3',
-      rejectUnauthorized: false,    // Allow self-signed in dev
+      rejectUnauthorized: false,
     };
   }
 

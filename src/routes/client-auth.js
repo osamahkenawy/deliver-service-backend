@@ -51,6 +51,13 @@ async function ensureClientAuthSchema() {
     }
   }
 
+  // Ensure 'merchant' value exists in client_category ENUM
+  try {
+    await execute(`ALTER TABLE clients MODIFY COLUMN client_category
+      ENUM('ecommerce','restaurant','corporate','retail','wholesale','food','logistics','healthcare','tech','merchant','other')
+      DEFAULT 'other'`);
+  } catch { /* already correct */ }
+
   // Ensure index on email for login lookups
   try {
     await execute('ALTER TABLE clients ADD INDEX idx_client_email (email)');
