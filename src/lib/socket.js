@@ -9,8 +9,8 @@ export function initSocket(httpServer) {
         const allowed = [
           /^http:\/\/localhost:\d+$/,
           /^http:\/\/127\.0\.0\.1:\d+$/,
-          /^https?:\/\/.*\.trasealla\.com$/,
-          /^https?:\/\/trasealla\.com$/,
+          /^https?:\/\/.*\.traseallo\.com$/,
+          /^https?:\/\/traseallo\.com$/,
         ];
         if (!origin || allowed.some(p => p.test(origin))) callback(null, true);
         else callback(null, true); // Allow all in dev

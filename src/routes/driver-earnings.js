@@ -10,6 +10,50 @@ router.use(authMiddleware);
 // #101 — DRIVER EARNINGS TRACKING
 // ═══════════════════════════════════════════════════════════════
 
+// GET /api/driver-earnings/my — Driver's own earnings (for mobile app)
+router.get('/my', async (req, res) => {
+  try {
+    // Find the driver record for the current user
+    const [driver] = await query('SELECT id FROM drivers WHERE user_id = ? AND tenant_id = ?', [req.user.id, req.tenantId]);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { date_from, date_to, status: earningStatus, page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let where = 'de.tenant_id = ? AND de.driver_id = ?';
+    const params = [req.tenantId, driver.id];
+
+    if (earningStatus) { where += ' AND de.status = ?'; params.push(earningStatus); }
+    if (date_from) { where += ' AND de.created_at >= ?'; params.push(date_from); }
+    if (date_to) { where += ' AND de.created_at <= ?'; params.push(date_to + ' 23:59:59'); }
+
+    const earnings = await query(
+      `SELECT de.*, o.order_number
+       FROM driver_earnings de
+       LEFT JOIN orders o ON de.order_id = o.id
+       WHERE ${where}
+       ORDER BY de.created_at DESC LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), offset]
+    );
+    const [{ total }] = await query(`SELECT COUNT(*) as total FROM driver_earnings de WHERE ${where}`, params);
+
+    // Also return a quick summary
+    const [summary] = await query(
+      `SELECT COALESCE(SUM(de.net_amount), 0) as total_earned,
+              SUM(CASE WHEN de.status = 'paid' THEN de.net_amount ELSE 0 END) as total_paid,
+              SUM(CASE WHEN de.status = 'pending' THEN de.net_amount ELSE 0 END) as total_pending,
+              COUNT(*) as total_entries
+       FROM driver_earnings de WHERE de.tenant_id = ? AND de.driver_id = ?`,
+      [req.tenantId, driver.id]
+    );
+
+    return res.json({ success: true, data: earnings, summary, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+  } catch (err) {
+    console.error('Driver earnings /my error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch your earnings' });
+  }
+});
+
 // GET /api/driver-earnings — list earnings for drivers
 router.get('/', async (req, res) => {
   try {

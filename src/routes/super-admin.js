@@ -517,7 +517,7 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
         const loginUrl = config.frontendUrl + '/login';
         const bodyHtml = `
           <p>Hi <strong>${name} Admin</strong>,</p>
-          <p>Your tenant <strong>${name}</strong> has been created on <strong>Trasealla Solutions</strong>. You can now log in and start managing your delivery operations.</p>
+          <p>Your tenant <strong>${name}</strong> has been created on <strong>Traseallo Solutions</strong>. You can now log in and start managing your delivery operations.</p>
           <table cellpadding="0" cellspacing="0" style="margin:16px 0 20px;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;width:100%;">
             <tr style="background:#f8fafc;">
               <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Tenant</td>
@@ -540,8 +540,8 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
         `;
         sendNotificationEmail({
           to: email,
-          subject: `Welcome to Trasealla — Your Tenant "${name}" is Ready!`,
-          title: 'Welcome to Trasealla Solutions!',
+          subject: `Welcome to Traseallo — Your Tenant "${name}" is Ready!`,
+          title: 'Welcome to Traseallo Solutions!',
           body: bodyHtml,
           ctaText: 'Login Now',
           ctaUrl: loginUrl,
@@ -703,9 +703,9 @@ router.get('/settings', verifySuperAdmin, async (req, res) => {
 
     // Return settings grouped by category, with defaults
     const defaults = {
-      platform_name: 'Trasealla Solutions',
-      platform_email: 'info@trasealla.com',
-      support_email: 'support@trasealla.com',
+      platform_name: 'Traseallo Solutions',
+      platform_email: 'info@traseallo.com',
+      support_email: 'support@traseallo.com',
       default_currency: 'AED',
       default_language: 'en',
       max_tenants: '100',
@@ -715,7 +715,7 @@ router.get('/settings', verifySuperAdmin, async (req, res) => {
       smtp_host: '',
       smtp_port: '587',
       smtp_user: '',
-      smtp_from: 'noreply@trasealla.com',
+      smtp_from: 'noreply@traseallo.com',
     };
 
     const result = { ...defaults };

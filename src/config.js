@@ -10,12 +10,12 @@ export const config = {
     port: parseInt(process.env.DB_PORT || '3306'),
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || 'RootPassword123!',
-    database: process.env.DB_NAME || 'trasealla_delivery',
+    database: process.env.DB_NAME || 'traseallo_delivery',
   },
 
   // JWT
   jwt: {
-    secret: process.env.JWT_SECRET || 'trasealla_delivery_secret_2026',
+    secret: process.env.JWT_SECRET || 'traseallo_delivery_secret_2026',
     expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   },
 
@@ -29,7 +29,7 @@ export const config = {
     user:     process.env.EMAIL_USER     || process.env.SMTP_USER  || '',
     pass:     process.env.EMAIL_PASS     || process.env.SMTP_PASS  || '',
     from:     process.env.EMAIL_FROM     || process.env.SMTP_USER  || '',
-    fromName: process.env.EMAIL_NAME     || 'Trasealla Solutions',
+    fromName: process.env.EMAIL_NAME     || 'Traseallo Solutions',
     secure:   (process.env.EMAIL_SECURE  || 'false') === 'true',
     tls:      (process.env.EMAIL_TLS     || 'true')  === 'true',
   },
@@ -46,7 +46,7 @@ export const config = {
   push: {
     publicKey:  process.env.VAPID_PUBLIC_KEY  || '',
     privateKey: process.env.VAPID_PRIVATE_KEY || '',
-    subject:    process.env.VAPID_SUBJECT     || 'mailto:noreply@trasealla.com',
+    subject:    process.env.VAPID_SUBJECT     || 'mailto:noreply@traseallo.com',
   },
 };
 

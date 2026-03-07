@@ -261,7 +261,7 @@ router.post('/:id/test', async (req, res) => {
     const payload = {
       event: 'webhook.test',
       timestamp: new Date().toISOString(),
-      data: { message: 'This is a test ping from Trasealla', endpoint_id: endpoint.id },
+      data: { message: 'This is a test ping from Traseallo', endpoint_id: endpoint.id },
     };
 
     const result = await deliverWebhook({ endpoint, event: 'webhook.test', payload, tenantId: req.tenantId });
@@ -318,10 +318,10 @@ export async function deliverWebhook({ endpoint, event, payload, tenantId, deliv
 
   const headers = {
     'Content-Type': 'application/json',
-    'X-Trasealla-Event':     event,
-    'X-Trasealla-Signature': `sha256=${sig}`,
-    'X-Trasealla-Timestamp': String(Date.now()),
-    'User-Agent': 'Trasealla-Webhook/1.0',
+    'X-Traseallo-Event':     event,
+    'X-Traseallo-Signature': `sha256=${sig}`,
+    'X-Traseallo-Timestamp': String(Date.now()),
+    'User-Agent': 'Traseallo-Webhook/1.0',
     ...((endpoint.headers && typeof endpoint.headers === 'string'
       ? JSON.parse(endpoint.headers) : (endpoint.headers || {}))),
   };

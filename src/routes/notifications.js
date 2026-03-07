@@ -4,6 +4,7 @@ import { authMiddleware } from '../middleware/auth.js';
 import { sendSMS, interpolate } from '../lib/sms.js';
 import { sendEmail, sendNotificationEmail } from '../lib/email.js';
 import { getVapidPublicKey, saveSubscription, removeSubscription, sendPushToUser, sendPushToTenant } from '../lib/push.js';
+import { registerDeviceToken, removeDeviceToken, removeAllDeviceTokens, sendFCMToUser } from '../lib/firebase.js';
 import { sendCustomNotification } from '../lib/notify.js';
 
 const router = express.Router();
@@ -231,7 +232,7 @@ router.post('/email-test', async (req, res) => {
     }
     const result = await sendNotificationEmail({
       to,
-      subject: subject || 'Test Email from Trasealla Solutions',
+      subject: subject || 'Test Email from Traseallo Solutions',
       title: subject || 'Test Notification',
       body: `<p>${message}</p>`,
       tenantId: req.tenantId,
@@ -321,7 +322,7 @@ router.post('/push/test', async (req, res) => {
     const { title, body } = req.body;
     const result = await sendPushToUser(req.user.id, {
       title: title || 'Test Push',
-      body:  body  || 'This is a test push notification from Trasealla Solutions.',
+      body:  body  || 'This is a test push notification from Traseallo Solutions.',
       url: '/notifications',
     });
     return res.json({ success: result.success, sent: result.sent, failed: result.failed });
@@ -345,6 +346,63 @@ router.post('/subscribe', async (req, res) => {
     return res.json({ success: true, message: 'Push subscription saved' });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message || 'Failed to save subscription' });
+  }
+});
+
+// =================================================================
+//  Mobile device token registration (FCM)
+// =================================================================
+
+// POST /api/notifications/register-device — register FCM device token
+router.post('/register-device', async (req, res) => {
+  try {
+    const { device_token, platform, device_info } = req.body;
+    if (!device_token) {
+      return res.status(400).json({ success: false, message: 'device_token is required' });
+    }
+    if (platform && !['ios', 'android'].includes(platform)) {
+      return res.status(400).json({ success: false, message: 'platform must be ios or android' });
+    }
+    await registerDeviceToken(
+      req.tenantId, req.user.id,
+      device_token, platform || 'android',
+      device_info || req.headers['user-agent'] || null
+    );
+    return res.json({ success: true, message: 'Device registered for push notifications' });
+  } catch (err) {
+    console.error('[FCM] Register device error:', err.message);
+    return res.status(500).json({ success: false, message: err.message || 'Failed to register device' });
+  }
+});
+
+// DELETE /api/notifications/unregister-device — remove FCM device token (on logout)
+router.delete('/unregister-device', async (req, res) => {
+  try {
+    const { device_token } = req.body;
+    if (device_token) {
+      await removeDeviceToken(req.user.id, device_token);
+    } else {
+      // No token provided — remove all tokens for this user
+      await removeAllDeviceTokens(req.user.id);
+    }
+    return res.json({ success: true, message: 'Device unregistered' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to unregister device' });
+  }
+});
+
+// POST /api/notifications/push/test-fcm — test FCM push to current user
+router.post('/push/test-fcm', async (req, res) => {
+  try {
+    const { title, body } = req.body;
+    const result = await sendFCMToUser(req.user.id, {
+      title: title || 'Test FCM Push',
+      body: body || 'This is a test push notification via Firebase Cloud Messaging.',
+      data: { type: 'test' },
+    });
+    return res.json({ success: result.success, sent: result.sent, failed: result.failed });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'FCM test failed' });
   }
 });
 

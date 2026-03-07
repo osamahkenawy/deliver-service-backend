@@ -520,9 +520,9 @@ async function runMultiTenantMigrations() {
 }
 
 async function createDefaultTenantAndAdmin() {
-  // Ensure the default Trasealla tenant exists in the tenants table.
+  // Ensure the default Traseallo tenant exists in the tenants table.
   // Delivery service users/admins are managed via the `users` table (see SQL migration).
-  const [tenantExists] = await pool.execute("SELECT id FROM tenants WHERE slug = 'trasealla'");
+  const [tenantExists] = await pool.execute("SELECT id FROM tenants WHERE slug = 'traseallo'");
 
   if (tenantExists.length === 0) {
     const trialEnds = new Date();
@@ -531,17 +531,17 @@ async function createDefaultTenantAndAdmin() {
     const [tenantResult] = await pool.execute(
       `INSERT INTO tenants (name, slug, subdomain, email, status, trial_ends_at, settings) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
-        'Trasealla',
-        'trasealla',
-        'trasealla',
-        'info@trasealla.com',
+        'Traseallo',
+        'traseallo',
+        'traseallo',
+        'info@traseallo.com',
         'active',
         trialEnds.toISOString().slice(0, 19).replace('T', ' '),
         JSON.stringify({ isPlatformOwner: true }),
       ]
     );
     const tenantId = tenantResult.insertId;
-    console.log('Default tenant created: Trasealla (id=' + tenantId + ')');
+    console.log('Default tenant created: Traseallo (id=' + tenantId + ')');
 
     await execute(
       `INSERT INTO subscriptions (tenant_id, plan, status, max_users, features) VALUES (?, ?, ?, ?, ?)`,

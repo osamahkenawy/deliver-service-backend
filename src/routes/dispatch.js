@@ -34,6 +34,17 @@ router.get('/', async (req, res) => {
        ORDER BY d.full_name`,
       [req.tenantId]
     );
+    // All active drivers (any status) — used for the assignment dropdown
+    const allDrivers = await query(
+      `SELECT d.id, d.full_name, d.phone, d.vehicle_type, d.vehicle_plate, d.status,
+              z.name as zone_name,
+              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','picked_up','in_transit')) as active_orders
+       FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       WHERE d.tenant_id = ? AND d.is_active = TRUE
+       ORDER BY FIELD(d.status, 'available', 'busy', 'offline'), d.full_name`,
+      [req.tenantId]
+    );
     const active = await query(
       `SELECT o.*, o.recipient_lat, o.recipient_lng,
               d.full_name as driver_name, d.phone as driver_phone
@@ -43,7 +54,7 @@ router.get('/', async (req, res) => {
        ORDER BY o.updated_at DESC`,
       [req.tenantId]
     );
-    return res.json({ success: true, data: { unassigned, available_drivers: drivers, active_deliveries: active } });
+    return res.json({ success: true, data: { unassigned, available_drivers: drivers, all_drivers: allDrivers, active_deliveries: active } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to load dispatch board' });
   }

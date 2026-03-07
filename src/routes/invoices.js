@@ -82,7 +82,7 @@ function fetchImageBuffer(url) {
 
 // ── Generate secure public token for invoice QR
 function generatePublicToken(tenantId, invoiceId) {
-  const secret = process.env.JWT_SECRET || 'trasealla_delivery_secret_2026';
+  const secret = process.env.JWT_SECRET || 'traseallo_delivery_secret_2026';
   const hmac = crypto.createHmac('sha256', secret).update(`${tenantId}-${invoiceId}`).digest('hex').slice(0, 16);
   return `${tenantId}-${invoiceId}-${hmac}`;
 }
@@ -143,7 +143,7 @@ async function generateInvoicePDF(res, { invoice, tenant, client, items, order, 
 
   if (!logoLoaded) {
     doc.fillColor(PRIMARY).fontSize(26).font('Helvetica-Bold')
-       .text(tenant?.name || 'Trasealla', M, 40);
+       .text(tenant?.name || 'Traseallo', M, 40);
   }
 
   doc.fillColor(ACCENT).fontSize(38).font('Helvetica-Bold')
@@ -191,7 +191,7 @@ async function generateInvoicePDF(res, { invoice, tenant, client, items, order, 
     tenant?.phone || ''
   ].filter(Boolean).join('\n');
   doc.fillColor(PRIMARY).fontSize(10).font('Helvetica')
-     .text(tenant?.name || 'Trasealla', 350, billY + 16, { width: RIGHT - 350, align: 'right' })
+     .text(tenant?.name || 'Traseallo', 350, billY + 16, { width: RIGHT - 350, align: 'right' })
      .text(companyAddr, 350, billY + 30, { width: RIGHT - 350, align: 'right', lineGap: 2 });
 
   if (vatNumber) {
@@ -296,7 +296,7 @@ async function generateInvoicePDF(res, { invoice, tenant, client, items, order, 
   try {
     const publicToken = generatePublicToken(tenantId, invoice.id);
     const baseUrl = process.env.BACKEND_URL || process.env.BASE_URL
-      || (process.env.NODE_ENV === 'production' ? 'https://delivery.trasealla.com' : `http://localhost:${process.env.PORT || 4001}`);
+      || (process.env.NODE_ENV === 'production' ? 'https://delivery.traseallo.com' : `http://localhost:${process.env.PORT || 4001}`);
     const publicUrl = `${baseUrl}/api/invoices/public/${publicToken}/pdf`;
 
     const qrDataUrl = await QRCode.toDataURL(publicUrl, {
@@ -330,7 +330,7 @@ async function generateInvoicePDF(res, { invoice, tenant, client, items, order, 
   doc.moveTo(M, H - 50).lineTo(RIGHT, H - 50).strokeColor(GRAY_LINE).lineWidth(0.5).stroke();
   doc.fillColor(GRAY_TEXT).fontSize(8).font('Helvetica')
      .text(
-       `Thank you for your business  •  ${tenant?.email || 'info@trasealla.com'}  •  ${tenant?.phone || ''}`,
+       `Thank you for your business  •  ${tenant?.email || 'info@traseallo.com'}  •  ${tenant?.phone || ''}`,
        M, H - 40, { align: 'center', width: RIGHT - M }
      );
 

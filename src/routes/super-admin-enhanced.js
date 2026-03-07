@@ -186,13 +186,13 @@ async function ensureTables() {
       {
         name: 'Welcome Email',
         slug: 'welcome',
-        subject: 'Welcome to Trasealla — Your account is ready!',
-        body: `<h2>Welcome to Trasealla, {{tenant_name}}!</h2>
+        subject: 'Welcome to Traseallo — Your account is ready!',
+        body: `<h2>Welcome to Traseallo, {{tenant_name}}!</h2>
 <p>Your delivery management platform is ready.</p>
 <p><strong>Login URL:</strong> {{login_url}}</p>
 <p><strong>Username:</strong> {{username}}</p>
 <p><strong>Password:</strong> {{password}}</p>
-<p>Best regards,<br>Trasealla Team</p>`,
+<p>Best regards,<br>Traseallo Team</p>`,
         variables: JSON.stringify(['tenant_name', 'login_url', 'username', 'password']),
         category: 'welcome'
       },
@@ -247,7 +247,7 @@ async function ensureTables() {
         subject: '{{title}}',
         body: `<h2>{{title}}</h2>
 <p>{{message}}</p>
-<p>— Trasealla Team</p>`,
+<p>— Traseallo Team</p>`,
         variables: JSON.stringify(['title', 'message']),
         category: 'notification'
       }
@@ -603,8 +603,8 @@ router.post('/announcements', verifySuperAdmin, async (req, res) => {
         try {
           await sendNotificationEmail(
             t.email,
-            `[Trasealla] ${title}`,
-            `<h2>${title}</h2><p>${message}</p><p>— Trasealla Team</p>`
+            `[Traseallo] ${title}`,
+            `<h2>${title}</h2><p>${message}</p><p>— Traseallo Team</p>`
           );
         } catch (_) {}
       }
@@ -775,11 +775,11 @@ router.get('/system-health', verifySuperAdmin, async (req, res) => {
           SUM(TABLE_ROWS) as total_rows
         FROM information_schema.tables 
         WHERE table_schema = ?
-      `, [config.db?.database || 'trasealla_delivery']);
+      `, [config.db?.database || 'traseallo_delivery']);
       
       const tableCount = await query(`
         SELECT COUNT(*) as count FROM information_schema.tables WHERE table_schema = ?
-      `, [config.db?.database || 'trasealla_delivery']);
+      `, [config.db?.database || 'traseallo_delivery']);
 
       const processlist = await query('SHOW PROCESSLIST');
       
@@ -842,7 +842,7 @@ router.get('/system-health', verifySuperAdmin, async (req, res) => {
 // Database table sizes
 router.get('/system-health/tables', verifySuperAdmin, async (req, res) => {
   try {
-    const dbName = config.db?.database || config.database?.name || process.env.DB_NAME || 'trasealla_delivery';
+    const dbName = config.db?.database || config.database?.name || process.env.DB_NAME || 'traseallo_delivery';
     const tables = await query(
       'SELECT TABLE_NAME as name, TABLE_ROWS as `rows`, ROUND(data_length / 1024 / 1024, 2) as data_mb, ROUND(index_length / 1024 / 1024, 2) as index_mb, ROUND((data_length + index_length) / 1024 / 1024, 2) as total_mb FROM information_schema.tables WHERE table_schema = ? ORDER BY (data_length + index_length) DESC',
       [dbName]
@@ -1204,12 +1204,12 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
     // 5. Send welcome email
     if (send_welcome_email && email) {
       try {
-        const loginUrl = `https://delivery.trasealla.com/login`;
+        const loginUrl = `https://delivery.traseallo.com/login`;
         await sendNotificationEmail(
           email,
-          'Welcome to Trasealla — Your Delivery Platform is Ready!',
+          'Welcome to Traseallo — Your Delivery Platform is Ready!',
           `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
-            <h2 style="color:#f97316;">🎉 Welcome to Trasealla, ${name}!</h2>
+            <h2 style="color:#f97316;">🎉 Welcome to Traseallo, ${name}!</h2>
             <p>Your delivery management platform has been set up.</p>
             <div style="background:#f8fafc;padding:20px;border-radius:8px;margin:20px 0;">
               <p><strong>Login URL:</strong> <a href="${loginUrl}">${loginUrl}</a></p>
@@ -1217,8 +1217,8 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
               <p><strong>Password:</strong> ${admin_password}</p>
             </div>
             <p>Plan: <strong>${plan || 'Starter'}</strong></p>
-            <p>If you need help, reply to this email or contact support@trasealla.com</p>
-            <p>Best regards,<br>Trasealla Team</p>
+            <p>If you need help, reply to this email or contact support@traseallo.com</p>
+            <p>Best regards,<br>Traseallo Team</p>
           </div>`
         );
       } catch (_) {}

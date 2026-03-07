@@ -145,7 +145,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
   const WHITE     = '#ffffff';
   const ACCENT_BG = lighten(ACCENT, 0.90);   // very light accent
 
-  const baseUrl     = process.env.BACKEND_URL || process.env.BASE_URL || (process.env.NODE_ENV === 'production' ? 'https://delivery.trasealla.com' : `http://localhost:${process.env.PORT || 4001}`);
+  const baseUrl     = process.env.BACKEND_URL || process.env.BASE_URL || (process.env.NODE_ENV === 'production' ? 'https://delivery.traseallo.com' : `http://localhost:${process.env.PORT || 4001}`);
   const frontendUrl = process.env.FRONTEND_URL || baseUrl.replace(':4001', ':5173');
 
   for (let idx = 0; idx < orders.length; idx++) {
@@ -176,7 +176,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
 
     if (template.logo_position !== 'center') {
       doc.fillColor(INK).fontSize(10).font('Helvetica-Bold')
-         .text(tenant?.name || 'Trasealla', textStartX, 8, { width: RIGHT - textStartX - 4 });
+         .text(tenant?.name || 'Traseallo', textStartX, 8, { width: RIGHT - textStartX - 4 });
       const contactParts = [tenant?.phone, tenant?.email].filter(Boolean).join('  ·  ');
       if (contactParts) {
         doc.fillColor(GRAY).fontSize(5.5).font('Helvetica')
@@ -185,7 +185,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
     } else {
       // logo centred → put name + contact below logo row
       doc.fillColor(INK).fontSize(9).font('Helvetica-Bold')
-         .text(tenant?.name || 'Trasealla', M, 26, { width: CW, align: 'center' });
+         .text(tenant?.name || 'Traseallo', M, 26, { width: CW, align: 'center' });
     }
 
     y = headerH + 6;

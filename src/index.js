@@ -7,7 +7,7 @@ import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { config } from './config.js';
-import { initDatabase, execute } from './lib/database.js';
+import { initDatabase, execute, query } from './lib/database.js';
 import { startScheduledReports } from './lib/scheduled-reports.js';
 import { startTrialEnforcer } from './lib/trial-enforcer.js';
 
@@ -32,6 +32,7 @@ async function addPerformanceIndexes() {
 }
 import { initSocket } from './lib/socket.js';
 import { ensurePushTable } from './lib/push.js';
+import { ensureDeviceTokensTable } from './lib/firebase.js';
 
 // Middleware
 import { tenantMiddleware, requireTenant } from './middleware/tenant.js';
@@ -71,9 +72,11 @@ import financialAdvancedRoutes from './routes/financial-advanced.js';
 import clientAuthRoutes from './routes/client-auth.js';
 import clientPortalRoutes from './routes/client-portal.js';
 import pickupRoutes from './routes/pickup.js';
+import multiStopRoutes from './routes/multi-stop.js';
 import { apiKeyAuth } from './middleware/api-key-auth.js';
 import apiV1Routes from './routes/api-v1.js';
 import publicApiRoutes from './routes/public-api.js';
+import { publicCareersRouter, adminCareersRouter } from './routes/careers.js';
 
 const app = express();
 
@@ -84,8 +87,8 @@ app.use(cors({
     const allowedPatterns = [
       /^http:\/\/localhost:\d+$/,
       /^http:\/\/127\.0\.0\.1:\d+$/,
-      /^https?:\/\/.*\.trasealla\.com$/,
-      /^https?:\/\/trasealla\.com$/
+      /^https?:\/\/.*\.traseallo\.com$/,
+      /^https?:\/\/traseallo\.com$/
     ];
     
     if (!origin || allowedPatterns.some(pattern => pattern.test(origin))) {
@@ -130,7 +133,7 @@ app.use((req, _res, next) => {
 app.get('/api/health', (_req, res) => {
   res.json({
     success: true,
-    message: 'Trasealla Solutions API is running',
+    message: 'Traseallo Solutions API is running',
     version: '1.0.0',
     environment: config.env,
     timestamp: new Date().toISOString(),
@@ -150,6 +153,7 @@ const publicApiLimiter = rateLimit({
   message: { success: false, message: 'Too many requests. Please try again later.' },
 });
 app.use('/api/public', publicApiLimiter, publicApiRoutes);
+app.use('/api/public', publicApiLimiter, publicCareersRouter);
 
 // ── MODULE E — External API v1 (API-key auth, before tenant middleware) ──
 const apiV1Limiter = rateLimit({
@@ -189,6 +193,7 @@ const superAdminLimiter = rateLimit({
 });
 app.use('/api/super-admin', superAdminLimiter, superAdminRoutes);
 app.use('/api/super-admin', superAdminLimiter, superAdminEnhancedRoutes);
+app.use('/api/super-admin', superAdminLimiter, adminCareersRouter);
 
 // Serve uploaded files (public — before tenant middleware)
 app.use('/uploads', express.static(uploadsDir));
@@ -200,6 +205,27 @@ app.get('/api/file', (req, res) => {
   const resolved = path.resolve(filePath);
   if (!resolved.startsWith(path.resolve(uploadsDir))) return res.status(403).end();
   res.sendFile(resolved, err => { if (err) res.status(404).end(); });
+});
+
+// ── Optional auth (parse JWT if present, so tenantMiddleware can resolve tenant from user) ──
+app.use(async (req, _res, next) => {
+  try {
+    const token = req.cookies?.auth_token || req.headers.authorization?.split(' ')[1];
+    if (token) {
+      const decoded = verifyToken(token);
+      if (decoded) {
+        const [user] = await query(
+          'SELECT id, tenant_id, username, email, full_name, role, role_id, is_active, is_owner FROM users WHERE id = ?',
+          [decoded.id]
+        );
+        if (user && user.is_active) {
+          req.user = user;
+          req.tenantId = user.tenant_id;
+        }
+      }
+    }
+  } catch {}
+  next();
 });
 
 // ── Tenant-scoped routes ──────────────────────────────────────
@@ -219,7 +245,7 @@ app.use('/api/zones', requireRole('admin'), zonesRoutes);
 app.use('/api/pricing', requireRole('admin'), pricingRoutes);
 app.use('/api/dispatch', requireRole('admin', 'dispatcher'), dispatchRoutes);
 app.use('/api/pickup', requireRole('admin', 'dispatcher', 'driver'), pickupRoutes);
-app.use('/api/notifications', requireRole('admin', 'dispatcher'), notificationsRoutes);
+app.use('/api/notifications', requireRole('admin', 'dispatcher', 'driver'), notificationsRoutes);
 app.use('/api/user-notifications', requireRole('admin', 'dispatcher', 'driver'), userNotificationsRoutes);
 app.use('/api/wallet', requireRole('admin', 'dispatcher', 'driver'), walletRoutes);
 app.use('/api/invoices', requireRole('admin', 'dispatcher'), invoicesRoutes);
@@ -233,10 +259,11 @@ app.use('/api/cod', requireRole('admin', 'dispatcher', 'driver'), codRoutes);
 app.use('/api/webhooks', requireRole('admin'), requireFeature('api_access'), webhooksRoutes);
 app.use('/api/uploads', requireRole('admin', 'dispatcher', 'driver'), uploadsRoutes);
 app.use('/api/audit', requireRole('admin'), auditRoutes);
-app.use('/api/driver-earnings', requireRole('admin', 'dispatcher'), driverEarningsRoutes);
+app.use('/api/driver-earnings', requireRole('admin', 'dispatcher', 'driver'), driverEarningsRoutes);
 app.use('/api/disputes', requireRole('admin', 'dispatcher'), disputesRoutes);
 app.use('/api/financial', requireRole('admin'), requireFeature('advanced_reporting'), financialAdvancedRoutes);
 app.use('/api/client-portal', requireRole('client'), clientPortalRoutes);
+app.use('/api/multi-stop', requireRole('admin', 'dispatcher', 'driver'), multiStopRoutes);
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {
@@ -253,17 +280,18 @@ async function start() {
   try {
     await initDatabase();
     await ensurePushTable();
+    await ensureDeviceTokensTable();
     await addPerformanceIndexes();
     const httpServer = http.createServer(app);
     initSocket(httpServer);
     httpServer.listen(config.port, () => {
       console.log(`
 ╔══════════════════════════════════════════════════════════════╗
-║        Trasealla Solutions PLATFORM — BACKEND                 ║
+║        Traseallo Solutions PLATFORM — BACKEND                 ║
 ╠══════════════════════════════════════════════════════════════╣
 ║  🚀 Server:  http://localhost:${config.port}                       ║
 ║  📊 Health:  http://localhost:${config.port}/api/health            ║
-║  🗄️  DB:     trasealla_delivery                              ║
+║  🗄️  DB:     traseallo_delivery                              ║
 ╚══════════════════════════════════════════════════════════════╝
       `);
       // Start scheduled email reports (non-blocking)

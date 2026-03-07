@@ -1,5 +1,5 @@
 /**
- * Trasealla CRM - Demo Data Seeder
+ * Traseallo CRM - Demo Data Seeder
  * Run with: node src/seeds/seed-demo-data.js
  */
 
@@ -11,7 +11,7 @@ const config = {
   port: process.env.DB_PORT || 3306,
   user: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || 'RootPassword123!',
-  database: process.env.DB_NAME || 'trasealla_crm'
+  database: process.env.DB_NAME || 'traseallo_crm'
 };
 
 // Helper to get random item from array

@@ -20,6 +20,7 @@ import { query, execute } from './database.js';
 import { sendSMS, interpolate } from './sms.js';
 import { sendEmail, buildOrderStatusEmail, getTenantBranding } from './email.js';
 import { sendPushToUser, sendPushToTenant } from './push.js';
+import { sendFCMToUser } from './firebase.js';
 import { getIO } from './socket.js';
 
 // ─── In-App notification helper ───────────────────────────────
@@ -148,7 +149,7 @@ function trackingUrl(token) {
   let base = config.frontendUrl || 'http://localhost:5173';
   // Production safety fallback — never send localhost links in prod emails
   if (process.env.NODE_ENV === 'production' && base.includes('localhost')) {
-    base = 'https://delivery.trasealla.com';
+    base = 'https://delivery.traseallo.com';
   }
   return `${base}/track/${token}`;
 }
@@ -255,21 +256,27 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
   }
 
   // ──────────────────────────────────────
-  //  4. Push notification to driver
-  // ──────────────────────────────────────
+  //  4. Push notification to driver (Web Push + FCM)
+  // ──────────────────────────────────────────
   if (PUSH_TEMPLATES.driver[status] && order.driver_id) {
     try {
       // Look up the user_id linked to this driver
       const [driver] = await query('SELECT user_id FROM drivers WHERE id = ?', [order.driver_id]);
       if (driver?.user_id) {
         const t = PUSH_TEMPLATES.driver[status];
-        await sendPushToUser(driver.user_id, {
+        const pushPayload = {
           title: interpolate(t.title, vars),
           body:  interpolate(t.body,  vars),
           url:   '/driver/orders',
           tag:   `order-${order.id}`,
           data:  { orderId: order.id, status, orderNumber: order.order_number },
-        });
+        };
+        // Web Push (browser)
+        await sendPushToUser(driver.user_id, pushPayload);
+        // FCM (mobile app)
+        await sendFCMToUser(driver.user_id, pushPayload).catch(e =>
+          console.error('[Notify] FCM (driver) error:', e.message)
+        );
       }
     } catch (e) {
       console.error('[Notify] Push (driver) error:', e.message);
@@ -277,7 +284,7 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
   }
 
   // ──────────────────────────────────────
-  //  5. Push notification to admin/ops team
+  //  5. Push notification to admin/ops team (Web Push + FCM)
   // ──────────────────────────────────────
   if (PUSH_TEMPLATES.admin[status]) {
     try {
@@ -288,13 +295,15 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
         [tenantId, changedBy || 0]
       );
       for (const admin of admins) {
-        await sendPushToUser(admin.id, {
+        const pushPayload = {
           title: interpolate(t.title, vars),
           body:  interpolate(t.body,  vars),
           url:   `/orders`,
           tag:   `admin-order-${order.id}`,
           data:  { orderId: order.id, status, orderNumber: order.order_number },
-        }).catch(() => {});
+        };
+        await sendPushToUser(admin.id, pushPayload).catch(() => {});
+        await sendFCMToUser(admin.id, pushPayload).catch(() => {});
       }
     } catch (e) {
       console.error('[Notify] Push (admin) error:', e.message);
@@ -410,16 +419,20 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
     } catch (e) { /* non-blocking */ }
   }
 
-  // Push to the driver
+  // Push to the driver (Web Push + FCM)
   if (driver.user_id) {
     try {
-      await sendPushToUser(driver.user_id, {
+      const pushPayload = {
         title: 'New Order Assigned',
         body:  `You have a new delivery: ${order.order_number} to ${order.recipient_name}`,
         url:   '/driver/orders',
         tag:   `assigned-${order.id}`,
         data:  { orderId: order.id, orderNumber: order.order_number },
-      });
+      };
+      await sendPushToUser(driver.user_id, pushPayload);
+      await sendFCMToUser(driver.user_id, pushPayload).catch(e =>
+        console.error('[Notify] FCM (driver assign) error:', e.message)
+      );
     } catch (e) { /* non-blocking */ }
   }
 
@@ -579,7 +592,7 @@ export async function sendCustomNotification({ channels = [], phone, email, mess
     try {
       const { sendNotificationEmail } = await import('./email.js');
       const r = await sendNotificationEmail({
-        to: email, subject: subject || 'Notification from Trasealla',
+        to: email, subject: subject || 'Notification from Traseallo',
         title: subject || 'Notification',
         body: `<p>${message}</p>`,
         tenantId,
@@ -595,12 +608,15 @@ export async function sendCustomNotification({ channels = [], phone, email, mess
 
   if (channels.includes('push') && userId) {
     try {
-      const r = await sendPushToUser(userId, {
+      const pushPayload = {
         title: subject || 'Notification',
         body:  message,
         url:   orderId ? `/orders/${orderId}` : '/',
-      });
+      };
+      const r = await sendPushToUser(userId, pushPayload);
       results.push = r;
+      // Also send via FCM to mobile devices
+      await sendFCMToUser(userId, pushPayload).catch(() => {});
     } catch (e) { results.push = { success: false, error: e.message }; }
   }
 

@@ -54,7 +54,7 @@ function getTransporter() {
         console.error('  EMAIL AUTH FAILED — check your EMAIL_USER / EMAIL_PASS');
         console.error('═══════════════════════════════════════════════════════════');
         console.error('  For Office 365:');
-        console.error('  1. admin.microsoft.com → Users → Active users → noreply@trasealla.com');
+        console.error('  1. admin.microsoft.com → Users → Active users → noreply@traseallo.com');
         console.error('  2. Mail tab → Manage email apps → Enable "Authenticated SMTP"');
         console.error('  OR use App Password if MFA is enabled');
         console.error('═══════════════════════════════════════════════════════════\n');
@@ -68,7 +68,7 @@ function getTransporter() {
 
 /**
  * Get the "From" display name for a tenant.
- * Falls back to: tenant.name → EMAIL_NAME env → "Trasealla Solutions"
+ * Falls back to: tenant.name → EMAIL_NAME env → "Traseallo Solutions"
  */
 async function getFromName(tenantId) {
   if (tenantId) {
@@ -86,7 +86,7 @@ async function getFromName(tenantId) {
       }
     } catch (e) { /* ignore, use fallback */ }
   }
-  return config.smtp.fromName || 'Trasealla Solutions';
+  return config.smtp.fromName || 'Traseallo Solutions';
 }
 
 /**
@@ -95,7 +95,7 @@ async function getFromName(tenantId) {
  */
 function getBaseUrl() {
   if (config.frontendUrl && config.frontendUrl !== 'http://localhost:5173') return config.frontendUrl;
-  if (process.env.NODE_ENV === 'production') return 'https://delivery.trasealla.com';
+  if (process.env.NODE_ENV === 'production') return 'https://delivery.traseallo.com';
   return config.frontendUrl || 'http://localhost:5173';
 }
 
@@ -121,7 +121,7 @@ function absoluteLogoUrl(rawUrl) {
  * Get tenant branding (name + logo URL).
  */
 async function getTenantBranding(tenantId) {
-  const systemLogoUrl = `${getBaseUrl()}/assets/images/logos/trasealla_logo_logistics_without_bg.png`;
+  const systemLogoUrl = `${getBaseUrl()}/assets/images/logos/traseallo_logo_logistics_without_bg.png`;
   if (tenantId) {
     try {
       const rows = await query('SELECT name, logo_url, settings FROM tenants WHERE id = ?', [tenantId]);
@@ -132,13 +132,13 @@ async function getTenantBranding(tenantId) {
             ? (typeof rows[0].settings === 'string' ? JSON.parse(rows[0].settings) : rows[0].settings)
             : {};
         } catch (e) { /* ignore */ }
-        const name = settings.company_name || rows[0].name || 'Trasealla Solutions';
+        const name = settings.company_name || rows[0].name || 'Traseallo Solutions';
         const logoUrl = absoluteLogoUrl(rows[0].logo_url) || systemLogoUrl;
         return { name, logoUrl, isSystem: false };
       }
     } catch (e) { /* ignore */ }
   }
-  return { name: 'Trasealla Solutions', logoUrl: systemLogoUrl, isSystem: true };
+  return { name: 'Traseallo Solutions', logoUrl: systemLogoUrl, isSystem: true };
 }
 
 /**
@@ -148,7 +148,7 @@ function buildEmailTemplate({
   logoUrl, logoAlt = 'Logo', accentColor = '#f97316',
   title, subtitle, bodyHtml,
   ctaText, ctaUrl, copyLink, expiryNote,
-  footerName = 'Trasealla Solutions', isSystem = true,
+  footerName = 'Traseallo Solutions', isSystem = true,
 }) {
   const logoBlock = `
     <table cellpadding="0" cellspacing="0" style="display:inline-table;">
@@ -198,8 +198,8 @@ function buildEmailTemplate({
     </table>` : '';
 
   const footerHtml = isSystem
-    ? `Trasealla Solutions &nbsp;&bull;&nbsp; <a href="https://trasealla.com" style="color:#f97316;text-decoration:none;font-weight:500;">trasealla.com</a>`
-    : `${footerName} &nbsp;&bull;&nbsp; Powered by <a href="https://trasealla.com" style="color:#f97316;text-decoration:none;font-weight:500;">Trasealla Solutions</a>`;
+    ? `Traseallo Solutions &nbsp;&bull;&nbsp; <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">traseallo.com</a>`
+    : `${footerName} &nbsp;&bull;&nbsp; Powered by <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">Traseallo Solutions</a>`;
 
   return `<!DOCTYPE html>
 <html lang="en">

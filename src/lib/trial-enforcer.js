@@ -84,7 +84,7 @@ export async function enforceTrialExpiry() {
                   <p>Your trial period expired ${daysOverdue} days ago, and your account has been suspended.</p>
                   <p>All API access has been disabled. Your data is safe and will be retained for 30 days.</p>
                   <p>To restore access, please subscribe to a plan:</p>
-                  <a href="https://trasealla.com/pricing" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">View Plans & Subscribe</a>
+                  <a href="https://traseallo.com/pricing" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">View Plans & Subscribe</a>
                   <p style="margin-top:20px;color:#6b7280;">If you have any questions, contact our support team.</p>
                 `);
                 await sendEmail({
@@ -113,7 +113,7 @@ export async function enforceTrialExpiry() {
                 <p>Hi <strong>${tenant.name}</strong>,</p>
                 <p>Your trial period has ended. You have <strong>${graceDaysLeft} day(s)</strong> remaining in your grace period before your account is suspended.</p>
                 <p>Subscribe now to avoid any interruption:</p>
-                <a href="https://trasealla.com/pricing" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Subscribe Now</a>
+                <a href="https://traseallo.com/pricing" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Subscribe Now</a>
                 <p style="margin-top:20px;color:#6b7280;">Your data and settings will be preserved.</p>
               `);
               await sendEmail({
@@ -140,7 +140,7 @@ export async function enforceTrialExpiry() {
                 <p>Hi <strong>${tenant.name}</strong>,</p>
                 <p>Your trial expires in <strong>${daysRemaining} day(s)</strong>.</p>
                 <p>Subscribe before your trial ends to keep uninterrupted access:</p>
-                <a href="https://trasealla.com/pricing" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Choose a Plan</a>
+                <a href="https://traseallo.com/pricing" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Choose a Plan</a>
               `);
               await sendEmail({
                 to: tenant.email,

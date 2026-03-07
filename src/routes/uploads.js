@@ -15,6 +15,7 @@ const ensureDir = (dir) => { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recurs
 ensureDir(path.join(UPLOADS_DIR, 'logos'));
 ensureDir(path.join(UPLOADS_DIR, 'drivers'));
 ensureDir(path.join(UPLOADS_DIR, 'proofs'));
+ensureDir(path.join(UPLOADS_DIR, 'signatures'));
 
 /* ── Multer Factories ─────────────────────────────────────── */
 const ALLOWED_IMAGE = /\.(jpg|jpeg|png|webp)$/i;
@@ -46,6 +47,7 @@ function makeUpload(subfolder, maxSizeMB = 5) {
 const logoUpload  = makeUpload('logos', 2);
 const driverPhoto = makeUpload('drivers', 5);
 const proofPhoto  = makeUpload('proofs', 10);
+const signaturePhoto = makeUpload('signatures', 5);
 
 /* ── POST /api/uploads/logo/:variant — company logo upload (colored or white) ── */
 router.post('/logo/:variant?', logoUpload.single('file'), async (req, res) => {
@@ -127,6 +129,32 @@ router.post('/orders/:id/proof', proofPhoto.single('file'), async (req, res) => 
     return res.json({ success: true, url, message: 'Proof of delivery uploaded' });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message || 'Proof upload failed' });
+  }
+});
+
+/* ── POST /api/uploads/orders/:id/signature — Recipient signature capture ── */
+router.post('/orders/:id/signature', signaturePhoto.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const [order] = await query(
+      'SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const url = `/uploads/signatures/${req.file.filename}`;
+    // Store signature URL — try signature_url column first, fall back to notes if column missing
+    try {
+      await execute('UPDATE orders SET signature_url = ? WHERE id = ? AND tenant_id = ?',
+        [url, req.params.id, req.tenantId]);
+    } catch (colErr) {
+      // Column may not exist yet — store in notes as fallback
+      await execute(
+        `UPDATE orders SET notes = CONCAT(COALESCE(notes,''), '\nSignature: ', ?) WHERE id = ? AND tenant_id = ?`,
+        [url, req.params.id, req.tenantId]
+      );
+    }
+    return res.json({ success: true, url, message: 'Signature uploaded' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Signature upload failed' });
   }
 });
 

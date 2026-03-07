@@ -1,10 +1,10 @@
 /**
- * Seed default credentials for Trasealla Solutions Platform
+ * Seed default credentials for Traseallo Solutions Platform
  * Run: node src/seeds/seed-defaults.mjs
  * 
  * Credentials created:
  *  - Delivery login  (/login):             admin / Admin@123
- *  - Super admin     (/super-admin/login): info@trasealla.com / ALPHa251611@
+ *  - Super admin     (/super-admin/login): info@traseallo.com / ALPHa251611@
  */
 import 'dotenv/config';
 import mysql from 'mysql2/promise';
@@ -15,7 +15,7 @@ const conn = await mysql.createConnection({
   port: process.env.DB_PORT || 3306,
   user: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || 'RootPassword123!',
-  database: process.env.DB_NAME || 'trasealla_delivery',
+  database: process.env.DB_NAME || 'traseallo_delivery',
   multipleStatements: true,
 });
 
@@ -34,9 +34,9 @@ try {
   // 3. Ensure default tenant exists
   await conn.execute(`
     INSERT IGNORE INTO tenants (id, name, slug, status, phone, email, city, country)
-    VALUES (1, 'Trasealla Solutions', 'trasealla', 'active', '+971500000000', 'admin@trasealla.com', 'Dubai', 'UAE')
+    VALUES (1, 'Traseallo Solutions', 'traseallo', 'active', '+971500000000', 'admin@traseallo.com', 'Dubai', 'UAE')
   `);
-  console.log('✓ Default tenant ready (id=1, Trasealla Solutions)');
+  console.log('✓ Default tenant ready (id=1, Traseallo Solutions)');
 
   // 4. Ensure super_admins table exists
   await conn.execute(`
@@ -63,16 +63,16 @@ try {
   // 6. Insert admin user
   await conn.execute(`
     INSERT IGNORE INTO users (tenant_id, full_name, username, email, password, role, is_active, is_owner)
-    VALUES (1, 'Trasealla Admin', 'admin', 'admin@trasealla.com', ?, 'admin', TRUE, TRUE)
+    VALUES (1, 'Traseallo Admin', 'admin', 'admin@traseallo.com', ?, 'admin', TRUE, TRUE)
   `, [adminHash]);
   console.log('✓ Admin user ready  → username: admin  / password: Admin@123');
 
   // 7. Insert super admin
   await conn.execute(`
     INSERT IGNORE INTO super_admins (username, email, password, full_name, role, is_active)
-    VALUES ('superadmin', 'info@trasealla.com', ?, 'Super Admin', 'super_admin', TRUE)
+    VALUES ('superadmin', 'info@traseallo.com', ?, 'Super Admin', 'super_admin', TRUE)
   `, [superHash]);
-  console.log('✓ Super admin ready → email: info@trasealla.com / password: ALPHa251611@');
+  console.log('✓ Super admin ready → email: info@traseallo.com / password: ALPHa251611@');
 
   // 8. Print final state
   const [users] = await conn.execute('SELECT id, username, email, role FROM users');

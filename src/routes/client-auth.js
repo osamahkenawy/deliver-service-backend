@@ -166,7 +166,7 @@ router.post('/register', async (req, res) => {
       to: email,
       tenantId: tenant.id,
       subject: 'Verify your merchant account',
-      title: 'Welcome to ' + (tenant.name || 'Trasealla Solutions'),
+      title: 'Welcome to ' + (tenant.name || 'Traseallo Solutions'),
       body: `
         <p>Hi <strong>${full_name}</strong>,</p>
         <p>Thank you for registering as a merchant. Please verify your email address to activate your account.</p>

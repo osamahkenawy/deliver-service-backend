@@ -5,7 +5,7 @@ import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client
 import path from 'path';
 import crypto from 'crypto';
 
-const BUCKET  = process.env.AWS_BUCKET_NAME  || 'trasealla-delivery';
+const BUCKET  = process.env.AWS_BUCKET_NAME  || 'traseallo-delivery';
 const REGION  = process.env.AWS_REGION        || 'us-east-1';
 
 const s3 = new S3Client({

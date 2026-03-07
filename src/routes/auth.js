@@ -21,7 +21,8 @@ router.post('/login', async (req, res) => {
              u.role, u.is_active, u.is_owner, u.avatar_url,
              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
-             t.industry as tenant_type
+             t.industry as tenant_type,
+             dr.id as driver_id
       FROM users u
       LEFT JOIN tenants t ON u.tenant_id = t.id
       LEFT JOIN drivers dr ON dr.user_id = u.id
@@ -113,6 +114,111 @@ router.post('/login', async (req, res) => {
   }
 });
 
+// POST /api/auth/driver-login  — Mobile app driver-only login
+router.post('/driver-login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ success: false, message: 'Username/email/phone and password are required' });
+    }
+
+    // Find user with driver role, matching by username, email, or driver phone/email
+    const users = await query(
+      `SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.full_name,
+              u.role, u.is_active, u.avatar_url,
+              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
+              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
+              d.id as driver_id
+       FROM users u
+       LEFT JOIN tenants t ON u.tenant_id = t.id
+       LEFT JOIN drivers d ON d.user_id = u.id
+       WHERE u.role = 'driver'
+         AND (u.username = ? OR u.email = ? OR d.phone = ? OR d.email = ?)`,
+      [username, username, username, username]
+    );
+
+    if (!users.length) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+
+    const user = users[0];
+    if (!user.is_active) {
+      return res.status(403).json({ success: false, message: 'Account is inactive. Contact your administrator.' });
+    }
+    if (user.tenant_status === 'suspended') {
+      return res.status(403).json({ success: false, message: 'Account suspended. Contact support.' });
+    }
+
+    const valid = await bcrypt.compare(password, user.password);
+    if (!valid) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+
+    // Generate token
+    const token = generateToken(user);
+    await execute('UPDATE users SET last_login_at = NOW() WHERE id = ?', [user.id]);
+
+    // Load full driver profile
+    const [driver] = await query(
+      `SELECT d.*, z.name as zone_name,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id) as total_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as delivered_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND DATE(o.created_at) = CURDATE()) as orders_today,
+              (SELECT COALESCE(SUM(o.delivery_fee),0) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as total_earned
+       FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       WHERE d.user_id = ? AND d.tenant_id = ?`,
+      [user.id, user.tenant_id]
+    );
+
+    res.json({
+      success: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        full_name: user.full_name,
+        role: 'driver',
+        tenant_id: user.tenant_id,
+        avatar_url: user.avatar_url,
+        tenant: {
+          id: user.tenant_id,
+          name: user.tenant_name,
+          slug: user.tenant_slug,
+          logo_url: user.tenant_logo,
+          logo_url_white: user.tenant_logo_white,
+        },
+      },
+      driver: driver ? {
+        id: driver.id,
+        full_name: driver.full_name,
+        phone: driver.phone,
+        email: driver.email,
+        photo_url: driver.photo_url || driver.avatar_url,
+        vehicle_type: driver.vehicle_type,
+        vehicle_plate: driver.vehicle_plate,
+        vehicle_model: driver.vehicle_model,
+        vehicle_color: driver.vehicle_color,
+        status: driver.status,
+        rating: driver.rating,
+        zone_id: driver.zone_id,
+        zone_name: driver.zone_name,
+        total_deliveries: driver.total_deliveries,
+        active_orders: driver.active_orders,
+        total_orders: driver.total_orders,
+        delivered_orders: driver.delivered_orders,
+        orders_today: driver.orders_today,
+        total_earned: driver.total_earned,
+      } : null,
+    });
+  } catch (err) {
+    console.error('Driver login error:', err);
+    return res.status(500).json({ success: false, message: 'Login failed' });
+  }
+});
+
 // GET /api/auth/session
 router.get('/session', authMiddleware, async (req, res) => {
   try {
@@ -121,9 +227,11 @@ router.get('/session', authMiddleware, async (req, res) => {
               u.is_active, u.is_owner, u.avatar_url,
               t.name as tenant_name, t.slug as tenant_slug, t.industry as tenant_type,
               t.status as tenant_status, t.logo_url as tenant_logo,
-              t.logo_url_white as tenant_logo_white
+              t.logo_url_white as tenant_logo_white,
+              dr.id as driver_id
        FROM users u
        LEFT JOIN tenants t ON u.tenant_id = t.id
+       LEFT JOIN drivers dr ON dr.user_id = u.id
        WHERE u.id = ?`,
       [req.user.id]
     );
@@ -211,11 +319,11 @@ router.get('/branding', async (req, res) => {
       );
     }
     if (!tenantRow) {
-      return res.json({ success: true, data: { name: 'Trasealla Solutions', logo_url: null, logo_url_white: null } });
+      return res.json({ success: true, data: { name: 'Traseallo Solutions', logo_url: null, logo_url_white: null } });
     }
     return res.json({ success: true, data: { name: tenantRow.name, logo_url: tenantRow.logo_url, logo_url_white: tenantRow.logo_url_white } });
   } catch (err) {
-    return res.json({ success: true, data: { name: 'Trasealla Solutions', logo_url: null, logo_url_white: null } });
+    return res.json({ success: true, data: { name: 'Traseallo Solutions', logo_url: null, logo_url_white: null } });
   }
 });
 

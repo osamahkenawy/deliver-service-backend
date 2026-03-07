@@ -186,10 +186,9 @@ router.post('/start-trial', async (req, res) => {
 async function sendContactConfirmationEmail({ firstName, lastName, email, subject }) {
   const name = [firstName, lastName].filter(Boolean).join(' ');
 
-  // Use backend-served logos (copied from TrasealioLandingPage assets)
-  const backendBase = process.env.BACKEND_URL || 'https://delivery.trasealla.com';
-  const trasealioLogoUrl = `${backendBase}/uploads/logos/email/trasealio-logo.png`;
-  const traseallaLogoUrl = `${backendBase}/uploads/logos/email/trasealla-main.png`;
+  // Use backend-served logos (copied from trasealloLandingPage assets)
+  const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
+  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-main.png`;
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -199,14 +198,14 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
     <tr><td align="center">
       <table width="520" cellpadding="0" cellspacing="0" style="max-width:520px;width:100%;">
 
-        <!-- Trasealio Logo with white background -->
+        <!-- traseallo Logo with white background -->
         <tr>
           <td align="center" style="padding:0 0 28px;">
             <table cellpadding="0" cellspacing="0" style="display:inline-table;">
               <tr>
                 <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
                            box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
-                  <img src="${trasealioLogoUrl}" alt="Trasealio" height="44"
+                  <img src="${trasealloLogoUrl}" alt="traseallo" height="44"
                        style="display:block;height:44px;width:auto;max-width:220px;" />
                 </td>
               </tr>
@@ -237,8 +236,8 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
                     </p>
                     <p style="font-size:14px;color:#6b7280;line-height:1.6;margin:24px 0 0;padding-top:16px;border-top:1px solid #e5e7eb;">
                       Best regards,<br/>
-                      <strong>The Trasealio Team</strong><br/>
-                      <a href="mailto:info@trasealio.com" style="color:#1B3A5C;">info@trasealio.com</a>
+                      <strong>The traseallo Team</strong><br/>
+                      <a href="mailto:info@traseallo.com" style="color:#1B3A5C;">info@traseallo.com</a>
                     </p>
                   </div>
                 </td>
@@ -249,7 +248,7 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
               <tr>
                 <td style="padding:20px 40px;text-align:center;">
                   <p style="margin:0;font-size:12px;color:#9ca3af;">
-                    ${new Date().getFullYear()} &copy; Trasealio. All rights reserved.
+                    ${new Date().getFullYear()} &copy; traseallo. All rights reserved.
                   </p>
                 </td>
               </tr>
@@ -257,7 +256,7 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
           </td>
         </tr>
 
-        <!-- "A product of Trasealla" section -->
+        <!-- "A product of Traseallo" section -->
         <tr>
           <td align="center" style="padding:28px 0 0;">
             <table cellpadding="0" cellspacing="0">
@@ -273,7 +272,7 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
                   A Product of
                 </td>
                 <td style="padding:0 0 0 12px;vertical-align:middle;">
-                  <img src="${traseallaLogoUrl}" alt="Trasealla" height="28"
+                  <img src="${trasealloLogoUrl}" alt="Traseallo" height="28"
                        style="display:block;height:28px;width:auto;" />
                 </td>
               </tr>
@@ -289,9 +288,9 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
 
   return sendEmail({
     to: email,
-    subject: 'We received your message — Trasealio',
+    subject: 'We received your message — traseallo',
     html,
-    fromName: 'Trasealio',
+    fromName: 'traseallo',
   });
 }
 

@@ -108,6 +108,39 @@ router.get('/locations/live', async (req, res) => {
   }
 });
 
+// GET /api/drivers/me — Current driver's own profile (for mobile app)
+router.get('/me', async (req, res) => {
+  try {
+    // Find driver record linked to the authenticated user
+    const [driver] = await query(
+      `SELECT d.*, z.name as zone_name,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id) as total_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as delivered_orders,
+              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND DATE(o.created_at) = CURDATE()) as orders_today,
+              (SELECT COALESCE(SUM(o.delivery_fee),0) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as total_earned,
+              (SELECT recorded_at FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_ping,
+              (SELECT lat FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_lat,
+              (SELECT lng FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_lng
+       FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       WHERE d.user_id = ? AND d.tenant_id = ?`,
+      [req.user.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const recentOrders = await query(
+      `SELECT id, order_number, status, recipient_name, recipient_emirate, delivery_fee, created_at
+       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 15`,
+      [driver.id, req.tenantId]
+    );
+    return res.json({ success: true, data: { ...driver, recent_orders: recentOrders } });
+  } catch (err) {
+    console.error('Driver /me error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch driver profile' });
+  }
+});
+
 // GET /api/drivers/:id
 router.get('/:id', async (req, res) => {
   try {

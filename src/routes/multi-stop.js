@@ -1,0 +1,622 @@
+/**
+ * Multi-Stop Delivery Routes
+ * 
+ * Handles:
+ *  1. Creating orders with multiple stops
+ *  2. Managing individual stop status (arrived → completed/failed/skipped)
+ *  3. Driver route: aggregated view of all pending stops across assigned orders
+ *  4. Reordering stops within an order
+ *  5. Adding/removing stops from an existing order
+ *
+ * Mounted at: /api/orders (embedded in orders context)
+ * Standalone: /api/multi-stop
+ */
+import express from 'express';
+import { query, execute } from '../lib/database.js';
+import { authMiddleware } from '../middleware/auth.js';
+
+const router = express.Router();
+router.use(authMiddleware);
+
+/* ═══════════════════════════════════════════════════════════════
+   ENSURE SCHEMA — idempotent table creation on startup
+   ═══════════════════════════════════════════════════════════════ */
+async function ensureOrderStopsTable() {
+  await execute(`
+    CREATE TABLE IF NOT EXISTS order_stops (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id INT NOT NULL,
+      order_id INT NOT NULL,
+      sequence_number INT NOT NULL DEFAULT 1,
+      stop_type ENUM('pickup','delivery','return') DEFAULT 'delivery',
+      contact_name VARCHAR(255),
+      contact_phone VARCHAR(50),
+      address TEXT NOT NULL,
+      area VARCHAR(100),
+      emirate VARCHAR(100) DEFAULT 'Dubai',
+      lat DECIMAL(10,8) DEFAULT NULL,
+      lng DECIMAL(11,8) DEFAULT NULL,
+      special_instructions TEXT,
+      cod_amount DECIMAL(10,2) DEFAULT 0.00,
+      cod_collected TINYINT DEFAULT 0,
+      status ENUM('pending','arrived','completed','failed','skipped') DEFAULT 'pending',
+      arrived_at TIMESTAMP NULL DEFAULT NULL,
+      completed_at TIMESTAMP NULL DEFAULT NULL,
+      failed_at TIMESTAMP NULL DEFAULT NULL,
+      failure_reason VARCHAR(500),
+      signature_url VARCHAR(500),
+      proof_photo_url VARCHAR(500),
+      notes TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_order_stops_order (order_id),
+      INDEX idx_order_stops_tenant (tenant_id),
+      INDEX idx_order_stops_status (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+}
+ensureOrderStopsTable().catch(e => console.error('order_stops schema:', e.message));
+
+
+/* ═══════════════════════════════════════════════════════════════
+   1. GET /api/multi-stop/orders/:orderId/stops
+      Fetch all stops for an order (sorted by sequence)
+   ═══════════════════════════════════════════════════════════════ */
+router.get('/orders/:orderId/stops', async (req, res) => {
+  try {
+    const stops = await query(
+      `SELECT * FROM order_stops
+       WHERE order_id = ? AND tenant_id = ?
+       ORDER BY sequence_number ASC`,
+      [req.params.orderId, req.tenantId]
+    );
+    // Also get the parent order summary
+    const [order] = await query(
+      `SELECT id, order_number, status, is_multi_stop, total_stops, completed_stops,
+              sender_name, sender_phone, sender_address, sender_lat, sender_lng,
+              driver_id, cod_amount, delivery_fee
+       FROM orders WHERE id = ? AND tenant_id = ?`,
+      [req.params.orderId, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    return res.json({ success: true, data: { order, stops } });
+  } catch (err) {
+    console.error('Get order stops error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch stops' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   2. POST /api/multi-stop/orders/:orderId/stops
+      Add one or more stops to an order
+      Body: { stops: [{ contact_name, contact_phone, address, ... }] }
+   ═══════════════════════════════════════════════════════════════ */
+router.post('/orders/:orderId/stops', async (req, res) => {
+  try {
+    const { stops } = req.body;
+    if (!Array.isArray(stops) || !stops.length) {
+      return res.status(400).json({ success: false, message: 'stops array is required' });
+    }
+
+    const [order] = await query(
+      'SELECT id, tenant_id FROM orders WHERE id = ? AND tenant_id = ?',
+      [req.params.orderId, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Get current max sequence
+    const [maxSeq] = await query(
+      'SELECT COALESCE(MAX(sequence_number), 0) as maxSeq FROM order_stops WHERE order_id = ?',
+      [req.params.orderId]
+    );
+    let seq = maxSeq.maxSeq;
+
+    const insertedIds = [];
+    for (const stop of stops) {
+      if (!stop.address) continue;
+      seq++;
+      const result = await execute(
+        `INSERT INTO order_stops
+         (tenant_id, order_id, sequence_number, stop_type, contact_name, contact_phone,
+          address, area, emirate, lat, lng, special_instructions, cod_amount, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.tenantId, req.params.orderId, seq,
+          stop.stop_type || 'delivery',
+          stop.contact_name || null, stop.contact_phone || null,
+          stop.address, stop.area || null, stop.emirate || 'Dubai',
+          stop.lat || null, stop.lng || null,
+          stop.special_instructions || null,
+          parseFloat(stop.cod_amount) || 0,
+          stop.notes || null
+        ]
+      );
+      insertedIds.push(result.insertId);
+    }
+
+    // Update order multi-stop flags
+    const [countRow] = await query(
+      'SELECT COUNT(*) as cnt FROM order_stops WHERE order_id = ?', [req.params.orderId]
+    );
+    const totalStops = countRow.cnt;
+    await execute(
+      'UPDATE orders SET is_multi_stop = ?, total_stops = ? WHERE id = ?',
+      [totalStops > 1 ? 1 : 0, totalStops, req.params.orderId]
+    );
+
+    // If all stops were skipped (no address), return early
+    if (insertedIds.length === 0) {
+      return res.status(201).json({ success: true, data: [], total_stops: totalStops });
+    }
+    const newStops = await query(
+      'SELECT * FROM order_stops WHERE id IN (?) ORDER BY sequence_number',
+      [insertedIds]
+    );
+    return res.status(201).json({ success: true, data: newStops, total_stops: totalStops });
+  } catch (err) {
+    console.error('Add stops error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to add stops' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   3a. PUT /api/multi-stop/orders/:orderId/stops/reorder
+       Reorder stops: { stop_ids: [3, 1, 2] }  — new sequence
+       ⚠ MUST be registered BEFORE :stopId params
+   ═══════════════════════════════════════════════════════════════ */
+router.put('/orders/:orderId/stops/reorder', async (req, res) => {
+  try {
+    const { stop_ids } = req.body;
+    if (!Array.isArray(stop_ids) || !stop_ids.length) {
+      return res.status(400).json({ success: false, message: 'stop_ids array is required' });
+    }
+
+    // Verify all IDs belong to this order
+    const existing = await query(
+      'SELECT id FROM order_stops WHERE order_id = ? AND tenant_id = ?',
+      [req.params.orderId, req.tenantId]
+    );
+    const existingIds = new Set(existing.map(s => s.id));
+    for (const id of stop_ids) {
+      if (!existingIds.has(id)) {
+        return res.status(400).json({ success: false, message: `Stop ${id} does not belong to this order` });
+      }
+    }
+
+    // Update sequences
+    for (let i = 0; i < stop_ids.length; i++) {
+      await execute(
+        'UPDATE order_stops SET sequence_number = ? WHERE id = ? AND order_id = ?',
+        [i + 1, stop_ids[i], req.params.orderId]
+      );
+    }
+
+    const stops = await query(
+      'SELECT * FROM order_stops WHERE order_id = ? ORDER BY sequence_number ASC',
+      [req.params.orderId]
+    );
+    return res.json({ success: true, data: stops });
+  } catch (err) {
+    console.error('Reorder stops error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to reorder stops' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   3b. PUT /api/multi-stop/orders/:orderId/stops/:stopId
+       Update a single stop (address, instructions, etc.)
+   ═══════════════════════════════════════════════════════════════ */
+router.put('/orders/:orderId/stops/:stopId', async (req, res) => {
+  try {
+    const [stop] = await query(
+      'SELECT * FROM order_stops WHERE id = ? AND order_id = ? AND tenant_id = ?',
+      [req.params.stopId, req.params.orderId, req.tenantId]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+    if (stop.status !== 'pending') {
+      return res.status(400).json({ success: false, message: 'Can only edit pending stops' });
+    }
+
+    const {
+      contact_name, contact_phone, address, area, emirate,
+      lat, lng, special_instructions, cod_amount, stop_type, notes
+    } = req.body;
+
+    await execute(
+      `UPDATE order_stops SET
+        contact_name = COALESCE(?, contact_name),
+        contact_phone = COALESCE(?, contact_phone),
+        address = COALESCE(?, address),
+        area = COALESCE(?, area),
+        emirate = COALESCE(?, emirate),
+        lat = COALESCE(?, lat),
+        lng = COALESCE(?, lng),
+        special_instructions = COALESCE(?, special_instructions),
+        cod_amount = COALESCE(?, cod_amount),
+        stop_type = COALESCE(?, stop_type),
+        notes = COALESCE(?, notes)
+       WHERE id = ?`,
+      [
+        contact_name ?? null, contact_phone ?? null, address ?? null,
+        area ?? null, emirate ?? null, lat ?? null, lng ?? null,
+        special_instructions ?? null,
+        cod_amount != null ? parseFloat(cod_amount) : null,
+        stop_type ?? null, notes ?? null,
+        req.params.stopId
+      ]
+    );
+
+    const [updated] = await query('SELECT * FROM order_stops WHERE id = ?', [req.params.stopId]);
+    return res.json({ success: true, data: updated });
+  } catch (err) {
+    console.error('Update stop error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update stop' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   4. DELETE /api/multi-stop/orders/:orderId/stops/:stopId
+      Remove a pending stop
+   ═══════════════════════════════════════════════════════════════ */
+router.delete('/orders/:orderId/stops/:stopId', async (req, res) => {
+  try {
+    const [stop] = await query(
+      'SELECT * FROM order_stops WHERE id = ? AND order_id = ? AND tenant_id = ?',
+      [req.params.stopId, req.params.orderId, req.tenantId]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+    if (stop.status !== 'pending') {
+      return res.status(400).json({ success: false, message: 'Can only delete pending stops' });
+    }
+
+    await execute('DELETE FROM order_stops WHERE id = ?', [req.params.stopId]);
+
+    // Re-sequence the remaining stops
+    const remaining = await query(
+      'SELECT id FROM order_stops WHERE order_id = ? ORDER BY sequence_number ASC',
+      [req.params.orderId]
+    );
+    for (let i = 0; i < remaining.length; i++) {
+      await execute('UPDATE order_stops SET sequence_number = ? WHERE id = ?', [i + 1, remaining[i].id]);
+    }
+
+    // Update order multi-stop flags
+    const totalStops = remaining.length;
+    await execute(
+      'UPDATE orders SET is_multi_stop = ?, total_stops = ? WHERE id = ?',
+      [totalStops > 1 ? 1 : 0, totalStops, req.params.orderId]
+    );
+
+    return res.json({ success: true, message: 'Stop removed', total_stops: totalStops });
+  } catch (err) {
+    console.error('Delete stop error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete stop' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   5. PATCH /api/multi-stop/orders/:orderId/stops/:stopId/status
+      Driver updates a stop: arrived → completed / failed / skipped
+      Body: { status, failure_reason?, notes?, lat?, lng?, signature_url?, proof_photo_url? }
+   ═══════════════════════════════════════════════════════════════ */
+const STOP_TRANSITIONS = {
+  pending:   ['arrived', 'skipped'],
+  arrived:   ['completed', 'failed', 'skipped'],
+  completed: [],
+  failed:    ['pending'],  // allow retry
+  skipped:   ['pending'],  // allow retry
+};
+
+router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
+  try {
+    const { status, failure_reason, notes, lat, lng, signature_url, proof_photo_url } = req.body;
+    if (!status) return res.status(400).json({ success: false, message: 'status is required' });
+
+    const [stop] = await query(
+      'SELECT * FROM order_stops WHERE id = ? AND order_id = ? AND tenant_id = ?',
+      [req.params.stopId, req.params.orderId, req.tenantId]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    // Validate transition
+    const allowed = STOP_TRANSITIONS[stop.status] || [];
+    if (!allowed.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot change stop from "${stop.status}" to "${status}". Allowed: ${allowed.join(', ') || 'none'}`
+      });
+    }
+
+    // Build the update
+    const sets = ['status = ?'];
+    const vals = [status];
+
+    if (status === 'arrived') {
+      sets.push('arrived_at = NOW()');
+    }
+    if (status === 'completed') {
+      sets.push('completed_at = NOW()');
+      if (stop.cod_amount > 0) {
+        sets.push('cod_collected = 1');
+      }
+    }
+    if (status === 'failed') {
+      sets.push('failed_at = NOW()');
+      if (failure_reason) { sets.push('failure_reason = ?'); vals.push(failure_reason); }
+    }
+    if (status === 'pending') {
+      // Retry — clear timestamps
+      sets.push('arrived_at = NULL, completed_at = NULL, failed_at = NULL, failure_reason = NULL');
+    }
+    if (signature_url) { sets.push('signature_url = ?'); vals.push(signature_url); }
+    if (proof_photo_url) { sets.push('proof_photo_url = ?'); vals.push(proof_photo_url); }
+    if (notes) { sets.push('notes = ?'); vals.push(notes); }
+
+    vals.push(req.params.stopId);
+    await execute(`UPDATE order_stops SET ${sets.join(', ')} WHERE id = ?`, vals);
+
+    // Update order completed_stops counter
+    const [completedRow] = await query(
+      "SELECT COUNT(*) as cnt FROM order_stops WHERE order_id = ? AND status = 'completed'",
+      [req.params.orderId]
+    );
+    await execute(
+      'UPDATE orders SET completed_stops = ? WHERE id = ?',
+      [completedRow.cnt, req.params.orderId]
+    );
+
+    // Check if ALL stops are now completed → auto-complete the order
+    const [totalRow] = await query(
+      'SELECT COUNT(*) as total FROM order_stops WHERE order_id = ?',
+      [req.params.orderId]
+    );
+    const [pendingRow] = await query(
+      "SELECT COUNT(*) as cnt FROM order_stops WHERE order_id = ? AND status NOT IN ('completed','skipped')",
+      [req.params.orderId]
+    );
+
+    let orderAutoCompleted = false;
+    if (pendingRow.cnt === 0 && totalRow.total > 0) {
+      // All stops are done (completed or skipped)
+      const [order] = await query('SELECT status FROM orders WHERE id = ?', [req.params.orderId]);
+      if (order && !['delivered','cancelled','returned'].includes(order.status)) {
+        await execute(
+          "UPDATE orders SET status = 'delivered', delivered_at = NOW(), completed_stops = ? WHERE id = ?",
+          [completedRow.cnt, req.params.orderId]
+        );
+        orderAutoCompleted = true;
+      }
+    }
+
+    const [updated] = await query('SELECT * FROM order_stops WHERE id = ?', [req.params.stopId]);
+    return res.json({
+      success: true,
+      data: updated,
+      order_auto_completed: orderAutoCompleted,
+      progress: { completed: completedRow.cnt, total: totalRow.total }
+    });
+  } catch (err) {
+    console.error('Update stop status error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update stop status' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   7. GET /api/multi-stop/driver/route
+      Driver's full route — all pending/arrived stops across all
+      assigned orders, sorted by sequence within each order.
+      
+      The mobile app uses this to show the driver's full route.
+   ═══════════════════════════════════════════════════════════════ */
+router.get('/driver/route', async (req, res) => {
+  try {
+    // Find the driver_id for the authenticated user
+    const [driver] = await query(
+      'SELECT id FROM drivers WHERE user_id = ? AND tenant_id = ?',
+      [req.user.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    // --- Multi-stop orders: fetch remaining stops ---
+    const multiStopOrders = await query(
+      `SELECT o.id as order_id, o.order_number, o.status as order_status,
+              o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
+              o.payment_method, o.cod_amount as order_cod_amount,
+              o.is_multi_stop, o.total_stops, o.completed_stops,
+              o.client_id
+       FROM orders o
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND o.is_multi_stop = 1
+         AND o.status IN ('assigned','picked_up','in_transit')
+       ORDER BY o.created_at ASC`,
+      [driver.id, req.tenantId]
+    );
+
+    const multiStopRoute = [];
+    for (const order of multiStopOrders) {
+      const stops = await query(
+        `SELECT * FROM order_stops
+         WHERE order_id = ? AND tenant_id = ? AND status IN ('pending','arrived')
+         ORDER BY sequence_number ASC`,
+        [order.order_id, req.tenantId]
+      );
+      multiStopRoute.push({
+        ...order,
+        stops,
+        next_stop: stops[0] || null,
+      });
+    }
+
+    // --- Single-stop orders: treat the order itself as the stop ---
+    const singleStopOrders = await query(
+      `SELECT o.id as order_id, o.order_number, o.status as order_status,
+              o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
+              o.recipient_name, o.recipient_phone, o.recipient_address, o.recipient_area,
+              o.recipient_emirate, o.recipient_lat, o.recipient_lng,
+              o.payment_method, o.cod_amount, o.delivery_fee,
+              o.special_instructions, o.is_multi_stop, o.client_id,
+              1 as total_stops, 0 as completed_stops
+       FROM orders o
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND (o.is_multi_stop = 0 OR o.is_multi_stop IS NULL)
+         AND o.status IN ('assigned','picked_up','in_transit')
+       ORDER BY o.created_at ASC`,
+      [driver.id, req.tenantId]
+    );
+
+    // Build a flat list of all stops for the route (for map rendering)
+    const allStops = [];
+    let stopIndex = 1;
+
+    for (const order of singleStopOrders) {
+      allStops.push({
+        index: stopIndex++,
+        type: 'single_order',
+        order_id: order.order_id,
+        order_number: order.order_number,
+        order_status: order.order_status,
+        stop_id: null,
+        stop_type: 'delivery',
+        status: 'pending',
+        contact_name: order.recipient_name,
+        contact_phone: order.recipient_phone,
+        address: order.recipient_address,
+        area: order.recipient_area,
+        emirate: order.recipient_emirate,
+        lat: order.recipient_lat,
+        lng: order.recipient_lng,
+        cod_amount: order.cod_amount,
+        special_instructions: order.special_instructions,
+        payment_method: order.payment_method,
+      });
+    }
+
+    for (const order of multiStopRoute) {
+      for (const stop of order.stops) {
+        allStops.push({
+          index: stopIndex++,
+          type: 'multi_stop',
+          order_id: order.order_id,
+          order_number: order.order_number,
+          order_status: order.order_status,
+          stop_id: stop.id,
+          stop_type: stop.stop_type,
+          status: stop.status,
+          sequence_number: stop.sequence_number,
+          contact_name: stop.contact_name,
+          contact_phone: stop.contact_phone,
+          address: stop.address,
+          area: stop.area,
+          emirate: stop.emirate,
+          lat: stop.lat,
+          lng: stop.lng,
+          cod_amount: stop.cod_amount,
+          special_instructions: stop.special_instructions,
+          payment_method: order.payment_method,
+        });
+      }
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        total_orders: singleStopOrders.length + multiStopRoute.length,
+        total_stops: allStops.length,
+        single_stop_orders: singleStopOrders,
+        multi_stop_orders: multiStopRoute,
+        route: allStops,  // flat list for map navigation
+      }
+    });
+  } catch (err) {
+    console.error('Driver route error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch driver route' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   8. GET /api/multi-stop/driver/route/summary
+      Quick summary for the driver dashboard card
+   ═══════════════════════════════════════════════════════════════ */
+router.get('/driver/route/summary', async (req, res) => {
+  try {
+    const [driver] = await query(
+      'SELECT id FROM drivers WHERE user_id = ? AND tenant_id = ?',
+      [req.user.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    // Count all active orders
+    const [orderCount] = await query(
+      `SELECT COUNT(*) as cnt FROM orders
+       WHERE driver_id = ? AND tenant_id = ? AND status IN ('assigned','picked_up','in_transit')`,
+      [driver.id, req.tenantId]
+    );
+
+    // Count multi-stop remaining stops
+    const [multiStopCount] = await query(
+      `SELECT COUNT(*) as cnt FROM order_stops s
+       JOIN orders o ON s.order_id = o.id
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND o.status IN ('assigned','picked_up','in_transit')
+         AND s.status IN ('pending','arrived')`,
+      [driver.id, req.tenantId]
+    );
+
+    // Count single-stop orders (treated as 1 stop each)
+    const [singleCount] = await query(
+      `SELECT COUNT(*) as cnt FROM orders
+       WHERE driver_id = ? AND tenant_id = ?
+         AND (is_multi_stop = 0 OR is_multi_stop IS NULL)
+         AND status IN ('assigned','picked_up','in_transit')`,
+      [driver.id, req.tenantId]
+    );
+
+    // Today's completed
+    const [todayCompleted] = await query(
+      `SELECT COUNT(*) as cnt FROM orders
+       WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered' AND DATE(delivered_at) = CURDATE()`,
+      [driver.id, req.tenantId]
+    );
+
+    // Total COD to collect across all active stops
+    const [codSingle] = await query(
+      `SELECT COALESCE(SUM(cod_amount), 0) as amt FROM orders
+       WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
+         AND (is_multi_stop = 0 OR is_multi_stop IS NULL)
+         AND status IN ('assigned','picked_up','in_transit')`,
+      [driver.id, req.tenantId]
+    );
+    const [codMulti] = await query(
+      `SELECT COALESCE(SUM(s.cod_amount), 0) as amt FROM order_stops s
+       JOIN orders o ON s.order_id = o.id
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND o.status IN ('assigned','picked_up','in_transit')
+         AND s.status IN ('pending','arrived')`,
+      [driver.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        active_orders: orderCount.cnt,
+        remaining_stops: singleCount.cnt + multiStopCount.cnt,
+        completed_today: todayCompleted.cnt,
+        total_cod_to_collect: parseFloat(codSingle.amt) + parseFloat(codMulti.amt),
+      }
+    });
+  } catch (err) {
+    console.error('Driver route summary error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch route summary' });
+  }
+});
+
+
+export default router;

@@ -20,7 +20,7 @@ export const tenantMiddleware = async (req, res, next) => {
       tenantId = req.user.tenant_id;
     }
     
-    // 2. From subdomain (e.g., company.crm.trasealla.com)
+    // 2. From subdomain (e.g., company.crm.traseallo.com)
     if (!tenantId) {
       const host = req.get('host');
       const subdomain = extractSubdomain(host);
@@ -82,6 +82,10 @@ export const tenantMiddleware = async (req, res, next) => {
  * Ensures a valid tenant is present in the request
  */
 export const requireTenant = (req, res, next) => {
+  // If no user is authenticated at all, return 401 before checking tenant
+  if (!req.user && !req.tenantId) {
+    return res.status(401).json({ success: false, message: 'Authentication required' });
+  }
   if (!req.tenantId && !req.user?.permissions?.platform_owner) {
     return res.status(400).json({ success: false, message: 'Tenant context required' });
   }
@@ -169,7 +173,7 @@ function extractSubdomain(host) {
   // For localhost, return null
   if (host.includes('localhost')) return null;
   
-  // For domains like company.crm.trasealla.com, return 'company'
+  // For domains like company.crm.traseallo.com, return 'company'
   if (parts.length >= 3) {
     return parts[0];
   }
