@@ -58,9 +58,15 @@ router.get('/live-locations', async (req, res) => {
               z.name as zone_name,
               dl.lat as last_lat, dl.lng as last_lng, dl.speed, dl.heading, dl.recorded_at as last_ping,
               ao.order_number as current_order,
+              ao.sender_name, ao.sender_phone as sender_phone_num, ao.sender_address,
               ao.sender_lat as pickup_lat, ao.sender_lng as pickup_lng,
               ao.recipient_lat as delivery_lat, ao.recipient_lng as delivery_lng,
-              ao.recipient_name, ao.recipient_address, ao.status as order_status
+              ao.recipient_name, ao.recipient_address, ao.status as order_status,
+              ao.is_multi_stop, ao.total_stops, ao.completed_stops, ao.pickup_status,
+              ast.stop_lat as active_stop_lat, ast.stop_lng as active_stop_lng,
+              ast.contact_name as active_stop_name, ast.address as active_stop_address,
+              ast.contact_phone as active_stop_phone, ast.sequence_number as active_stop_number,
+              ast.stop_status as active_stop_status
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
        LEFT JOIN (
@@ -69,12 +75,22 @@ router.get('/live-locations', async (req, res) => {
          WHERE id IN (SELECT MAX(id) FROM driver_locations GROUP BY driver_id)
        ) dl ON dl.driver_id = d.id
        LEFT JOIN (
-         SELECT o.driver_id, o.order_number, o.sender_lat, o.sender_lng,
-                o.recipient_lat, o.recipient_lng, o.recipient_name, o.recipient_address, o.status
+         SELECT o.driver_id, o.id as order_id, o.order_number,
+                o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
+                o.recipient_lat, o.recipient_lng, o.recipient_name, o.recipient_address, o.status,
+                o.is_multi_stop, o.total_stops, o.completed_stops, o.pickup_status
          FROM orders o
          WHERE o.status IN ('assigned','picked_up','in_transit')
            AND o.id = (SELECT MAX(o2.id) FROM orders o2 WHERE o2.driver_id = o.driver_id AND o2.status IN ('assigned','picked_up','in_transit'))
        ) ao ON ao.driver_id = d.id
+       LEFT JOIN (
+         SELECT os.order_id, os.lat as stop_lat, os.lng as stop_lng,
+                os.contact_name, os.address, os.contact_phone,
+                os.sequence_number, os.status as stop_status
+         FROM order_stops os
+         WHERE os.status IN ('pending','arrived')
+           AND os.id = (SELECT MIN(os2.id) FROM order_stops os2 WHERE os2.order_id = os.order_id AND os2.status IN ('pending','arrived'))
+       ) ast ON ast.order_id = ao.order_id
        WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'`,
       [req.tenantId]
     );

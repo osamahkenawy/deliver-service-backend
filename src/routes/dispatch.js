@@ -56,32 +56,53 @@ router.get('/', async (req, res) => {
        ORDER BY o.updated_at DESC`,
       [req.tenantId]
     );
-    // ── Fetch packages for all orders (unassigned + active) ──
+    // ── Fetch packages + stops for all orders (unassigned + active) ──
     const allOrderIds = [...unassigned, ...active].map(o => o.id);
     let packagesByOrder = {};
+    let stopsByOrder = {};
     if (allOrderIds.length > 0) {
-      const pkgs = await query(
-        `SELECT id, order_id, barcode, sequence, status, recipient_name,
-                recipient_phone, address, area, emirate, lat, lng,
-                weight_kg, cod_amount, description
-         FROM packages
-         WHERE order_id IN (?) AND tenant_id = ?
-         ORDER BY order_id, sequence ASC`,
-        [allOrderIds, req.tenantId]
-      );
+      const [pkgs, stops] = await Promise.all([
+        query(
+          `SELECT id, order_id, barcode, sequence, status, recipient_name,
+                  recipient_phone, address, area, emirate, lat, lng,
+                  weight_kg, cod_amount, description
+           FROM packages
+           WHERE order_id IN (?) AND tenant_id = ?
+           ORDER BY order_id, sequence ASC`,
+          [allOrderIds, req.tenantId]
+        ),
+        query(
+          `SELECT id, order_id, package_id, sequence_number, stop_type,
+                  contact_name, contact_phone, address, area, emirate,
+                  lat, lng, special_instructions, cod_amount, cod_collected,
+                  status, arrived_at, completed_at, failure_reason, notes
+           FROM order_stops
+           WHERE order_id IN (?) AND tenant_id = ?
+           ORDER BY order_id, sequence_number ASC`,
+          [allOrderIds, req.tenantId]
+        ),
+      ]);
       pkgs.forEach(p => {
         if (!packagesByOrder[p.order_id]) packagesByOrder[p.order_id] = [];
         packagesByOrder[p.order_id].push(p);
       });
+      stops.forEach(s => {
+        if (!stopsByOrder[s.order_id]) stopsByOrder[s.order_id] = [];
+        stopsByOrder[s.order_id].push(s);
+      });
     }
-    // Attach packages to each order
-    const attachPkgs = (orders) => orders.map(o => ({ ...o, packages: packagesByOrder[o.id] || [] }));
+    // Attach packages + stops to each order
+    const attachData = (orders) => orders.map(o => ({
+      ...o,
+      packages: packagesByOrder[o.id] || [],
+      stops: stopsByOrder[o.id] || [],
+    }));
 
     return res.json({ success: true, data: {
-      unassigned: attachPkgs(unassigned),
+      unassigned: attachData(unassigned),
       available_drivers: drivers,
       all_drivers: allDrivers,
-      active_deliveries: attachPkgs(active),
+      active_deliveries: attachData(active),
     }});
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to load dispatch board' });

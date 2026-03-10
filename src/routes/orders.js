@@ -1254,6 +1254,121 @@ router.put('/:id', async (req, res) => {
        fin.commissionRate, fin.commissionAmount, fin.vatRate, fin.vatAmount, fin.platformFee, fin.netPayable,
        scheduled_at || null, notes || null, req.params.id, req.tenantId]
     );
+    // ── Update packages if provided (edit flow) ──
+    const { packages: editPackages } = req.body;
+    if (Array.isArray(editPackages) && editPackages.length > 0) {
+      try {
+        const existingPkgs = await query(
+          'SELECT id, barcode, tracking_number, sequence FROM packages WHERE order_id = ? AND tenant_id = ? ORDER BY sequence ASC',
+          [req.params.id, req.tenantId]
+        );
+
+        for (let i = 0; i < editPackages.length; i++) {
+          const pkg = editPackages[i];
+          if (i < existingPkgs.length) {
+            // Update existing package
+            await execute(
+              `UPDATE packages SET
+                recipient_name=?, recipient_phone=?,
+                address=?, area=?, emirate=?, lat=?, lng=?,
+                weight_kg=?, dimensions=?, category=?,
+                description=?, special_instructions=?,
+                cod_amount=?, delivery_fee=?, payment_method=?, discount=?
+               WHERE id=?`,
+              [
+                pkg.recipient_name || recipient_name,
+                pkg.recipient_phone || recipient_phone,
+                pkg.recipient_address || pkg.address || recipient_address,
+                pkg.recipient_area || pkg.area || null,
+                pkg.recipient_emirate || pkg.emirate || 'Dubai',
+                pkg.recipient_lat || pkg.lat || null,
+                pkg.recipient_lng || pkg.lng || null,
+                pkg.weight_kg ? parseFloat(pkg.weight_kg) : null,
+                pkg.dimensions || null,
+                pkg.category || _category,
+                pkg.description || null,
+                pkg.special_instructions || null,
+                parseFloat(pkg.cod_amount) || 0,
+                parseFloat(pkg.delivery_fee) || 0,
+                pkg.payment_method || _payment_method,
+                parseFloat(pkg.discount) || 0,
+                existingPkgs[i].id,
+              ]
+            );
+
+            // Cascade update to order_stops linked to this package
+            await execute(
+              `UPDATE order_stops SET
+                contact_name=?, contact_phone=?,
+                address=?, area=?, emirate=?, lat=?, lng=?,
+                cod_amount=?, special_instructions=?
+               WHERE package_id=? AND order_id=?`,
+              [
+                pkg.recipient_name || recipient_name,
+                pkg.recipient_phone || recipient_phone,
+                pkg.recipient_address || pkg.address || recipient_address,
+                pkg.recipient_area || pkg.area || null,
+                pkg.recipient_emirate || pkg.emirate || 'Dubai',
+                pkg.recipient_lat || pkg.lat || null,
+                pkg.recipient_lng || pkg.lng || null,
+                parseFloat(pkg.cod_amount) || 0,
+                pkg.special_instructions || null,
+                existingPkgs[i].id,
+                req.params.id,
+              ]
+            );
+          } else {
+            // Insert new package (if more packages were added)
+            const masterTracking = (await query('SELECT master_tracking FROM orders WHERE id=?', [req.params.id]))[0]?.master_tracking || `TRK-${req.params.id}`;
+            const seq = i + 1;
+            const pkgBarcode = `${masterTracking}-${seq}`;
+            await execute(
+              `INSERT INTO packages (
+                tenant_id, order_id, barcode, tracking_number, sequence,
+                recipient_name, recipient_phone,
+                address, area, emirate, lat, lng,
+                weight_kg, dimensions, category, description, special_instructions,
+                cod_amount, delivery_fee, payment_method, discount
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                req.tenantId, req.params.id, pkgBarcode, pkgBarcode, seq,
+                pkg.recipient_name || recipient_name,
+                pkg.recipient_phone || recipient_phone,
+                pkg.recipient_address || pkg.address || recipient_address,
+                pkg.recipient_area || pkg.area || null,
+                pkg.recipient_emirate || pkg.emirate || 'Dubai',
+                pkg.recipient_lat || pkg.lat || null,
+                pkg.recipient_lng || pkg.lng || null,
+                pkg.weight_kg ? parseFloat(pkg.weight_kg) : null,
+                pkg.dimensions || null,
+                pkg.category || _category,
+                pkg.description || null,
+                pkg.special_instructions || null,
+                parseFloat(pkg.cod_amount) || 0,
+                parseFloat(pkg.delivery_fee) || 0,
+                pkg.payment_method || _payment_method,
+                parseFloat(pkg.discount) || 0,
+              ]
+            );
+          }
+        }
+
+        // Remove extra packages if fewer were submitted
+        if (existingPkgs.length > editPackages.length) {
+          for (let i = editPackages.length; i < existingPkgs.length; i++) {
+            await execute('DELETE FROM order_stops WHERE package_id=? AND order_id=?', [existingPkgs[i].id, req.params.id]);
+            await execute('DELETE FROM packages WHERE id=?', [existingPkgs[i].id]);
+          }
+        }
+
+        // Update total_packages count
+        await execute('UPDATE orders SET total_packages=? WHERE id=?', [editPackages.length, req.params.id]);
+      } catch (pkgErr) {
+        console.error('[Orders] Package update during edit error:', pkgErr.message);
+        // Non-blocking: order update still succeeded
+      }
+    }
+
     const [order] = await query('SELECT * FROM orders WHERE id = ?', [req.params.id]);
     return res.json({ success: true, data: order });
   } catch (err) {

@@ -15,6 +15,7 @@ const ensureDir = (dir) => { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recurs
 ensureDir(path.join(UPLOADS_DIR, 'logos'));
 ensureDir(path.join(UPLOADS_DIR, 'drivers'));
 ensureDir(path.join(UPLOADS_DIR, 'proofs'));
+ensureDir(path.join(UPLOADS_DIR, 'stop-proofs'));
 ensureDir(path.join(UPLOADS_DIR, 'signatures'));
 
 /* ── Multer Factories ─────────────────────────────────────── */
@@ -47,6 +48,7 @@ function makeUpload(subfolder, maxSizeMB = 5) {
 const logoUpload  = makeUpload('logos', 2);
 const driverPhoto = makeUpload('drivers', 5);
 const proofPhoto  = makeUpload('proofs', 10);
+const stopProofPhoto = makeUpload('stop-proofs', 10);
 const signaturePhoto = makeUpload('signatures', 5);
 
 /* ── POST /api/uploads/logo/:variant — company logo upload (colored or white) ── */
@@ -129,6 +131,24 @@ router.post('/orders/:id/proof', proofPhoto.single('file'), async (req, res) => 
     return res.json({ success: true, url, message: 'Proof of delivery uploaded' });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message || 'Proof upload failed' });
+  }
+});
+
+/* ── POST /api/uploads/stops/:stopId/proof — Per-stop proof photo ── */
+router.post('/stops/:stopId/proof', stopProofPhoto.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const [stop] = await query(
+      `SELECT os.id, os.order_id FROM order_stops os
+       JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ?`, [req.params.stopId, req.tenantId]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+    const url = `/uploads/stop-proofs/${req.file.filename}`;
+    await execute('UPDATE order_stops SET proof_photo_url = ? WHERE id = ?', [url, req.params.stopId]);
+    return res.json({ success: true, url, message: 'Stop proof photo uploaded' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Stop proof upload failed' });
   }
 });
 

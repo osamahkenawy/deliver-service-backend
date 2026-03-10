@@ -28,10 +28,14 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
       `SELECT o.id, o.order_number, o.tracking_token, o.master_tracking, o.status, o.order_type,
               o.recipient_name, o.recipient_phone, o.recipient_address, o.recipient_area,
               o.recipient_emirate, o.recipient_lat, o.recipient_lng,
-              o.sender_name, o.payment_method, o.cod_amount, o.delivery_fee,
+              o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
+              o.pickup_status, o.pickup_confirmed_at,
+              o.is_multi_stop, o.total_stops, o.completed_stops,
+              o.payment_method, o.cod_amount, o.delivery_fee,
               o.category, o.weight_kg, o.special_instructions, o.notes,
               o.total_packages, o.delivered_packages,
               o.picked_up_at, o.delivered_at, o.failed_at, o.in_transit_at,
+              o.proof_of_delivery_url, o.signature_url,
               o.created_at, z.name as zone_name, c.full_name as client_name
        FROM orders o
        LEFT JOIN zones z ON o.zone_id = z.id
@@ -41,7 +45,7 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
       [driver.id, req.tenantId]
     );
 
-    // Attach package list to each order
+    // Attach package list and stops to each order
     for (const order of orders) {
       try {
         order.packages = await query(
@@ -49,6 +53,12 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
           [order.id, req.tenantId]
         );
       } catch (_) { order.packages = []; }
+      try {
+        order.stops = await query(
+          'SELECT id, sequence_number, stop_type, contact_name, contact_phone, address, area, emirate, lat, lng, status, cod_amount, cod_collected, special_instructions, package_id, arrived_at, completed_at, failed_at, failure_reason, proof_photo_url FROM order_stops WHERE order_id = ? AND tenant_id = ? ORDER BY sequence_number ASC',
+          [order.id, req.tenantId]
+        );
+      } catch (_) { order.stops = []; }
     }
 
     // Quick stats — today
@@ -244,9 +254,15 @@ router.get('/:token/order', authMiddleware, async (req, res) => {
       [order.id, req.tenantId]
     ).catch(() => []);
 
+    // Fetch order_stops (multi-stop delivery points)
+    const stops = await query(
+      'SELECT * FROM order_stops WHERE order_id = ? AND tenant_id = ? ORDER BY sequence_number ASC',
+      [order.id, req.tenantId]
+    ).catch(() => []);
+
     return res.json({
       success: true,
-      data: { ...order, items, status_logs: statusLogs, scan_logs: scanLogs, packages },
+      data: { ...order, items, status_logs: statusLogs, scan_logs: scanLogs, packages, stops },
       scanned_package_id: scannedPackageId,
     });
   } catch (err) {
@@ -673,12 +689,12 @@ router.post('/start-trip', authMiddleware, async (req, res) => {
 
     for (const order of assignedOrders) {
       await execute(
-        'UPDATE orders SET status = ?, picked_up_at = ?, in_transit_at = ? WHERE id = ? AND tenant_id = ?',
-        ['in_transit', now, now, order.id, req.tenantId]
+        "UPDATE orders SET status = 'picked_up', picked_up_at = ?, pickup_status = 'picked_up', pickup_confirmed_at = ? WHERE id = ? AND tenant_id = ?",
+        [now, now, order.id, req.tenantId]
       );
       await execute(
         'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-        [order.id, 'in_transit', req.user.id, 'Batch start trip — auto-advanced from assigned', lat || null, lng || null]
+        [order.id, 'picked_up', req.user.id, 'Batch start trip — pickup confirmed', lat || null, lng || null]
       );
 
       // Cascade to packages: advance all packages to picked_up
@@ -702,13 +718,13 @@ router.post('/start-trip', authMiddleware, async (req, res) => {
       // Fire notification
       notifyOrderStatus({
         order: { ...order, driver_name: driver.full_name },
-        status: 'in_transit', tenantId: req.tenantId, changedBy: req.user.id,
+        status: 'picked_up', tenantId: req.tenantId, changedBy: req.user.id,
       }).catch(() => {});
     }
 
     return res.json({
       success: true,
-      message: `Trip started! ${assignedOrders.length} order(s) now in transit`,
+      message: `Pickup confirmed! ${assignedOrders.length} order(s) picked up`,
       started: assignedOrders.length,
     });
   } catch (err) {
