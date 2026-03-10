@@ -62,8 +62,8 @@ router.get('/', async (req, res) => {
     if (allOrderIds.length > 0) {
       const pkgs = await query(
         `SELECT id, order_id, barcode, sequence, status, recipient_name,
-                recipient_phone, address, area, emirate, weight_kg, cod_amount,
-                description
+                recipient_phone, address, area, emirate, lat, lng,
+                weight_kg, cod_amount, description
          FROM packages
          WHERE order_id IN (?) AND tenant_id = ?
          ORDER BY order_id, sequence ASC`,

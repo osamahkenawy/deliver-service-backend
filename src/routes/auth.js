@@ -72,6 +72,11 @@ router.post('/login', async (req, res) => {
       }
     }
 
+    // Drivers always get a restricted default set if no explicit role row was found
+    if (user.role === 'driver' && !Array.isArray(permitted_modules)) {
+      permitted_modules = ['driver-dashboard', 'my-deliveries', 'driver-scan', 'barcode'];
+    }
+
     // Apply tenant-level module restrictions from settings.allowed_modules
     const [tenantRow] = await query('SELECT settings FROM tenants WHERE id = ?', [user.tenant_id]);
     if (tenantRow) {
@@ -261,6 +266,11 @@ router.get('/session', authMiddleware, async (req, res) => {
     // Admin/owner gets all modules by default
     if (user.is_owner && (!permitted_modules || permitted_modules.length === 0)) {
       permitted_modules = null; // null = unrestricted
+    }
+
+    // Drivers always get a restricted default set if no explicit role row was found
+    if (user.role === 'driver' && !Array.isArray(permitted_modules)) {
+      permitted_modules = ['driver-dashboard', 'my-deliveries', 'driver-scan', 'barcode'];
     }
 
     // Apply tenant-level module restrictions from settings.allowed_modules

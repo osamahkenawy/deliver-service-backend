@@ -140,6 +140,7 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
     let sql = `
       SELECT t.*, 
         (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count,
+        (SELECT COUNT(*) FROM drivers WHERE tenant_id = t.id) as driver_count,
         (SELECT max_users FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as max_users,
         (SELECT plan FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as plan
       FROM tenants t
@@ -168,7 +169,14 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
       if (typeof settings === 'string') {
         try { settings = JSON.parse(settings); } catch (e) { settings = {}; }
       }
-      return { ...t, allowed_modules: settings.allowed_modules || null, settings };
+      const allowedModules = settings.allowed_modules || [];
+      return {
+        ...t,
+        allowed_modules: allowedModules.length > 0 ? allowedModules : null,
+        module_count: allowedModules.length,
+        user_count: (t.user_count || 0) + (t.driver_count || 0),
+        settings,
+      };
     });
 
     res.json({

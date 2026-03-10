@@ -231,11 +231,13 @@ router.post('/', async (req, res) => {
 
     const {
       full_name, phone, email, vehicle_type, vehicle_plate, vehicle_model,
-      vehicle_color, zone_id, national_id, license_number, notes, joined_at
+      vehicle_color, zone_id, national_id, license_number, notes, joined_at, status
     } = req.body;
     if (!full_name || !phone) {
       return res.status(400).json({ success: false, message: 'Name and phone required' });
     }
+    const VALID_STATUSES = ['available', 'busy', 'on_break', 'offline'];
+    const safeStatus = VALID_STATUSES.includes(status) ? status : 'offline';
     // Duplicate check
     const [dupCheck] = await query(
       'SELECT id FROM drivers WHERE tenant_id = ? AND phone = ? AND is_active = TRUE', [req.tenantId, phone]
@@ -257,11 +259,11 @@ router.post('/', async (req, res) => {
     const result = await execute(
       `INSERT INTO drivers (tenant_id, full_name, phone, email, vehicle_type, vehicle_plate,
         vehicle_model, vehicle_color, zone_id, national_id, license_number, notes, joined_at, status, user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [req.tenantId, full_name, phone, email || null, vehicle_type || 'motorcycle',
        vehicle_plate || null, vehicle_model || null, vehicle_color || null,
        zone_id || null, national_id || null, license_number || null, notes || null, joined_at || null,
-       account?.userId || null]
+       safeStatus, account?.userId || null]
     );
     const [driver] = await query('SELECT * FROM drivers WHERE id = ?', [result.insertId]);
 
