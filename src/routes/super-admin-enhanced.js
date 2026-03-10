@@ -601,11 +601,12 @@ router.post('/announcements', verifySuperAdmin, async (req, res) => {
 
       for (const t of tenants) {
         try {
-          await sendNotificationEmail(
-            t.email,
-            `[Traseallo] ${title}`,
-            `<h2>${title}</h2><p>${message}</p><p>— Traseallo Team</p>`
-          );
+          await sendNotificationEmail({
+            to: t.email,
+            subject: `[Traseallo] ${title}`,
+            title: title,
+            body: `<p>${message}</p><p>— Traseallo Team</p>`,
+          });
         } catch (_) {}
       }
     }
@@ -931,7 +932,7 @@ router.post('/email-templates/:id/test', verifySuperAdmin, async (req, res) => {
       body = body.replace(new RegExp(`{{${v}}}`, 'g'), `[Sample: ${v}]`);
     }
 
-    await sendNotificationEmail(to, `[TEST] ${template.subject}`, body);
+    await sendNotificationEmail({ to, subject: `[TEST] ${template.subject}`, title: template.subject, body });
     await logAudit(req, 'template_test_sent', 'email_template', parseInt(req.params.id), { to });
     res.json({ success: true, message: `Test email sent to ${to}` });
   } catch (error) {
@@ -1232,23 +1233,26 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
       try {
         const loginUrl = `https://delivery.traseallo.com/login`;
         const recipient = admin_email || email;
-        await sendNotificationEmail(
-          recipient,
-          'Welcome to Traseallo — Your Delivery Platform is Ready!',
-          `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
-            <h2 style="color:#f97316;">🎉 Welcome to Traseallo, ${name}!</h2>
-            <p>Your delivery management platform has been set up.</p>
+        await sendNotificationEmail({
+          to: recipient,
+          subject: 'Welcome to Traseallo — Your Delivery Platform is Ready!',
+          title: `🎉 Welcome to Traseallo, ${name}!`,
+          body: `
+            <p>Your delivery management platform has been set up and is ready to use.</p>
             <div style="background:#f8fafc;padding:20px;border-radius:8px;margin:20px 0;">
               <p><strong>Login URL:</strong> <a href="${loginUrl}">${loginUrl}</a></p>
               <p><strong>Username:</strong> ${admin_username}</p>
               <p><strong>Password:</strong> ${admin_password}</p>
             </div>
             <p>Plan: <strong>${typeof plan === 'string' ? plan : 'Starter'}</strong></p>
-            <p>If you need help, reply to this email or contact support@traseallo.com</p>
-            <p>Best regards,<br>Traseallo Team</p>
-          </div>`
-        );
-      } catch (_) {}
+            <p>If you need help, reply to this email or contact support@traseallo.com</p>`,
+          ctaText: 'Login Now',
+          ctaUrl: loginUrl,
+        });
+        console.log(`✅ Welcome email sent to ${recipient}`);
+      } catch (emailErr) {
+        console.error(`❌ Failed to send welcome email:`, emailErr.message);
+      }
     }
 
     await logAudit(req, 'tenant_onboarded', 'tenant', tenantId, { name, plan, modules: modules.length });
