@@ -25,11 +25,12 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
     else if (filterStatus === 'all')       statusFilter = "('assigned','picked_up','in_transit','delivered','failed','returned','cancelled')";
 
     const orders = await query(
-      `SELECT o.id, o.order_number, o.tracking_token, o.status, o.order_type,
+      `SELECT o.id, o.order_number, o.tracking_token, o.master_tracking, o.status, o.order_type,
               o.recipient_name, o.recipient_phone, o.recipient_address, o.recipient_area,
               o.recipient_emirate, o.recipient_lat, o.recipient_lng,
               o.sender_name, o.payment_method, o.cod_amount, o.delivery_fee,
               o.category, o.weight_kg, o.special_instructions, o.notes,
+              o.total_packages, o.delivered_packages,
               o.picked_up_at, o.delivered_at, o.failed_at, o.in_transit_at,
               o.created_at, z.name as zone_name, c.full_name as client_name
        FROM orders o
@@ -39,6 +40,16 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
        ORDER BY FIELD(o.status, 'in_transit','picked_up','assigned','delivered','failed','returned','cancelled'), o.created_at DESC`,
       [driver.id, req.tenantId]
     );
+
+    // Attach package list to each order
+    for (const order of orders) {
+      try {
+        order.packages = await query(
+          'SELECT id, barcode, tracking_number, sequence, recipient_name, recipient_phone, address, area, status, cod_amount, cod_collected FROM packages WHERE order_id = ? AND tenant_id = ? ORDER BY sequence ASC',
+          [order.id, req.tenantId]
+        );
+      } catch (_) { order.packages = []; }
+    }
 
     // Quick stats — today
     const [statsRow] = await query(
@@ -136,7 +147,19 @@ router.get('/:token', async (req, res) => {
       driverLocation = loc || null;
     }
 
-    return res.json({ success: true, data: { ...order, status_logs: statusLogs, driver_location: driverLocation } });
+    // Include packages
+    let packages = [];
+    try {
+      packages = await query(
+        `SELECT p.barcode, p.tracking_number, p.sequence, p.description, p.weight, p.dimensions,
+                p.recipient_name, p.status
+         FROM packages p JOIN orders o2 ON p.order_id = o2.id
+         WHERE o2.tracking_token = ? ORDER BY p.sequence ASC`,
+        [req.params.token]
+      );
+    } catch (_) {}
+
+    return res.json({ success: true, data: { ...order, status_logs: statusLogs, driver_location: driverLocation, packages } });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Tracking failed' });
@@ -160,9 +183,14 @@ router.get('/', authMiddleware, async (req, res) => {
 });
 
 // GET /api/tracking/:token/order — DRIVER: full order data (authenticated)
+// Supports BOTH order tracking tokens AND package barcodes
 router.get('/:token/order', authMiddleware, async (req, res) => {
   try {
-    const [order] = await query(
+    const token = req.params.token;
+    let scannedPackageId = null;
+
+    // 1. Try order tracking_token first
+    let [order] = await query(
       `SELECT o.*,
               d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.vehicle_plate,
               z.name as zone_name,
@@ -172,8 +200,34 @@ router.get('/:token/order', authMiddleware, async (req, res) => {
        LEFT JOIN zones   z  ON o.zone_id    = z.id
        LEFT JOIN clients c  ON o.client_id  = c.id
        WHERE o.tracking_token = ? AND o.tenant_id = ?`,
-      [req.params.token, req.tenantId]
+      [token, req.tenantId]
     );
+
+    // 2. If not found, try package barcode lookup
+    if (!order) {
+      const [pkg] = await query(
+        `SELECT p.*, o2.tracking_token as order_token
+         FROM packages p JOIN orders o2 ON p.order_id = o2.id
+         WHERE p.barcode = ? AND p.tenant_id = ?`,
+        [token, req.tenantId]
+      );
+      if (pkg) {
+        scannedPackageId = pkg.id;
+        [order] = await query(
+          `SELECT o.*,
+                  d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.vehicle_plate,
+                  z.name as zone_name,
+                  c.full_name as client_name
+           FROM orders o
+           LEFT JOIN drivers d  ON o.driver_id  = d.id
+           LEFT JOIN zones   z  ON o.zone_id    = z.id
+           LEFT JOIN clients c  ON o.client_id  = c.id
+           WHERE o.id = ? AND o.tenant_id = ?`,
+          [pkg.order_id, req.tenantId]
+        );
+      }
+    }
+
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
     const items = await query('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
@@ -185,8 +239,16 @@ router.get('/:token/order', authMiddleware, async (req, res) => {
       'SELECT * FROM order_scan_logs WHERE order_id = ? ORDER BY scanned_at DESC LIMIT 20',
       [order.id]
     ).catch(() => []);
+    const packages = await query(
+      'SELECT id, barcode, tracking_number, sequence, description, weight, dimensions, recipient_name, recipient_phone, address, area, status, cod_amount, cod_collected FROM packages WHERE order_id = ? AND tenant_id = ? ORDER BY sequence ASC',
+      [order.id, req.tenantId]
+    ).catch(() => []);
 
-    return res.json({ success: true, data: { ...order, items, status_logs: statusLogs, scan_logs: scanLogs } });
+    return res.json({
+      success: true,
+      data: { ...order, items, status_logs: statusLogs, scan_logs: scanLogs, packages },
+      scanned_package_id: scannedPackageId,
+    });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to fetch order' });
@@ -194,54 +256,135 @@ router.get('/:token/order', authMiddleware, async (req, res) => {
 });
 
 // POST /api/tracking/:token/scan — log a scan event (driver/warehouse)
+// Supports BOTH order tracking tokens AND package barcodes
 router.post('/:token/scan', authMiddleware, async (req, res) => {
   try {
     const { scan_type = 'driver_scan', lat, lng, note } = req.body;
-    // Valid scan_types: driver_scan, warehouse_in, warehouse_out, pickup_scan, delivery_scan
-    const [order] = await query(
+    const token = req.params.token.trim();
+
+    // 1. Try order lookup first
+    let [order] = await query(
       'SELECT id, tenant_id, order_number, status, recipient_phone, recipient_name FROM orders WHERE tracking_token = ? AND tenant_id = ?',
-      [req.params.token, req.tenantId]
+      [token, req.tenantId]
     );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    // Log the scan (table created if exists, silently skip if not)
-    await execute(
-      `INSERT INTO order_scan_logs (order_id, tenant_id, scanned_by, scan_type, lat, lng, note, scanned_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
-      [order.id, req.tenantId, req.user?.id || null, scan_type, lat || null, lng || null, note || null]
-    ).catch(() => {}); // non-blocking if table missing
-
-    // Auto-status transitions on certain scan types
-    let newStatus = null;
-    const autoTransitions = {
-      warehouse_in:   { from: ['pending'],           to: 'confirmed'  },
-      pickup_scan:    { from: ['assigned','confirmed'], to: 'picked_up' },
-      delivery_scan:  { from: ['picked_up','in_transit'], to: 'delivered' },
-    };
-    if (autoTransitions[scan_type]) {
-      const t = autoTransitions[scan_type];
-      if (t.from.includes(order.status)) {
-        newStatus = t.to;
+    // 2. If not an order token, try package barcode lookup
+    let pkg = null;
+    if (!order) {
+      const upperToken = token.toUpperCase();
+      [pkg] = await query(
+        `SELECT p.*, o.id as parent_order_id, o.order_number, o.status as order_status,
+                o.recipient_phone as order_recipient_phone, o.recipient_name as order_recipient_name
+         FROM packages p
+         JOIN orders o ON p.order_id = o.id
+         WHERE (p.barcode = ? OR p.tracking_number = ?) AND p.tenant_id = ?`,
+        [upperToken, upperToken, req.tenantId]
+      );
+      if (pkg) {
+        // Synthesize order reference from package's parent order
+        order = {
+          id: pkg.parent_order_id,
+          tenant_id: req.tenantId,
+          order_number: pkg.order_number,
+          status: pkg.order_status,
+          recipient_phone: pkg.order_recipient_phone,
+          recipient_name: pkg.order_recipient_name,
+        };
       }
     }
 
-    if (newStatus) {
+    if (!order) return res.status(404).json({ success: false, message: 'Order or package not found for this barcode' });
+
+    // Log the scan — include package_id if this was a package scan
+    await execute(
+      `INSERT INTO order_scan_logs (order_id, package_id, tenant_id, scanned_by, scan_type, lat, lng, note, scanned_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [order.id, pkg?.id || null, req.tenantId, req.user?.id || null, scan_type, lat || null, lng || null, note || null]
+    ).catch(() => {});
+
+    // Auto-status transitions on certain scan types
+    let newOrderStatus = null;
+    let newPkgStatus = null;
+    const autoTransitions = {
+      warehouse_in:   { from: ['pending'],              to: 'confirmed'  },
+      pickup_scan:    { from: ['assigned','confirmed'], to: 'picked_up'  },
+      delivery_scan:  { from: ['picked_up','in_transit'], to: 'delivered' },
+    };
+    const pkgAutoTransitions = {
+      warehouse_in:  { from: ['created'],                              to: 'warehouse_in' },
+      pickup_scan:   { from: ['created', 'warehouse_in', 'assigned'],  to: 'picked_up'    },
+      delivery_scan: { from: ['in_transit', 'out_for_delivery'],       to: 'delivered'    },
+    };
+
+    // If scanned a package barcode, update package status
+    if (pkg && pkgAutoTransitions[scan_type]) {
+      const t = pkgAutoTransitions[scan_type];
+      if (t.from.includes(pkg.status)) {
+        newPkgStatus = t.to;
+        const pkgSets = ['status = ?'];
+        const pkgVals = [newPkgStatus];
+        if (newPkgStatus === 'picked_up')  pkgSets.push('picked_up_at = NOW()');
+        if (newPkgStatus === 'delivered')  { pkgSets.push('delivered_at = NOW()'); if (pkg.cod_amount > 0) pkgSets.push('cod_collected = 1'); }
+        if (newPkgStatus === 'returned')   pkgSets.push('returned_at = NOW()');
+        pkgVals.push(pkg.id);
+        await execute(`UPDATE packages SET ${pkgSets.join(', ')} WHERE id = ?`, pkgVals);
+
+        // Log package status change
+        await execute(
+          'INSERT INTO package_status_logs (package_id, order_id, tenant_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [pkg.id, order.id, req.tenantId, newPkgStatus, req.user?.id || null, `Auto-updated via ${scan_type}`, lat || null, lng || null]
+        ).catch(() => {});
+
+        // Sync order package counters
+        await execute(
+          'UPDATE orders SET delivered_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ? AND status = "delivered"), total_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ?) WHERE id = ?',
+          [order.id, order.id, order.id]
+        ).catch(() => {});
+
+        // Evaluate if all packages delivered → auto-complete order
+        const allPkgs = await query('SELECT status FROM packages WHERE order_id = ?', [order.id]);
+        if (allPkgs.length > 0) {
+          const allDelivered = allPkgs.every(p => p.status === 'delivered');
+          if (allDelivered && order.status !== 'delivered') {
+            newOrderStatus = 'delivered';
+          }
+        }
+      }
+    }
+
+    // Order-level auto-transitions (for order token scans, or cascaded from package completion)
+    if (!pkg && autoTransitions[scan_type]) {
+      const t = autoTransitions[scan_type];
+      if (t.from.includes(order.status)) {
+        newOrderStatus = t.to;
+      }
+    }
+
+    if (newOrderStatus) {
       const timestamps = {};
-      if (newStatus === 'picked_up') timestamps.picked_up_at = new Date();
-      if (newStatus === 'delivered') timestamps.delivered_at = new Date();
+      if (newOrderStatus === 'picked_up')  timestamps.picked_up_at = new Date();
+      if (newOrderStatus === 'delivered')  timestamps.delivered_at = new Date();
       const setClause = ['status = ?', ...Object.keys(timestamps).map(k => `${k} = ?`)].join(', ');
-      const vals = [newStatus, ...Object.values(timestamps), order.id, req.tenantId];
+      const vals = [newOrderStatus, ...Object.values(timestamps), order.id, req.tenantId];
       await execute(`UPDATE orders SET ${setClause} WHERE id = ? AND tenant_id = ?`, vals);
       await execute(
         'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
-        [order.id, newStatus, req.user?.id || null, `Auto-updated via ${scan_type}`]
+        [order.id, newOrderStatus, req.user?.id || null, pkg ? `All packages delivered via ${scan_type}` : `Auto-updated via ${scan_type}`]
       );
     }
 
     return res.json({
       success: true,
-      data: { order_id: order.id, order_number: order.order_number, scan_type, new_status: newStatus },
-      message: newStatus ? `Scanned – status updated to ${newStatus}` : 'Scan logged',
+      data: {
+        order_id: order.id,
+        order_number: order.order_number,
+        scan_type,
+        new_status: newOrderStatus,
+        package: pkg ? { id: pkg.id, barcode: pkg.barcode, sequence: pkg.sequence, new_status: newPkgStatus } : null,
+      },
+      message: pkg
+        ? (newPkgStatus ? `Package ${pkg.barcode} scanned – status updated to ${newPkgStatus}` : `Package ${pkg.barcode} scan logged`)
+        : (newOrderStatus ? `Scanned – status updated to ${newOrderStatus}` : 'Scan logged'),
     });
   } catch (err) {
     console.error(err);
@@ -263,6 +406,7 @@ const DRIVER_TRANSITIONS = {
 };
 
 // PATCH /api/tracking/:token/status — DRIVER: update status by token (authenticated)
+// Supports BOTH order tracking tokens AND package barcodes
 router.patch('/:token/status', authMiddleware, async (req, res) => {
   try {
     const { status, note, lat, lng, cod_collected_amount } = req.body;
@@ -270,14 +414,112 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
-    const [order] = await query(
+    const token = req.params.token.trim();
+
+    // 1. Try order lookup first
+    let [order] = await query(
       `SELECT o.*, c.email AS client_email
        FROM orders o
        LEFT JOIN clients c ON o.client_id = c.id
        WHERE o.tracking_token = ? AND o.tenant_id = ?`,
-      [req.params.token, req.tenantId]
+      [token, req.tenantId]
     );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // 2. If not found, try package barcode → update that package and cascade to order
+    let targetPkg = null;
+    if (!order) {
+      const upperToken = token.toUpperCase();
+      const [pkg] = await query(
+        `SELECT p.*, o.id as parent_order_id, o.tenant_id as order_tenant_id
+         FROM packages p JOIN orders o ON p.order_id = o.id
+         WHERE (p.barcode = ? OR p.tracking_number = ?) AND p.tenant_id = ?`,
+        [upperToken, upperToken, req.tenantId]
+      );
+      if (pkg) {
+        targetPkg = pkg;
+        // Map order-level status to package-level status
+        const ORDER_TO_PKG_STATUS = {
+          confirmed: 'warehouse_in', assigned: 'assigned', picked_up: 'picked_up',
+          in_transit: 'in_transit', delivered: 'delivered', failed: 'failed',
+          returned: 'returned', cancelled: 'cancelled',
+        };
+        const pkgStatus = ORDER_TO_PKG_STATUS[status] || status;
+
+        // Update the package status
+        const pkgSets = ['status = ?'];
+        const pkgVals = [pkgStatus];
+        if (pkgStatus === 'picked_up')  pkgSets.push('picked_up_at = NOW()');
+        if (pkgStatus === 'in_transit') pkgSets.push('in_transit_at = NOW()');
+        if (pkgStatus === 'delivered')  { pkgSets.push('delivered_at = NOW()'); if (pkg.cod_amount > 0) pkgSets.push('cod_collected = 1'); }
+        if (pkgStatus === 'failed')     pkgSets.push('failed_at = NOW()');
+        if (pkgStatus === 'returned')   pkgSets.push('returned_at = NOW()');
+        if (cod_collected_amount != null && parseFloat(cod_collected_amount) > 0) { pkgSets.push('cod_collected = 1'); }
+        pkgVals.push(pkg.id);
+        await execute(`UPDATE packages SET ${pkgSets.join(', ')} WHERE id = ?`, pkgVals);
+
+        // Log package status
+        await execute(
+          'INSERT INTO package_status_logs (package_id, order_id, tenant_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [pkg.id, pkg.order_id, req.tenantId, pkgStatus, req.user?.id || null, note || `Package status → ${pkgStatus}`, lat || null, lng || null]
+        ).catch(() => {});
+
+        // Sync order package counters
+        await execute(
+          'UPDATE orders SET delivered_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ? AND status = "delivered"), total_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ?) WHERE id = ?',
+          [pkg.order_id, pkg.order_id, pkg.order_id]
+        ).catch(() => {});
+
+        // Evaluate if all packages reached terminal state → auto-update order
+        const allPkgs = await query('SELECT status FROM packages WHERE order_id = ?', [pkg.order_id]);
+        const allDelivered = allPkgs.every(p => p.status === 'delivered');
+        const allTerminal = allPkgs.every(p => ['delivered', 'failed', 'returned', 'cancelled'].includes(p.status));
+
+        // Load the parent order for further processing
+        [order] = await query(
+          `SELECT o.*, c.email AS client_email FROM orders o LEFT JOIN clients c ON o.client_id = c.id WHERE o.id = ? AND o.tenant_id = ?`,
+          [pkg.order_id, req.tenantId]
+        );
+
+        if (allDelivered && order && order.status !== 'delivered') {
+          // Override: mark order delivered since all packages are delivered
+          await execute(
+            "UPDATE orders SET status = 'delivered', delivered_at = NOW() WHERE id = ? AND tenant_id = ?",
+            [order.id, req.tenantId]
+          );
+          await execute(
+            "INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, 'delivered', ?, 'All packages delivered')",
+            [order.id, req.user?.id || null]
+          );
+          return res.json({
+            success: true,
+            message: `Package ${pkg.barcode} delivered — all packages complete, order marked as delivered`,
+            new_status: 'delivered',
+            package: { id: pkg.id, barcode: pkg.barcode, status: pkgStatus },
+          });
+        } else if (allTerminal && !allDelivered && order) {
+          const hasFailed = allPkgs.some(p => p.status === 'failed');
+          const terminalStatus = hasFailed ? 'failed' : 'returned';
+          const deliveredCount = allPkgs.filter(p => p.status === 'delivered').length;
+          await execute(
+            `UPDATE orders SET status = ? WHERE id = ? AND tenant_id = ? AND status NOT IN ('delivered','cancelled')`,
+            [terminalStatus, order.id, req.tenantId]
+          );
+          await execute(
+            'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
+            [order.id, terminalStatus, req.user?.id || null, `Partial delivery: ${deliveredCount}/${allPkgs.length} packages delivered`]
+          );
+        }
+
+        return res.json({
+          success: true,
+          message: `Package ${pkg.barcode} marked as ${pkgStatus}`,
+          new_status: order?.status || status,
+          package: { id: pkg.id, barcode: pkg.barcode, status: pkgStatus },
+        });
+      }
+    }
+
+    if (!order) return res.status(404).json({ success: false, message: 'Order or package not found' });
 
     // Validate status transition
     const allowed = DRIVER_TRANSITIONS[order.status] || [];
@@ -319,6 +561,49 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
       [order.id, status, req.user?.id || null, note || null, lat || null, lng || null]
     );
+
+    // ── Cascade order-level status to all packages ──
+    const ORDER_TO_PKG_CASCADE = {
+      assigned:   'assigned',
+      picked_up:  'picked_up',
+      in_transit: 'in_transit',
+      delivered:  'delivered',
+      failed:     'failed',
+      returned:   'returned',
+      cancelled:  'cancelled',
+    };
+    if (ORDER_TO_PKG_CASCADE[status]) {
+      const pkgStatus = ORDER_TO_PKG_CASCADE[status];
+      const timestampCol = {
+        picked_up: 'picked_up_at', in_transit: 'in_transit_at',
+        delivered: 'delivered_at', failed: 'failed_at', returned: 'returned_at',
+      }[pkgStatus];
+      const extraSet = timestampCol ? `, ${timestampCol} = NOW()` : '';
+      const codSet = pkgStatus === 'delivered' ? ', cod_collected = IF(cod_amount > 0, 1, cod_collected)' : '';
+
+      // Only advance packages that are behind the target status
+      const allowedFromStatuses = {
+        assigned:   "('created','warehouse_in')",
+        picked_up:  "('created','warehouse_in','assigned')",
+        in_transit: "('created','warehouse_in','assigned','picked_up')",
+        delivered:  "('created','warehouse_in','assigned','picked_up','in_transit','out_for_delivery')",
+        failed:     "('created','warehouse_in','assigned','picked_up','in_transit','out_for_delivery')",
+        returned:   "('failed')",
+        cancelled:  "('created','warehouse_in','assigned')",
+      };
+      const fromStatuses = allowedFromStatuses[pkgStatus] || "('created')";
+
+      await execute(
+        `UPDATE packages SET status = ?${extraSet}${codSet} WHERE order_id = ? AND tenant_id = ? AND status IN ${fromStatuses}`,
+        [pkgStatus, order.id, req.tenantId]
+      ).catch(() => {});
+
+      // Sync package counts
+      await execute(
+        'UPDATE orders SET delivered_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ? AND status = "delivered"), total_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ?) WHERE id = ?',
+        [order.id, order.id, order.id]
+      ).catch(() => {});
+    }
 
     // If delivered, increment driver delivery count
     if (status === 'delivered' && order.driver_id) {
@@ -395,6 +680,25 @@ router.post('/start-trip', authMiddleware, async (req, res) => {
         'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
         [order.id, 'in_transit', req.user.id, 'Batch start trip — auto-advanced from assigned', lat || null, lng || null]
       );
+
+      // Cascade to packages: advance all packages to picked_up
+      await execute(
+        `UPDATE packages SET status = 'picked_up', picked_up_at = NOW()
+         WHERE order_id = ? AND tenant_id = ? AND status IN ('created','warehouse_in','assigned')`,
+        [order.id, req.tenantId]
+      ).catch(() => {});
+      // Log package status changes
+      const pkgsToUpdate = await query(
+        "SELECT id FROM packages WHERE order_id = ? AND tenant_id = ? AND status = 'picked_up'",
+        [order.id, req.tenantId]
+      ).catch(() => []);
+      for (const p of pkgsToUpdate) {
+        await execute(
+          'INSERT INTO package_status_logs (package_id, order_id, tenant_id, status, changed_by, note) VALUES (?, ?, ?, ?, ?, ?)',
+          [p.id, order.id, req.tenantId, 'picked_up', req.user.id, 'Batch start trip']
+        ).catch(() => {});
+      }
+
       // Fire notification
       notifyOrderStatus({
         order: { ...order, driver_name: driver.full_name },

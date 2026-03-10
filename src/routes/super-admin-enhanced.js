@@ -1151,62 +1151,89 @@ router.get('/export/platform-summary', verifySuperAdmin, async (req, res) => {
 // ══════════════════════════════════════════════════════════════
 router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
   try {
-    const {
-      // Step 1: Company Info
-      name, slug, email, phone, city, country, industry,
-      // Step 2: Plan & Subscription
-      plan, max_users, billing_cycle, price_monthly, price_yearly,
-      // Step 3: Modules
-      allowed_modules,
-      // Step 4: Admin Account
-      admin_username, admin_password, admin_email, admin_full_name,
-      // Step 5: Branding (optional)
-      primary_color, secondary_color, logo_url,
-      // Step 6: Send welcome email?
-      send_welcome_email
-    } = req.body;
+    // Support both nested (wizard UI) and flat payload formats
+    const body = req.body;
+    const company = body.company || {};
+    const planObj = body.plan || {};
+    const adminObj = body.admin || {};
+    const brandingObj = body.branding || {};
 
-    if (!name || !slug || !admin_username || !admin_password || !admin_email) {
-      return res.status(400).json({ error: 'Name, slug, admin username, password and email are required' });
+    // Resolve fields — nested values take priority, fallback to flat
+    const name            = company.name      || body.name;
+    const domain          = company.domain     || body.domain || '';
+    const email           = company.email      || body.email;
+    const phone           = company.phone      || body.phone || null;
+    const city            = company.city       || body.city || null;
+    const country         = company.country    || body.country || null;
+    const industry        = company.industry   || body.industry || null;
+
+    const plan            = planObj.plan_id     || body.plan_id || (typeof body.plan === 'string' ? body.plan : null) || 'starter';
+    const max_users       = planObj.max_users   || body.max_users || 5;
+    const billing_cycle   = planObj.billing_cycle || body.billing_cycle || 'monthly';
+    const price_monthly   = body.price_monthly || 0;
+    const price_yearly    = body.price_yearly || 0;
+
+    const modules         = body.modules       || body.allowed_modules || [];
+
+    const admin_full_name = adminObj.name       || body.admin_full_name || body.admin_name || '';
+    const admin_email     = adminObj.email      || body.admin_email;
+    const admin_password  = adminObj.password   || body.admin_password;
+    const admin_username  = body.admin_username || admin_email; // default username to email
+    const send_welcome_email = adminObj.send_welcome_email ?? body.send_welcome_email ?? false;
+
+    const primary_color   = brandingObj.primary_color   || body.primary_color || '#f97316';
+    const secondary_color = brandingObj.secondary_color  || body.secondary_color || '#1e293b';
+    const accent_color    = brandingObj.accent_color     || body.accent_color || '#3b82f6';
+    const sidebar_color   = brandingObj.sidebar_color    || body.sidebar_color || '#1e293b';
+    const font_family     = brandingObj.font_family      || body.font_family || 'Inter';
+    const logo_url        = brandingObj.logo_url         || body.logo_url || null;
+    const favicon_url     = brandingObj.favicon_url      || body.favicon_url || null;
+
+    // Auto-generate slug from name if not provided
+    const slug = body.slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+    if (!name || !admin_email || !admin_password) {
+      return res.status(400).json({ error: 'Company name, admin email and admin password are required' });
     }
 
     // 1. Create tenant
     const tenantResult = await execute(
-      `INSERT INTO tenants (name, slug, email, phone, city, country, industry, status, settings)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
-      [name, slug, email, phone, city, country, industry,
-        JSON.stringify({ allowed_modules: allowed_modules || [] })]
+      `INSERT INTO tenants (name, slug, domain, email, phone, city, country, industry, status, settings)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+      [name, slug, domain || null, email, phone, city, country, industry,
+        JSON.stringify({ allowed_modules: modules })]
     );
     const tenantId = tenantResult.insertId;
 
     // 2. Create subscription
+    const safeCycle = billing_cycle === 'yearly' ? 'yearly' : 'monthly';
     await execute(
       `INSERT INTO subscriptions (tenant_id, plan, max_users, billing_cycle, price_monthly, price_yearly, status, started_at, current_period_start, current_period_end)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', NOW(), NOW(), DATE_ADD(NOW(), INTERVAL IF(?='yearly', 365, 30) DAY))`,
-      [tenantId, plan || 'starter', max_users || 5, billing_cycle || 'monthly', price_monthly || 0, price_yearly || 0, billing_cycle || 'monthly']
+       VALUES (?, ?, ?, ?, ?, ?, 'active', NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? DAY))`,
+      [tenantId, typeof plan === 'number' ? 'starter' : (plan || 'starter'), max_users, safeCycle, price_monthly, price_yearly, safeCycle === 'yearly' ? 365 : 30]
     );
 
     // 3. Create admin user
     const hash = await bcrypt.hash(admin_password, 10);
     await execute(
-      `INSERT INTO users (tenant_id, username, password, email, full_name, role, is_active) VALUES (?, ?, ?, ?, ?, 'admin', 1)`,
+      `INSERT INTO users (tenant_id, username, password, email, full_name, role, is_active, is_owner) VALUES (?, ?, ?, ?, ?, 'admin', 1, 1)`,
       [tenantId, admin_username, hash, admin_email, admin_full_name || admin_username]
     );
 
-    // 4. Branding (if provided)
-    if (primary_color || secondary_color || logo_url) {
-      await execute(
-        `INSERT INTO tenant_branding (tenant_id, primary_color, secondary_color, logo_url) VALUES (?, ?, ?, ?)`,
-        [tenantId, primary_color || '#f97316', secondary_color || '#1e293b', logo_url]
-      );
-    }
+    // 4. Branding
+    await execute(
+      `INSERT INTO tenant_branding (tenant_id, primary_color, secondary_color, accent_color, sidebar_color, font_family, logo_url, favicon_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [tenantId, primary_color, secondary_color, accent_color, sidebar_color, font_family, logo_url, favicon_url]
+    );
 
     // 5. Send welcome email
-    if (send_welcome_email && email) {
+    if (send_welcome_email && (admin_email || email)) {
       try {
         const loginUrl = `https://delivery.traseallo.com/login`;
+        const recipient = admin_email || email;
         await sendNotificationEmail(
-          email,
+          recipient,
           'Welcome to Traseallo — Your Delivery Platform is Ready!',
           `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
             <h2 style="color:#f97316;">🎉 Welcome to Traseallo, ${name}!</h2>
@@ -1216,7 +1243,7 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
               <p><strong>Username:</strong> ${admin_username}</p>
               <p><strong>Password:</strong> ${admin_password}</p>
             </div>
-            <p>Plan: <strong>${plan || 'Starter'}</strong></p>
+            <p>Plan: <strong>${typeof plan === 'string' ? plan : 'Starter'}</strong></p>
             <p>If you need help, reply to this email or contact support@traseallo.com</p>
             <p>Best regards,<br>Traseallo Team</p>
           </div>`
@@ -1224,20 +1251,27 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
       } catch (_) {}
     }
 
-    await logAudit(req, 'tenant_onboarded', 'tenant', tenantId, { name, plan, modules: allowed_modules?.length || 0 });
+    await logAudit(req, 'tenant_onboarded', 'tenant', tenantId, { name, plan, modules: modules.length });
 
     res.status(201).json({
       success: true,
       tenant_id: tenantId,
       message: `Tenant "${name}" onboarded successfully`,
       details: {
-        plan: plan || 'starter',
-        modules: allowed_modules?.length || 0,
-        welcome_email_sent: send_welcome_email && email ? true : false
+        slug,
+        plan: typeof plan === 'string' ? plan : 'starter',
+        modules: modules.length,
+        welcome_email_sent: !!(send_welcome_email && (admin_email || email))
       }
     });
   } catch (error) {
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'Tenant slug or admin email already exists' });
+    if (error.code === 'ER_DUP_ENTRY') {
+      const msg = error.message.includes('slug') ? 'A tenant with this name/slug already exists'
+        : error.message.includes('email') ? 'Admin email already exists'
+        : error.message.includes('username') ? 'Admin username already exists'
+        : 'Tenant slug or admin email already exists';
+      return res.status(409).json({ error: msg });
+    }
     console.error('Onboarding error:', error);
     res.status(500).json({ error: 'Tenant onboarding failed' });
   }

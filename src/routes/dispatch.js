@@ -12,6 +12,7 @@ router.get('/', async (req, res) => {
   try {
     const unassigned = await query(
       `SELECT o.*, o.recipient_lat, o.recipient_lng,
+              o.total_packages, o.delivered_packages,
               c.full_name as client_name, z.name as zone_name
        FROM orders o
        LEFT JOIN clients c ON o.client_id = c.id
@@ -47,6 +48,7 @@ router.get('/', async (req, res) => {
     );
     const active = await query(
       `SELECT o.*, o.recipient_lat, o.recipient_lng,
+              o.total_packages, o.delivered_packages,
               d.full_name as driver_name, d.phone as driver_phone
        FROM orders o
        JOIN drivers d ON o.driver_id = d.id
@@ -54,7 +56,33 @@ router.get('/', async (req, res) => {
        ORDER BY o.updated_at DESC`,
       [req.tenantId]
     );
-    return res.json({ success: true, data: { unassigned, available_drivers: drivers, all_drivers: allDrivers, active_deliveries: active } });
+    // ── Fetch packages for all orders (unassigned + active) ──
+    const allOrderIds = [...unassigned, ...active].map(o => o.id);
+    let packagesByOrder = {};
+    if (allOrderIds.length > 0) {
+      const pkgs = await query(
+        `SELECT id, order_id, barcode, sequence, status, recipient_name,
+                recipient_phone, address, area, emirate, weight_kg, cod_amount,
+                description
+         FROM packages
+         WHERE order_id IN (?) AND tenant_id = ?
+         ORDER BY order_id, sequence ASC`,
+        [allOrderIds, req.tenantId]
+      );
+      pkgs.forEach(p => {
+        if (!packagesByOrder[p.order_id]) packagesByOrder[p.order_id] = [];
+        packagesByOrder[p.order_id].push(p);
+      });
+    }
+    // Attach packages to each order
+    const attachPkgs = (orders) => orders.map(o => ({ ...o, packages: packagesByOrder[o.id] || [] }));
+
+    return res.json({ success: true, data: {
+      unassigned: attachPkgs(unassigned),
+      available_drivers: drivers,
+      all_drivers: allDrivers,
+      active_deliveries: attachPkgs(active),
+    }});
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to load dispatch board' });
   }
@@ -98,6 +126,13 @@ router.post('/assign', async (req, res) => {
     // Update driver status
     await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [driver_id]);
 
+    // ── Cascade: mark all packages of this order as 'assigned' ──
+    await execute(
+      `UPDATE packages SET status = 'assigned'
+       WHERE order_id = ? AND tenant_id = ? AND status IN ('created','warehouse_in')`,
+      [order_id, req.tenantId]
+    ).catch(() => {});
+
     // ✨ AUTO-GENERATE INVOICE if order was pending/confirmed and doesn't have one yet ✨
     if (['pending', 'confirmed'].includes(order.status)) {
       try {
@@ -138,6 +173,13 @@ router.post('/unassign', async (req, res) => {
       'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
       [order_id, 'confirmed', req.user.id, reason || 'Driver unassigned']
     );
+
+    // ── Cascade: reset packages back to 'created' if they were only 'assigned' ──
+    await execute(
+      `UPDATE packages SET status = 'created'
+       WHERE order_id = ? AND tenant_id = ? AND status = 'assigned'`,
+      [order_id, req.tenantId]
+    ).catch(() => {});
 
     if (order.driver_id) {
       const stillHasOrders = await query(
@@ -231,6 +273,13 @@ router.post('/auto-assign', async (req, res) => {
     );
     await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [best.id]);
 
+    // Cascade: mark all packages as 'assigned'
+    await execute(
+      `UPDATE packages SET status = 'assigned'
+       WHERE order_id = ? AND tenant_id = ? AND status IN ('created','warehouse_in')`,
+      [order_id, req.tenantId]
+    ).catch(() => {});
+
     // Notify driver (email + push + in-app + SMS to recipient)
     notifyDriverAssigned({
       order, driver: best, tenantId: req.tenantId,
@@ -310,6 +359,13 @@ router.post('/auto-assign-all', async (req, res) => {
         'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
         [order.id, 'assigned', req.user.id, `Batch auto-assigned to ${best.full_name}`]
       );
+
+      // Cascade: mark all packages as 'assigned'
+      await execute(
+        `UPDATE packages SET status = 'assigned'
+         WHERE order_id = ? AND tenant_id = ? AND status IN ('created','warehouse_in')`,
+        [order.id, req.tenantId]
+      ).catch(() => {});
 
       driverLoad[best.id]++;
       assigned++;

@@ -472,7 +472,17 @@ router.get('/:id', async (req, res) => {
        WHERE sl.order_id = ? ORDER BY sl.created_at ASC`,
       [req.params.id]
     );
-    return res.json({ success: true, data: { ...order, items, status_logs: statusLogs } });
+
+    // Include packages if available
+    let packages = [];
+    try {
+      packages = await query(
+        'SELECT * FROM packages WHERE order_id = ? AND tenant_id = ? ORDER BY sequence ASC',
+        [req.params.id, req.tenantId]
+      );
+    } catch (_) { /* packages table may not exist yet */ }
+
+    return res.json({ success: true, data: { ...order, items, packages, status_logs: statusLogs } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch order' });
   }
@@ -632,12 +642,121 @@ router.post('/', async (req, res) => {
 
     const [order] = await query('SELECT * FROM orders WHERE id = ?', [orderId]);
 
+    // ── PACKAGES LAYER: create packages if provided inline ──
+    let createdPackages = [];
+    const { packages: inlinePackages } = req.body;
+    if (Array.isArray(inlinePackages) && inlinePackages.length > 0) {
+      try {
+        // Set master tracking
+        const masterTracking = tracking_token;
+        await execute(
+          'UPDATE orders SET master_tracking = ?, total_packages = ? WHERE id = ?',
+          [masterTracking, inlinePackages.length, orderId]
+        );
+
+        for (let i = 0; i < inlinePackages.length; i++) {
+          const pkg = inlinePackages[i];
+          const seq = i + 1;
+          const pkgBarcode = `${masterTracking}-${seq}`;
+          await execute(
+            `INSERT INTO packages (
+              tenant_id, order_id, barcode, tracking_number, sequence,
+              recipient_name, recipient_phone, recipient_email,
+              address, area, emirate, lat, lng,
+              weight_kg, dimensions, category, description, special_instructions,
+              cod_amount, delivery_fee, payment_method, discount, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              req.tenantId, orderId, pkgBarcode, pkgBarcode, seq,
+              pkg.recipient_name || recipient_name,
+              pkg.recipient_phone || recipient_phone,
+              pkg.recipient_email || null,
+              pkg.recipient_address || pkg.address || recipient_address,
+              pkg.recipient_area || pkg.area || recipient_area || null,
+              pkg.recipient_emirate || pkg.emirate || recipient_emirate || 'Dubai',
+              pkg.recipient_lat || pkg.lat || null,
+              pkg.recipient_lng || pkg.lng || null,
+              pkg.weight_kg ? parseFloat(pkg.weight_kg) : null,
+              pkg.dimensions || null,
+              pkg.category || _category,
+              pkg.description || null,
+              pkg.special_instructions || null,
+              parseFloat(pkg.cod_amount) || 0,
+              parseFloat(pkg.delivery_fee) || 0,
+              pkg.payment_method || payment_method || 'cod',
+              parseFloat(pkg.discount) || 0,
+              pkg.notes || null,
+            ]
+          );
+        }
+        createdPackages = await query(
+          'SELECT * FROM packages WHERE order_id = ? ORDER BY sequence ASC',
+          [orderId]
+        );
+      } catch (pkgErr) {
+        console.error('[Orders] Inline packages creation error:', pkgErr.message);
+        // Non-blocking: order still created successfully
+      }
+    }
+
+    // ── AUTO-CREATE DEFAULT PACKAGE if none were provided ──
+    // Ensures every order has at least 1 package (single source of truth for barcodes)
+    if (createdPackages.length === 0) {
+      try {
+        const masterTracking = tracking_token;
+        const defaultBarcode = `${masterTracking}-1`;
+        await execute(
+          `INSERT INTO packages (
+            tenant_id, order_id, barcode, tracking_number, sequence,
+            recipient_name, recipient_phone, recipient_email,
+            address, area, emirate, lat, lng,
+            weight_kg, category, description, special_instructions,
+            cod_amount, delivery_fee
+          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            req.tenantId, orderId, defaultBarcode, defaultBarcode,
+            recipient_name, recipient_phone, resolvedEmail || null,
+            recipient_address, recipient_area || null, recipient_emirate,
+            recipient_lat || null, recipient_lng || null,
+            _weight_kg, _category,
+            description || null, special_instructions || null,
+            _cod_amount, _delivery_fee,
+          ]
+        );
+        await execute(
+          'UPDATE orders SET master_tracking = ?, total_packages = 1 WHERE id = ?',
+          [masterTracking, orderId]
+        );
+        createdPackages = await query(
+          'SELECT * FROM packages WHERE order_id = ? ORDER BY sequence ASC',
+          [orderId]
+        );
+      } catch (defaultPkgErr) {
+        console.error('[Orders] Default package creation error:', defaultPkgErr.message);
+      }
+    }
+
+    // Link pregenerated token to the first package
+    if (pregeneratedTokenId && createdPackages.length > 0) {
+      await execute(
+        'UPDATE pregenerated_tokens SET package_id = ? WHERE id = ?',
+        [createdPackages[0].id, pregeneratedTokenId]
+      ).catch(() => {});
+    }
+
     // Send email notification for new order (non-blocking)
     notifyOrderStatus({
       order, status: 'pending', tenantId: req.tenantId, changedBy: req.user.id,
     }).catch(e => console.error('[Notify] New order email error:', e.message));
 
-    return res.status(201).json({ success: true, data: order });
+    return res.status(201).json({
+      success: true,
+      data: {
+        ...order,
+        packages: createdPackages,
+        master_tracking: createdPackages.length > 0 ? tracking_token : null,
+      },
+    });
   } catch (err) {
     console.error('[Orders] Create error:', err);
     // Return a more descriptive message for common DB errors
@@ -805,7 +924,7 @@ router.patch('/:id/status', async (req, res) => {
    MODULE B — Shipping Label Endpoints
    ══════════════════════════════════════════════════════════════ */
 
-// GET /api/orders/:id/label — generate shipping label PDF for a single order
+// GET /api/orders/:id/label — generate shipping label PDF (one page per package)
 router.get('/:id/label', async (req, res) => {
   try {
     const [order] = await query(
@@ -818,6 +937,15 @@ router.get('/:id/label', async (req, res) => {
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
+    // Fetch packages for this order
+    let packages = [];
+    try {
+      packages = await query(
+        'SELECT * FROM packages WHERE order_id = ? AND tenant_id = ? ORDER BY sequence ASC',
+        [order.id, req.tenantId]
+      );
+    } catch (_) {}
+
     // Count items
     const [itemCount] = await query('SELECT COUNT(*) as cnt FROM order_items WHERE order_id = ?', [order.id]);
     order.item_count = itemCount?.cnt || 0;
@@ -828,14 +956,39 @@ router.get('/:id/label', async (req, res) => {
     // Get label template
     const template = await getLabelTemplate(req.tenantId);
 
-    await generateShippingLabelPDF(res, { orders: [order], tenant, template });
+    // If packages exist, generate one label per package; otherwise fall back to order-level
+    if (packages.length > 0) {
+      const labelItems = packages.map(pkg => ({
+        ...order,
+        // Package-level overrides
+        _package_barcode: pkg.barcode,
+        _package_sequence: pkg.sequence,
+        _total_packages: packages.length,
+        recipient_name: pkg.recipient_name || order.recipient_name,
+        recipient_phone: pkg.recipient_phone || order.recipient_phone,
+        recipient_address: pkg.address || order.recipient_address,
+        recipient_area: pkg.area || order.recipient_area,
+        recipient_emirate: pkg.emirate || order.recipient_emirate,
+        payment_method: pkg.payment_method || order.payment_method,
+        cod_amount: pkg.cod_amount ?? order.cod_amount,
+        discount: pkg.discount ?? order.discount,
+        weight_kg: pkg.weight_kg || order.weight_kg,
+        dimensions: pkg.dimensions || order.dimensions,
+        category: pkg.category || order.category,
+        special_instructions: pkg.special_instructions || order.special_instructions,
+        description: pkg.description || order.description,
+      }));
+      await generateShippingLabelPDF(res, { orders: labelItems, tenant, template });
+    } else {
+      await generateShippingLabelPDF(res, { orders: [order], tenant, template });
+    }
   } catch (err) {
     console.error('[Label] Single label error:', err);
     if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate shipping label' });
   }
 });
 
-// POST /api/orders/labels — batch: generate multi-page shipping label PDF
+// POST /api/orders/labels — batch: generate multi-page shipping label PDF (per package)
 router.post('/labels', async (req, res) => {
   try {
     const { order_ids } = req.body;
@@ -861,7 +1014,7 @@ router.post('/labels', async (req, res) => {
       return res.status(404).json({ success: false, message: 'No orders found' });
     }
 
-    // Get item counts for all orders in a single query
+    // Get item counts for all orders
     const idList = orders.map(o => o.id);
     const countPlaceholders = idList.map(() => '?').join(',');
     const itemCounts = await query(
@@ -869,14 +1022,57 @@ router.post('/labels', async (req, res) => {
       idList
     );
     const countMap = Object.fromEntries(itemCounts.map(c => [c.order_id, c.cnt]));
+
+    // Fetch all packages for these orders
+    let allPackages = [];
+    try {
+      allPackages = await query(
+        `SELECT * FROM packages WHERE order_id IN (${countPlaceholders}) AND tenant_id = ? ORDER BY order_id, sequence ASC`,
+        [...idList, req.tenantId]
+      );
+    } catch (_) {}
+    const pkgMap = {};
+    for (const pkg of allPackages) {
+      if (!pkgMap[pkg.order_id]) pkgMap[pkg.order_id] = [];
+      pkgMap[pkg.order_id].push(pkg);
+    }
+
+    // Build label items: one per package (or one per order if no packages)
+    const labelItems = [];
     for (const order of orders) {
       order.item_count = countMap[order.id] || 0;
+      const pkgs = pkgMap[order.id];
+      if (pkgs && pkgs.length > 0) {
+        for (const pkg of pkgs) {
+          labelItems.push({
+            ...order,
+            _package_barcode: pkg.barcode,
+            _package_sequence: pkg.sequence,
+            _total_packages: pkgs.length,
+            recipient_name: pkg.recipient_name || order.recipient_name,
+            recipient_phone: pkg.recipient_phone || order.recipient_phone,
+            recipient_address: pkg.address || order.recipient_address,
+            recipient_area: pkg.area || order.recipient_area,
+            recipient_emirate: pkg.emirate || order.recipient_emirate,
+            payment_method: pkg.payment_method || order.payment_method,
+            cod_amount: pkg.cod_amount ?? order.cod_amount,
+            discount: pkg.discount ?? order.discount,
+            weight_kg: pkg.weight_kg || order.weight_kg,
+            dimensions: pkg.dimensions || order.dimensions,
+            category: pkg.category || order.category,
+            special_instructions: pkg.special_instructions || order.special_instructions,
+            description: pkg.description || order.description,
+          });
+        }
+      } else {
+        labelItems.push(order);
+      }
     }
 
     const [tenant] = await query('SELECT * FROM tenants WHERE id = ?', [req.tenantId]);
     const template = await getLabelTemplate(req.tenantId);
 
-    await generateShippingLabelPDF(res, { orders, tenant, template });
+    await generateShippingLabelPDF(res, { orders: labelItems, tenant, template });
   } catch (err) {
     console.error('[Label] Batch label error:', err);
     if (!res.headersSent) res.status(500).json({ success: false, message: 'Failed to generate shipping labels' });

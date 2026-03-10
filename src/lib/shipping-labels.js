@@ -1,17 +1,11 @@
 /**
  * ═══════════════════════════════════════════════════════════════
- * MODULE B — Shipping Label & AWB PDF Generator  (v2 – Pro UI)
+ * MODULE B — Shipping Label & AWB PDF Generator  (v4 – Simple)
  * ═══════════════════════════════════════════════════════════════
  *
- * Generates professional A6 shipping labels with:
- *   • Branded header band with logo + tenant name
- *   • Full-width CODE128 barcode
- *   • Split-column order info + QR code
- *   • Card-style FROM / TO address blocks
- *   • Bold COD collection banner
- *   • Order details pill row (weight / dims / pieces)
- *   • Special-instructions callout box
- *   • Branded footer strip with AWB + date + pagination
+ * Clean, minimal A6 shipping label inspired by simple invoice
+ * layouts. Flat sections, no heavy fills or oversized text.
+ * Uses thin lines and small typography for a compact look.
  */
 
 import PDFDocument from 'pdfkit';
@@ -55,8 +49,8 @@ async function loadLogo(logoUrl) {
 async function generateBarcodePNG(text) {
   try {
     return await bwipjs.toBuffer({
-      bcid: 'code128', text, scale: 3, height: 14,
-      includetext: true, textxalign: 'center', textsize: 9,
+      bcid: 'code128', text, scale: 2, height: 8,
+      includetext: true, textxalign: 'center', textsize: 7,
       paddingwidth: 0, paddingheight: 1,
     });
   } catch (err) { console.error('[ShippingLabel] Barcode error:', err.message); return null; }
@@ -72,17 +66,6 @@ async function generateQRPNG(data, size = 150) {
   } catch (err) { console.error('[ShippingLabel] QR error:', err.message); return null; }
 }
 
-// ── Hex colour helpers ─────────────────────────────────────────
-function hexToRgb(hex) {
-  const h = hex.replace('#', '');
-  return [parseInt(h.substring(0, 2), 16), parseInt(h.substring(2, 4), 16), parseInt(h.substring(4, 6), 16)];
-}
-function lighten(hex, pct = 0.92) {
-  const [r, g, b] = hexToRgb(hex);
-  const l = (c) => Math.round(c + (255 - c) * pct);
-  return `#${[l(r), l(g), l(b)].map(c => c.toString(16).padStart(2, '0')).join('')}`;
-}
-
 // ── Default template ───────────────────────────────────────────
 const DEFAULT_TEMPLATE = {
   label_size: 'A6',
@@ -96,7 +79,7 @@ const DEFAULT_TEMPLATE = {
   show_instructions: true,
   show_awb: true,
   cod_badge_color: '#dc2626',
-  accent_color: '#f97316',
+  accent_color: '#111827',
   logo_position: 'left',
 };
 
@@ -106,14 +89,8 @@ function getLabelSize(k) {
   return ({ 'A6': [297.64, 419.53], 'A5': [419.53, 595.28], '4x6': [288, 432] })[k] || [297.64, 419.53];
 }
 
-// ── rounded-rect with optional stroke ──────────────────────────
-function drawCard(doc, x, y, w, h, r, { fill, stroke, lineWidth = 0.5 } = {}) {
-  if (fill) { doc.roundedRect(x, y, w, h, r).fill(fill); }
-  if (stroke) { doc.roundedRect(x, y, w, h, r).strokeColor(stroke).lineWidth(lineWidth).stroke(); }
-}
-
 // ═══════════════════════════════════════════════════════════════
-// MAIN
+// MAIN — Simple / Invoice-style layout
 // ═══════════════════════════════════════════════════════════════
 export async function generateShippingLabelPDF(res, { orders, tenant, template: templateOverride }) {
   const template = mergeTemplate(templateOverride);
@@ -131,311 +108,253 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
   res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
   doc.pipe(res);
 
-  // Pre-load logo once
+  // Pre-load tenant logo (try logo_url, then logo_url_white as fallback)
   let logoBuffer = null;
-  if (template.show_logo) logoBuffer = await loadLogo(tenant?.logo_url);
+  if (template.show_logo) {
+    logoBuffer = await loadLogo(tenant?.logo_url);
+    if (!logoBuffer && tenant?.logo_url_white) {
+      logoBuffer = await loadLogo(tenant.logo_url_white);
+    }
+  }
 
-  // ── Colour palette ────────────────────────────────────────
-  const ACCENT    = template.accent_color || '#f97316';
-  const COD_COLOR = template.cod_badge_color || '#dc2626';
-  const INK       = '#1e293b';   // near-black text
-  const GRAY      = '#64748b';   // secondary text
-  const LIGHT_BG  = '#f8fafc';   // subtle card fill
-  const LINE      = '#e2e8f0';   // separator colour
+  // ── Palette — monochrome / minimal ────────────────────────
+  const INK       = '#111827';
+  const GRAY      = '#6b7280';
+  const LIGHT     = '#9ca3af';
+  const LINE      = '#d1d5db';
   const WHITE     = '#ffffff';
-  const ACCENT_BG = lighten(ACCENT, 0.90);   // very light accent
+  const COD_COLOR = template.cod_badge_color || '#dc2626';
 
   const baseUrl     = process.env.BACKEND_URL || process.env.BASE_URL || (process.env.NODE_ENV === 'production' ? 'https://delivery.traseallo.com' : `http://localhost:${process.env.PORT || 4001}`);
   const frontendUrl = process.env.FRONTEND_URL || baseUrl.replace(':4001', ':5173');
+
+  // ── Helpers ─────────────────────────────────────────────────
+  const hline = (y) => { doc.moveTo(M, y).lineTo(RIGHT, y).strokeColor(LINE).lineWidth(0.5).stroke(); };
 
   for (let idx = 0; idx < orders.length; idx++) {
     const order = orders[idx];
     if (idx > 0) doc.addPage({ margin: 0, size: [W, H] });
 
-    let y = 0;
+    doc.rect(0, 0, W, H).fill(WHITE);
 
-    // ═════════════════════════════════════════════════════════
-    // 1. BRANDED HEADER BAND  (light bg + dark text)
-    // ═════════════════════════════════════════════════════════
-    const headerH = 38;
-    doc.rect(0, 0, W, headerH).fill(LIGHT_BG);
+    let y = M;
 
-    // Accent strip at bottom of header
-    doc.rect(0, headerH - 2.5, W, 2.5).fill(ACCENT);
-
-    const logoW = 44; const logoH = 18;
-    let textStartX = M;
-
+    // ─────────────────────────────────────────────────────────
+    // 1. HEADER — logo left, order number right
+    // ─────────────────────────────────────────────────────────
+    let headerTextX = M;
     if (logoBuffer) {
-      const logoX = template.logo_position === 'center' ? (W - logoW) / 2
-                   : template.logo_position === 'right' ? RIGHT - logoW
-                   : M;
-      try { doc.image(logoBuffer, logoX, 7, { width: logoW, height: logoH }); } catch (_) {}
-      if (template.logo_position !== 'center') textStartX = logoX + logoW + 6;
+      try { doc.image(logoBuffer, M, y, { height: 14 }); } catch (_) {}
+      headerTextX = M + 36;
     }
+    doc.fillColor(INK).fontSize(7).font('Helvetica-Bold')
+       .text(tenant?.name || 'Traseallo', headerTextX, y + 2);
 
-    if (template.logo_position !== 'center') {
-      doc.fillColor(INK).fontSize(10).font('Helvetica-Bold')
-         .text(tenant?.name || 'Traseallo', textStartX, 8, { width: RIGHT - textStartX - 4 });
-      const contactParts = [tenant?.phone, tenant?.email].filter(Boolean).join('  ·  ');
-      if (contactParts) {
-        doc.fillColor(GRAY).fontSize(5.5).font('Helvetica')
-           .text(contactParts, textStartX, 20, { width: RIGHT - textStartX - 4 });
-      }
-    } else {
-      // logo centred → put name + contact below logo row
-      doc.fillColor(INK).fontSize(9).font('Helvetica-Bold')
-         .text(tenant?.name || 'Traseallo', M, 26, { width: CW, align: 'center' });
-    }
-
-    y = headerH + 6;
-
-    // ═════════════════════════════════════════════════════════
-    // 2. BARCODE (full-width card)
-    // ═════════════════════════════════════════════════════════
-    if (template.show_barcode && order.tracking_token) {
-      const barcodeCardH = 50;
-      drawCard(doc, M, y, CW, barcodeCardH, 4, { fill: WHITE, stroke: LINE });
-
-      const barcodePng = await generateBarcodePNG(order.tracking_token);
-      if (barcodePng) {
-        const bW = Math.min(CW - 16, 240);
-        const bX = M + (CW - bW) / 2;
-        try { doc.image(barcodePng, bX, y + 4, { width: bW, height: barcodeCardH - 8 }); } catch (_) {}
-      }
-      y += barcodeCardH + 5;
-    }
-
-    // ═════════════════════════════════════════════════════════
-    // 3. ORDER INFO ROW  (left: order# + AWB + badge)  (right: QR)
-    // ═════════════════════════════════════════════════════════
-    const qrBlockW = template.show_qr ? 62 : 0;
-    const infoW    = CW - qrBlockW - (qrBlockW ? 6 : 0);
-    const infoX    = M;
-    const qrX      = RIGHT - qrBlockW;
-
-    const rowStartY = y;
-
-    // Order number – big and bold
-    doc.fillColor(INK).fontSize(11).font('Helvetica-Bold')
-       .text(order.order_number || '—', infoX, y, { width: infoW });
-    y += 14;
-
-    // AWB chip
-    if (template.show_awb && order.awb_number) {
-      const awbText = order.awb_number;
-      const awbW = doc.font('Helvetica-Bold').fontSize(6.5).widthOfString(awbText) + 12;
-      drawCard(doc, infoX, y, awbW, 13, 3, { fill: ACCENT_BG, stroke: ACCENT, lineWidth: 0.4 });
-      doc.fillColor(ACCENT).fontSize(6.5).font('Helvetica-Bold')
-         .text(awbText, infoX + 6, y + 3);
-      y += 16;
-    }
-
-    // Order-type badge
-    if (template.show_order_info && order.order_type) {
-      const typeText = (order.order_type || 'standard').replace(/_/g, ' ').toUpperCase();
-      const tW = doc.font('Helvetica-Bold').fontSize(6).widthOfString(typeText) + 14;
-      doc.roundedRect(infoX, y, tW, 13, 3).fill(ACCENT);
-      doc.fillColor(WHITE).fontSize(6).font('Helvetica-Bold')
-         .text(typeText, infoX + 7, y + 3);
-      y += 16;
-    }
-
-    // QR Code with border card
-    if (template.show_qr && order.tracking_token) {
-      const qrCardSize = qrBlockW;
-      drawCard(doc, qrX, rowStartY, qrCardSize, qrCardSize, 4, { fill: WHITE, stroke: LINE });
-      const trackUrl = `${frontendUrl}/track/${order.tracking_token}`;
-      const qrPng = await generateQRPNG(trackUrl, 300);
-      if (qrPng) {
-        try { doc.image(qrPng, qrX + 4, rowStartY + 4, { width: qrCardSize - 8, height: qrCardSize - 8 }); } catch (_) {}
-      }
-      // small caption
-      doc.fillColor(GRAY).fontSize(4.5).font('Helvetica')
-         .text('SCAN TO TRACK', qrX, rowStartY + qrCardSize + 1, { width: qrCardSize, align: 'center' });
-    }
-
-    y = Math.max(y, rowStartY + qrBlockW + 8) + 2;
-
-    // ═════════════════════════════════════════════════════════
-    // 4. FROM (sender) — card style
-    // ═════════════════════════════════════════════════════════
-    if (template.show_sender) {
-      const senderLines = [];
-      senderLines.push(order.sender_name || tenant?.name || '—');
-      if (order.sender_phone) senderLines.push(order.sender_phone);
-      if (order.sender_address) senderLines.push(order.sender_address);
-      const sLineCount = senderLines.length;
-
-      const cardH = 12 + sLineCount * 10 + 4;
-      drawCard(doc, M, y, CW, cardH, 4, { fill: LIGHT_BG, stroke: LINE });
-
-      // "FROM" label chip
-      const chipW = 36; const chipH = 12;
-      doc.roundedRect(M + 5, y + 4, chipW, chipH, 2).fill(ACCENT);
-      doc.fillColor(WHITE).fontSize(5.5).font('Helvetica-Bold')
-         .text('FROM', M + 5 + 2, y + 7, { width: chipW - 4, align: 'center' });
-
-      let sy = y + 4;
-      // Name (bold, next to chip)
-      doc.fillColor(INK).fontSize(7.5).font('Helvetica-Bold')
-         .text(senderLines[0], M + 5 + chipW + 4, sy + 2, { width: CW - chipW - 18 });
-      sy += 13;
-      // Phone + address
-      for (let li = 1; li < senderLines.length; li++) {
-        doc.fillColor(GRAY).fontSize(6.5).font('Helvetica')
-           .text(senderLines[li], M + 8, sy, { width: CW - 16 });
-        sy += 10;
-      }
-      y += cardH + 4;
-    }
-
-    // ── Dashed cut line ──────────────────────────────────────
-    doc.save();
-    doc.moveTo(M + 4, y).lineTo(RIGHT - 4, y)
-       .strokeColor(LINE).lineWidth(0.6).dash(3, { space: 2 }).stroke();
-    doc.restore();
-    doc.undash();
-    y += 5;
-
-    // ═════════════════════════════════════════════════════════
-    // 5. TO (recipient) — prominent card
-    // ═════════════════════════════════════════════════════════
-    if (template.show_recipient) {
-      const rLines = [];
-      rLines.push(order.recipient_name || '—');
-      if (order.recipient_phone) rLines.push(order.recipient_phone);
-      if (order.recipient_address) rLines.push(order.recipient_address);
-      const areaEmirate = [order.recipient_area, order.recipient_emirate].filter(Boolean).join(', ');
-      if (areaEmirate) rLines.push(areaEmirate);
-
-      const cardH = 14 + rLines.length * 11 + (order.zone_name ? 14 : 0) + 4;
-      drawCard(doc, M, y, CW, cardH, 4, { fill: WHITE, stroke: ACCENT, lineWidth: 0.7 });
-
-      // "TO" label chip
-      const chipW = 24; const chipH = 12;
-      doc.roundedRect(M + 5, y + 5, chipW, chipH, 2).fill(INK);
-      doc.fillColor(WHITE).fontSize(6).font('Helvetica-Bold')
-         .text('TO', M + 5 + 2, y + 8, { width: chipW - 4, align: 'center' });
-
-      let ry = y + 5;
-      // Recipient name — big bold
-      doc.fillColor(INK).fontSize(9).font('Helvetica-Bold')
-         .text(rLines[0], M + 5 + chipW + 5, ry + 1, { width: CW - chipW - 18 });
-      ry += 15;
-      // Phone + address + area
-      for (let li = 1; li < rLines.length; li++) {
-        const isPhone = li === 1 && order.recipient_phone;
-        doc.fillColor(isPhone ? INK : GRAY).fontSize(isPhone ? 7.5 : 6.5).font(isPhone ? 'Helvetica-Bold' : 'Helvetica')
-           .text(rLines[li], M + 8, ry, { width: CW - 16, lineGap: 1 });
-        ry += 11;
-      }
-
-      // Zone pill
-      if (order.zone_name) {
-        const zText = order.zone_name;
-        const zW = doc.font('Helvetica-Bold').fontSize(6).widthOfString(zText) + 14;
-        doc.roundedRect(M + 8, ry, zW, 12, 3).fill(ACCENT_BG);
-        doc.fillColor(ACCENT).fontSize(6).font('Helvetica-Bold')
-           .text(zText, M + 8 + 7, ry + 3);
-        ry += 14;
-      }
-
-      y += cardH + 5;
-    }
-
-    // ═════════════════════════════════════════════════════════
-    // 6. ORDER DETAIL PILLS  (weight / dims / pieces)
-    // ═════════════════════════════════════════════════════════
-    if (template.show_order_info) {
-      const pills = [];
-      if (order.weight_kg) pills.push(`${parseFloat(order.weight_kg).toFixed(1)} kg`);
-      if (order.dimensions) pills.push(order.dimensions);
-      if (order.item_count) pills.push(`${order.item_count} pcs`);
-
-      if (pills.length > 0) {
-        let px = M;
-        for (const pill of pills) {
-          const pw = doc.font('Helvetica').fontSize(6).widthOfString(pill) + 12;
-          drawCard(doc, px, y, pw, 13, 3, { fill: LIGHT_BG, stroke: LINE, lineWidth: 0.3 });
-          doc.fillColor(GRAY).fontSize(6).font('Helvetica')
-             .text(pill, px + 6, y + 3);
-          px += pw + 4;
-        }
-        y += 17;
-      }
-    }
-
-    // ═════════════════════════════════════════════════════════
-    // 7. COD COLLECTION BANNER
-    // ═════════════════════════════════════════════════════════
-    if (template.show_cod_badge && order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0) {
-      const codH = 26;
-      doc.roundedRect(M, y, CW, codH, 5).fill(COD_COLOR);
-
-      // Inner white border effect
-      doc.roundedRect(M + 1.5, y + 1.5, CW - 3, codH - 3, 4)
-         .strokeColor('rgba(255,255,255,0.3)').lineWidth(0.6).stroke();
-
-      const codLabel = 'COLLECT';
-      const codAmount = `${order.currency || 'AED'} ${parseFloat(order.cod_amount).toFixed(2)}`;
-      doc.fillColor(WHITE).fontSize(7).font('Helvetica').text(codLabel, M + 10, y + 4, { width: CW - 20 });
-      doc.fillColor(WHITE).fontSize(13).font('Helvetica-Bold').text(codAmount, M + 10, y + 12, { width: CW - 20 });
-
-      // "COD" badge on right
-      const codBadgeW = 32;
-      doc.roundedRect(RIGHT - codBadgeW - 6, y + 5, codBadgeW, 16, 3).fill(WHITE);
-      doc.fillColor(COD_COLOR).fontSize(8).font('Helvetica-Bold')
-         .text('COD', RIGHT - codBadgeW - 6, y + 9, { width: codBadgeW, align: 'center' });
-
-      y += codH + 5;
-    } else if (order.payment_method && order.payment_method !== 'cod') {
-      // Prepaid chip
-      const pmText = order.payment_method.toUpperCase();
-      const pmW = doc.font('Helvetica-Bold').fontSize(6).widthOfString(pmText) + 12;
-      drawCard(doc, M, y, pmW, 13, 3, { fill: '#ecfdf5', stroke: '#10b981', lineWidth: 0.4 });
-      doc.fillColor('#059669').fontSize(6).font('Helvetica-Bold')
-         .text(pmText, M + 6, y + 3);
-      y += 17;
-    }
-
-    // ═════════════════════════════════════════════════════════
-    // 8. SPECIAL INSTRUCTIONS
-    // ═════════════════════════════════════════════════════════
-    if (template.show_instructions && order.special_instructions) {
-      const instrText = order.special_instructions.length > 120
-        ? order.special_instructions.substring(0, 117) + '...'
-        : order.special_instructions;
-      const instrH = 20;
-      drawCard(doc, M, y, CW, instrH, 3, { fill: '#fffbeb', stroke: '#f59e0b', lineWidth: 0.4 });
-      doc.fillColor('#92400e').fontSize(6).font('Helvetica-Bold')
-         .text('NOTE: ' + instrText, M + 6, y + 5, { width: CW - 12 });
-      y += instrH + 4;
-    }
-
-    // ═════════════════════════════════════════════════════════
-    // 9. FOOTER BAND  (light bg + dark text)
-    // ═════════════════════════════════════════════════════════
-    const footerH = 18;
-    const footerY = H - footerH;
-    doc.rect(0, footerY, W, footerH).fill(LIGHT_BG);
-    // thin accent line at top of footer
-    doc.rect(0, footerY, W, 2).fill(ACCENT);
-
+    // Order number + date on right
     const createdDate = order.created_at
-      ? new Date(order.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
-      : new Date().toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' });
-
-    const footerTextY = footerY + 6;
-    doc.fillColor(GRAY).fontSize(5.5).font('Helvetica');
-
-    if (template.show_awb && order.awb_number) {
-      doc.font('Helvetica-Bold').fillColor(ACCENT).text(order.awb_number, M, footerTextY);
+      ? new Date(order.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+      : '';
+    doc.fillColor(INK).fontSize(5.5).font('Helvetica-Bold')
+       .text(order.order_number || '', RIGHT - 80, y, { width: 80, align: 'right' });
+    if (createdDate) {
+      doc.fillColor(GRAY).fontSize(5).font('Helvetica')
+         .text(createdDate, RIGHT - 80, y + 8, { width: 80, align: 'right' });
     }
-    doc.font('Helvetica').fillColor(GRAY)
-       .text(createdDate, W / 2 - 25, footerTextY, { width: 50, align: 'center' });
+
+    y += 20;
+    hline(y);
+    y += 6;
+
+    // ─────────────────────────────────────────────────────────
+    // 2. BARCODE — centered, compact
+    // ─────────────────────────────────────────────────────────
+    const barcodeValue = order._package_barcode || order.tracking_token;
+    if (template.show_barcode && barcodeValue) {
+      const barcodePng = await generateBarcodePNG(barcodeValue);
+      if (barcodePng) {
+        const bW = CW * 0.65;
+        const bX = M + (CW - bW) / 2;
+        try { doc.image(barcodePng, bX, y, { width: bW, height: 26 }); } catch (_) {}
+      }
+      y += 30;
+      hline(y);
+      y += 5;
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 3. ORDER META — single row: type badge + AWB + pkg count
+    // ─────────────────────────────────────────────────────────
+    const metaParts = [];
+    if (order.order_type) metaParts.push((order.order_type || '').replace(/_/g, ' ').toUpperCase());
+    if (template.show_awb && order.awb_number) metaParts.push(order.awb_number);
+    if (order._package_sequence && order._total_packages) {
+      metaParts.push(`PKG ${order._package_sequence}/${order._total_packages}`);
+    }
+    if (metaParts.length > 0) {
+      doc.fillColor(GRAY).fontSize(5).font('Helvetica')
+         .text(metaParts.join('   ·   '), M, y, { width: CW, align: 'left' });
+      y += 10;
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 4. FROM — simple two-line
+    // ─────────────────────────────────────────────────────────
+    if (template.show_sender) {
+      doc.fillColor(GRAY).fontSize(5).font('Helvetica-Bold')
+         .text('FROM', M, y);
+      y += 8;
+      const senderName = order.sender_name || tenant?.name || '—';
+      const senderPhone = order.sender_phone ? `  ·  ${order.sender_phone}` : '';
+      doc.fillColor(INK).fontSize(6).font('Helvetica-Bold')
+         .text(senderName + senderPhone, M, y, { width: CW });
+      y += 8;
+      if (order.sender_address) {
+        doc.fillColor(GRAY).fontSize(5.5).font('Helvetica')
+           .text(order.sender_address, M, y, { width: CW });
+        y += 8;
+      }
+      y += 2;
+      hline(y);
+      y += 5;
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 5. TO — clean section, no heavy box
+    // ─────────────────────────────────────────────────────────
+    if (template.show_recipient) {
+      doc.fillColor(GRAY).fontSize(5).font('Helvetica-Bold')
+         .text('DELIVER TO', M, y);
+      y += 8;
+
+      // Recipient name
+      const recipientName = order.recipient_name || '—';
+      doc.fillColor(INK).fontSize(8.5).font('Helvetica-Bold')
+         .text(recipientName, M, y, { width: CW });
+      y += doc.heightOfString(recipientName, { width: CW, fontSize: 8.5 }) + 2;
+
+      // Phone
+      if (order.recipient_phone) {
+        doc.fillColor(INK).fontSize(7).font('Helvetica')
+           .text(order.recipient_phone, M, y, { width: CW });
+        y += 10;
+      }
+
+      // Address
+      if (order.recipient_address) {
+        doc.fillColor(GRAY).fontSize(6).font('Helvetica')
+           .text(order.recipient_address, M, y, { width: CW, lineGap: 1 });
+        y += doc.heightOfString(order.recipient_address, { width: CW, fontSize: 6 }) + 2;
+      }
+
+      // Area / Emirate
+      const areaEmirate = [order.recipient_area, order.recipient_emirate].filter(Boolean).join(', ');
+      if (areaEmirate) {
+        doc.fillColor(INK).fontSize(6).font('Helvetica-Bold')
+           .text(areaEmirate, M, y, { width: CW });
+        y += 8;
+      }
+
+      // Zone
+      if (order.zone_name) {
+        doc.fillColor(LIGHT).fontSize(5).font('Helvetica')
+           .text(`Zone: ${order.zone_name}`, M, y, { width: CW });
+        y += 8;
+      }
+
+      y += 2;
+      hline(y);
+      y += 5;
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 6. DETAILS — weight / dims inline text
+    // ─────────────────────────────────────────────────────────
+    if (template.show_order_info) {
+      const details = [];
+      if (order.weight_kg) details.push(`${parseFloat(order.weight_kg).toFixed(1)} kg`);
+      if (order.dimensions) details.push(order.dimensions);
+      if (order.item_count) details.push(`${order.item_count} pcs`);
+      if (details.length > 0) {
+        doc.fillColor(GRAY).fontSize(5.5).font('Helvetica')
+           .text(details.join('   ·   '), M, y, { width: CW });
+        y += 10;
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 7. COD / PAYMENT — simple line
+    // ─────────────────────────────────────────────────────────
+    if (template.show_cod_badge && order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0) {
+      const codAmount = `${order.currency || 'AED'} ${parseFloat(order.cod_amount).toFixed(2)}`;
+
+      doc.fillColor(GRAY).fontSize(5).font('Helvetica')
+         .text('COLLECT ON DELIVERY', M, y);
+      y += 7;
+
+      doc.fillColor(COD_COLOR).fontSize(9).font('Helvetica-Bold')
+         .text(`COD  ${codAmount}`, M, y, { width: CW });
+      y += 13;
+      hline(y);
+      y += 6;
+    } else if (order.payment_method && order.payment_method !== 'cod') {
+      const pmText = (order.payment_method || '').toUpperCase();
+      doc.fillColor(INK).fontSize(5.5).font('Helvetica-Bold')
+         .text(`PREPAID — ${pmText}`, M, y, { width: CW });
+      y += 10;
+      hline(y);
+      y += 6;
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 8. SPECIAL INSTRUCTIONS — plain text
+    // ─────────────────────────────────────────────────────────
+    if (template.show_instructions && order.special_instructions) {
+      const instrText = order.special_instructions.length > 140
+        ? order.special_instructions.substring(0, 137) + '...'
+        : order.special_instructions;
+      doc.fillColor(GRAY).fontSize(5).font('Helvetica-Bold')
+         .text('NOTE:', M, y, { continued: true })
+         .font('Helvetica')
+         .text(` ${instrText}`, { width: CW });
+      y += 10;
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 9. QR CODE — bottom-right, small
+    // ─────────────────────────────────────────────────────────
+    if (template.show_qr && order.tracking_token) {
+      const qrSize = 30;
+      const qrX = RIGHT - qrSize;
+      const qrY = H - M - qrSize - 12;
+
+      const trackUrl = `${frontendUrl}/track/${order.tracking_token}`;
+      const qrPng = await generateQRPNG(trackUrl, 200);
+      if (qrPng) {
+        try { doc.image(qrPng, qrX, qrY, { width: qrSize, height: qrSize }); } catch (_) {}
+      }
+      doc.fillColor(LIGHT).fontSize(4).font('Helvetica')
+         .text('TRACK', qrX, qrY + qrSize + 1, { width: qrSize, align: 'center' });
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // 10. FOOTER — minimal line
+    // ─────────────────────────────────────────────────────────
+    const footerY = H - M - 8;
+    hline(footerY);
+    const ftY = footerY + 3;
+
+    doc.fillColor(GRAY).fontSize(4.5).font('Helvetica')
+       .text(order.order_number || '', M, ftY);
+
+    const footerDate = order.created_at
+      ? new Date(order.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
+      : '';
+    doc.fillColor(GRAY).fontSize(4.5).font('Helvetica')
+       .text(footerDate, W / 2 - 25, ftY, { width: 50, align: 'center' });
+
     if (pageCount > 1) {
-      doc.text(`${idx + 1} / ${pageCount}`, RIGHT - 40, footerTextY, { width: 40, align: 'right' });
+      doc.fillColor(INK).fontSize(5).font('Helvetica-Bold')
+         .text(`${idx + 1} / ${pageCount}`, RIGHT - 30, ftY, { width: 30, align: 'right' });
     }
   }
 

@@ -442,14 +442,23 @@ router.get('/driver/route', async (req, res) => {
     const multiStopRoute = [];
     for (const order of multiStopOrders) {
       const stops = await query(
-        `SELECT * FROM order_stops
-         WHERE order_id = ? AND tenant_id = ? AND status IN ('pending','arrived')
-         ORDER BY sequence_number ASC`,
+        `SELECT s.*, p.barcode as package_barcode, p.tracking_number as package_tracking,
+                p.status as package_status, p.sequence as package_sequence
+         FROM order_stops s
+         LEFT JOIN packages p ON s.package_id = p.id
+         WHERE s.order_id = ? AND s.tenant_id = ? AND s.status IN ('pending','arrived')
+         ORDER BY s.sequence_number ASC`,
         [order.order_id, req.tenantId]
       );
+      // Also fetch all packages for the order
+      const packages = await query(
+        'SELECT id, barcode, tracking_number, sequence, recipient_name, status, cod_amount, cod_collected FROM packages WHERE order_id = ? ORDER BY sequence ASC',
+        [order.order_id]
+      ).catch(() => []);
       multiStopRoute.push({
         ...order,
         stops,
+        packages,
         next_stop: stops[0] || null,
       });
     }
@@ -476,6 +485,12 @@ router.get('/driver/route', async (req, res) => {
     let stopIndex = 1;
 
     for (const order of singleStopOrders) {
+      // Fetch packages for single-stop orders too
+      const packages = await query(
+        'SELECT id, barcode, tracking_number, sequence, recipient_name, status, cod_amount, cod_collected FROM packages WHERE order_id = ? ORDER BY sequence ASC',
+        [order.order_id]
+      ).catch(() => []);
+
       allStops.push({
         index: stopIndex++,
         type: 'single_order',
@@ -495,6 +510,7 @@ router.get('/driver/route', async (req, res) => {
         cod_amount: order.cod_amount,
         special_instructions: order.special_instructions,
         payment_method: order.payment_method,
+        packages,
       });
     }
 
@@ -520,6 +536,11 @@ router.get('/driver/route', async (req, res) => {
           cod_amount: stop.cod_amount,
           special_instructions: stop.special_instructions,
           payment_method: order.payment_method,
+          package_barcode: stop.package_barcode || null,
+          package_tracking: stop.package_tracking || null,
+          package_status: stop.package_status || null,
+          package_sequence: stop.package_sequence || null,
+          packages: order.packages || [],
         });
       }
     }

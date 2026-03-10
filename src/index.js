@@ -73,6 +73,7 @@ import clientAuthRoutes from './routes/client-auth.js';
 import clientPortalRoutes from './routes/client-portal.js';
 import pickupRoutes from './routes/pickup.js';
 import multiStopRoutes from './routes/multi-stop.js';
+import packagesRoutes from './routes/packages.js';
 import { apiKeyAuth } from './middleware/api-key-auth.js';
 import apiV1Routes from './routes/api-v1.js';
 import publicApiRoutes from './routes/public-api.js';
@@ -264,6 +265,7 @@ app.use('/api/disputes', requireRole('admin', 'dispatcher'), disputesRoutes);
 app.use('/api/financial', requireRole('admin'), requireFeature('advanced_reporting'), financialAdvancedRoutes);
 app.use('/api/client-portal', requireRole('client'), clientPortalRoutes);
 app.use('/api/multi-stop', requireRole('admin', 'dispatcher', 'driver'), multiStopRoutes);
+app.use('/api/packages', requireRole('admin', 'dispatcher', 'driver'), packagesRoutes);
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {

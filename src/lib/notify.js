@@ -157,14 +157,21 @@ function trackingUrl(token) {
 // ─── Helper: build template vars ──────────────────────────────
 function buildVars(order, extra = {}) {
   return {
-    recipient_name:  order.recipient_name  || 'Customer',
-    order_number:    order.order_number     || '',
-    tracking_token:  order.tracking_token   || '',
-    tracking_url:    trackingUrl(order.tracking_token),
-    driver_name:     order.driver_name      || extra.driver_name || 'your driver',
-    driver_phone:    order.driver_phone     || extra.driver_phone || '',
-    cod_amount:      order.cod_amount ? `AED ${parseFloat(order.cod_amount).toFixed(2)}` : '',
-    delivery_fee:    order.delivery_fee ? `AED ${parseFloat(order.delivery_fee).toFixed(2)}` : '',
+    recipient_name:     order.recipient_name      || 'Customer',
+    order_number:       order.order_number         || '',
+    tracking_token:     order.tracking_token       || '',
+    tracking_url:       trackingUrl(order.tracking_token),
+    driver_name:        order.driver_name          || extra.driver_name || 'your driver',
+    driver_phone:       order.driver_phone         || extra.driver_phone || '',
+    cod_amount:         order.cod_amount ? `AED ${parseFloat(order.cod_amount).toFixed(2)}` : '',
+    delivery_fee:       order.delivery_fee ? `AED ${parseFloat(order.delivery_fee).toFixed(2)}` : '',
+    // Package-level variables
+    barcode:            extra.barcode              || order.barcode || '',
+    package_number:     extra.package_number       || '',
+    package_status:     extra.package_status       || '',
+    packages_delivered: extra.packages_delivered != null ? String(extra.packages_delivered) : (order.delivered_packages != null ? String(order.delivered_packages) : ''),
+    packages_total:     extra.packages_total != null ? String(extra.packages_total) : (order.total_packages != null ? String(order.total_packages) : ''),
+    master_tracking:    order.master_tracking      || order.tracking_token || '',
     ...extra,
   };
 }
@@ -623,9 +630,81 @@ export async function sendCustomNotification({ channels = [], phone, email, mess
   return results;
 }
 
+// ═══════════════════════════════════════════════════════════════
+//  Notify: Per-package status change (MPS tracking)
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Send notifications when an individual package status changes.
+ * Particularly useful for multi-piece shipments: "Package 2/3 delivered".
+ *
+ * @param {Object}  opts
+ * @param {Object}  opts.order        – Parent order row
+ * @param {Object}  opts.pkg          – Package row (id, barcode, sequence, status, recipient_name, etc.)
+ * @param {string}  opts.newStatus    – The new package status
+ * @param {number}  opts.tenantId
+ * @param {number}  [opts.changedBy]
+ * @param {number}  [opts.delivered]  – Count of delivered packages
+ * @param {number}  [opts.total]      – Total packages in the order
+ */
+export async function notifyPackageStatus({ order, pkg, newStatus, tenantId, changedBy, delivered = 0, total = 0 }) {
+  if (!order || !pkg) return;
+
+  const PKG_SMS = {
+    picked_up:  'Package {package_number}/{packages_total} of order {order_number} has been picked up. Barcode: {barcode}',
+    in_transit: 'Package {package_number}/{packages_total} of order {order_number} is on its way!',
+    delivered:  'Package {package_number}/{packages_total} of order {order_number} has been delivered ({packages_delivered}/{packages_total} complete).',
+    failed:     'Package {package_number}/{packages_total} of order {order_number} could not be delivered.',
+  };
+
+  const template = PKG_SMS[newStatus];
+  if (!template) return;
+
+  const recipientPhone = pkg.recipient_phone || order.recipient_phone;
+  if (!recipientPhone) return;
+
+  const vars = buildVars(order, {
+    barcode: pkg.barcode,
+    package_number: String(pkg.sequence || 1),
+    package_status: newStatus,
+    packages_delivered: String(delivered),
+    packages_total: String(total),
+    recipient_name: pkg.recipient_name || order.recipient_name || 'Customer',
+  });
+
+  try {
+    const body = interpolate(template, vars);
+    await sendSMS(recipientPhone, body);
+    await logNotification({
+      tenantId, type: 'sms', recipientPhone,
+      templateKey: `package_${newStatus}`, message: body, orderId: order.id,
+      status: 'sent',
+    });
+  } catch (e) {
+    console.error('[Notify] Package SMS error:', e.message);
+  }
+
+  // Socket.io real-time event for package status
+  try {
+    const io = getIO();
+    io.to(`tenant:${tenantId}`).emit('package:status-changed', {
+      packageId: pkg.id,
+      packageBarcode: pkg.barcode,
+      packageSequence: pkg.sequence,
+      orderId: order.id,
+      orderNumber: order.order_number,
+      status: newStatus,
+      delivered,
+      total,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (_) { /* socket not ready */ }
+}
+
 export default {
   notifyOrderStatus,
   notifyDriverAssigned,
   notifyCODCollected,
+  notifyPackageStatus,
   sendCustomNotification,
 };

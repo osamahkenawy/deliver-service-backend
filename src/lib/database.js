@@ -211,6 +211,17 @@ async function runMultiTenantMigrations() {
     await execute('ALTER TABLE users ADD COLUMN role_id INT DEFAULT NULL AFTER role');
   } catch (e) { /* already exists */ }
 
+  // Add password reset columns to users if missing
+  try {
+    await execute('ALTER TABLE users ADD COLUMN password_reset_token VARCHAR(255) NULL');
+  } catch (e) { /* already exists */ }
+  try {
+    await execute('ALTER TABLE users ADD COLUMN password_reset_expires DATETIME NULL');
+  } catch (e) { /* already exists */ }
+  try {
+    await execute('ALTER TABLE users ADD INDEX idx_password_reset_token (password_reset_token)');
+  } catch (e) { /* already exists */ }
+
   // Seed default roles for every tenant that has no roles yet
   try {
     const tenants = await query('SELECT id FROM tenants');
