@@ -58,6 +58,10 @@ async function ensureTables() {
       INDEX idx_ii_invoice (invoice_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+
+  // ── Migrations for columns added after initial create ──
+  try { await execute(`ALTER TABLE invoices ADD COLUMN invoice_type VARCHAR(20) DEFAULT 'invoice'`); } catch (e) {}
+  try { await execute(`ALTER TABLE invoices ADD COLUMN original_invoice_id INT DEFAULT NULL`); } catch (e) {}
 }
 
 // Run once on startup
@@ -756,6 +760,7 @@ router.delete('/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Invoice not found' });
     }
 
+    await execute('DELETE FROM invoice_items WHERE invoice_id = ?', [req.params.id]);
     await execute('DELETE FROM invoices WHERE id = ?', [req.params.id]);
 
     res.json({ success: true, message: 'Invoice deleted' });

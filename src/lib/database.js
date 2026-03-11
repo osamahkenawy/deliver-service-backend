@@ -370,6 +370,9 @@ async function runMultiTenantMigrations() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   } catch (e) {}
 
+  // ── Refunds notes column (for approval workflow) ──
+  try { await execute(`ALTER TABLE refunds ADD COLUMN notes TEXT DEFAULT NULL`); } catch (e) {}
+
   // ── #88 Tax-exempt client columns ──
   try { await execute(`ALTER TABLE clients ADD COLUMN tax_exempt TINYINT(1) DEFAULT 0`); } catch (e) {}
   try { await execute(`ALTER TABLE clients ADD COLUMN tax_exempt_certificate VARCHAR(255) DEFAULT NULL`); } catch (e) {}

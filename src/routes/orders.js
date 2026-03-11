@@ -9,6 +9,7 @@ import { createInvoiceFromOrder } from './invoices.js';
 import { getFinancialConfig, computeOrderFinancials } from '../lib/financial.js';
 import { generateShippingLabelPDF } from '../lib/shipping-labels.js';
 import { checkLimit as checkLimitFn, getUsageStats } from '../middleware/plan-gate.js';
+import { detectZone } from '../lib/zone-detect.js';
 import crypto from 'crypto';
 
 const router = express.Router();
@@ -598,6 +599,14 @@ router.post('/', async (req, res) => {
       tracking_token = crypto.randomBytes(6).toString('hex').toUpperCase();
     }
 
+    // ── Auto-detect zone from recipient coordinates if not provided ──
+    let resolvedZoneId = zone_id || null;
+    if (!resolvedZoneId && recipient_lat && recipient_lng) {
+      try {
+        resolvedZoneId = await detectZone(req.tenantId, parseFloat(recipient_lat), parseFloat(recipient_lng));
+      } catch (e) { console.error('Zone auto-detect error:', e); }
+    }
+
     const result = await execute(
       `INSERT INTO orders (tenant_id, order_number, client_id, zone_id, order_type, category,
         sender_name, sender_phone, sender_address, sender_lat, sender_lng,
@@ -607,7 +616,7 @@ router.post('/', async (req, res) => {
         commission_rate, commission_amount, vat_rate, vat_amount, platform_fee, net_payable,
         status, tracking_token, pregenerated_token_id, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-      [req.tenantId, order_number, client_id || null, zone_id || null, _order_type, _category,
+      [req.tenantId, order_number, client_id || null, resolvedZoneId, _order_type, _category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, resolvedEmail || null, recipient_address, recipient_area || null, recipient_emirate,
        recipient_lat || null, recipient_lng || null, _weight_kg, dimensions || null,
@@ -1234,6 +1243,14 @@ router.put('/:id', async (req, res) => {
       config: finConfig,
     });
 
+    // ── Auto-detect zone from recipient coordinates if not provided ──
+    let resolvedZoneId = zone_id || null;
+    if (!resolvedZoneId && recipient_lat && recipient_lng) {
+      try {
+        resolvedZoneId = await detectZone(req.tenantId, parseFloat(recipient_lat), parseFloat(recipient_lng));
+      } catch (e) { console.error('Zone auto-detect error:', e); }
+    }
+
     await execute(
       `UPDATE orders SET
         zone_id=?, order_type=?, category=?,
@@ -1245,7 +1262,7 @@ router.put('/:id', async (req, res) => {
         commission_rate=?, commission_amount=?, vat_rate=?, vat_amount=?, platform_fee=?, net_payable=?,
         scheduled_at=?, notes=?
        WHERE id = ? AND tenant_id = ?`,
-      [zone_id || null, _order_type, _category,
+      [resolvedZoneId, _order_type, _category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, recipient_email || null,
        recipient_address, recipient_area || null, recipient_emirate || 'Dubai', recipient_lat || null, recipient_lng || null,

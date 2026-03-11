@@ -9,9 +9,12 @@ router.use(authMiddleware);
 router.get('/', async (req, res) => {
   try {
     const zones = await query(
-      `SELECT z.*, COUNT(d.id) as driver_count
+      `SELECT z.*,
+              COUNT(DISTINCT d.id) as driver_count,
+              COUNT(DISTINCT o.id) as order_count
        FROM zones z
        LEFT JOIN drivers d ON d.zone_id = z.id
+       LEFT JOIN orders o ON o.zone_id = z.id
        WHERE z.tenant_id = ?
        GROUP BY z.id ORDER BY z.emirate, z.name`,
       [req.tenantId]
@@ -95,9 +98,35 @@ router.put('/:id', async (req, res) => {
 // DELETE /api/zones/:id
 router.delete('/:id', async (req, res) => {
   try {
+    // Check for references before deleting
+    const [orderRef] = await query(
+      'SELECT COUNT(*) as cnt FROM orders WHERE zone_id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (orderRef && orderRef.cnt > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete zone — it is referenced by ${orderRef.cnt} order(s). Remove the zone from those orders first.`
+      });
+    }
+
+    const [driverRef] = await query(
+      'SELECT COUNT(*) as cnt FROM drivers WHERE zone_id = ?',
+      [req.params.id]
+    );
+    if (driverRef && driverRef.cnt > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete zone — ${driverRef.cnt} driver(s) are assigned to it. Reassign them first.`
+      });
+    }
+
+    // Safe to delete — also clean up pricing_rules referencing this zone
+    await execute('DELETE FROM pricing_rules WHERE zone_id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     await execute('DELETE FROM zones WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     return res.json({ success: true, message: 'Zone deleted' });
   } catch (err) {
+    console.error('Zone delete error:', err);
     return res.status(500).json({ success: false, message: 'Failed to delete zone' });
   }
 });
