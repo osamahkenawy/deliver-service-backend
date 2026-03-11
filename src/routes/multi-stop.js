@@ -384,12 +384,39 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
     let orderAutoCompleted = false;
     if (pendingRow.cnt === 0 && totalRow.total > 0) {
       // All stops are done (completed or skipped)
-      const [order] = await query('SELECT status FROM orders WHERE id = ?', [req.params.orderId]);
+      const [order] = await query('SELECT status, payment_method, cod_amount FROM orders WHERE id = ?', [req.params.orderId]);
       if (order && !['delivered','cancelled','returned'].includes(order.status)) {
+        // Build update: mark delivered + set COD collected if applicable
+        const orderSets = ["status = 'delivered'", 'delivered_at = NOW()', 'completed_stops = ?'];
+        const orderVals = [completedRow.cnt];
+
+        // Mark COD as collected by driver
+        if (order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0) {
+          orderSets.push('cod_collected = 1');
+          orderSets.push("payment_status = 'paid'");
+        }
+
+        orderVals.push(req.params.orderId);
         await execute(
-          "UPDATE orders SET status = 'delivered', delivered_at = NOW(), completed_stops = ? WHERE id = ?",
-          [completedRow.cnt, req.params.orderId]
+          `UPDATE orders SET ${orderSets.join(', ')} WHERE id = ?`,
+          orderVals
         );
+
+        // Cascade to packages: mark all non-terminal packages as delivered
+        await execute(
+          `UPDATE packages SET status = 'delivered', delivered_at = NOW(),
+             cod_collected = IF(cod_amount > 0, 1, cod_collected)
+           WHERE order_id = ? AND tenant_id = ?
+             AND status IN ('created','warehouse_in','assigned','picked_up','in_transit','out_for_delivery')`,
+          [req.params.orderId, req.tenantId]
+        ).catch(() => {});
+
+        // Sync package counters
+        await execute(
+          'UPDATE orders SET delivered_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ? AND status = "delivered"), total_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ?) WHERE id = ?',
+          [req.params.orderId, req.params.orderId, req.params.orderId]
+        ).catch(() => {});
+
         orderAutoCompleted = true;
       }
     }

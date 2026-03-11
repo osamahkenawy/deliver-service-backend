@@ -562,8 +562,12 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
 
     // Handle COD collection on delivery
     const extraFields = {};
-    if (status === 'delivered' && cod_collected_amount != null && parseFloat(cod_collected_amount) > 0) {
-      extraFields.cod_amount = parseFloat(cod_collected_amount);
+    if (status === 'delivered' && order.payment_method === 'cod') {
+      // Mark COD as collected by driver (1 = collected, 2 = settled with admin)
+      extraFields.cod_collected = 1;
+      if (cod_collected_amount != null && parseFloat(cod_collected_amount) > 0) {
+        extraFields.cod_amount = parseFloat(cod_collected_amount);
+      }
       extraFields.payment_status = 'paid';
     }
 

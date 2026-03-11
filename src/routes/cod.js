@@ -16,12 +16,20 @@ async function ensureCODTable(tenantId) {
       amount      DECIMAL(12,2) NOT NULL DEFAULT 0,
       order_ids   JSON,
       notes       TEXT,
+      status      VARCHAR(20) DEFAULT 'pending',
       settled_by  INT,
       settled_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_tenant (tenant_id),
       INDEX idx_driver (driver_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+  // Ensure status column exists (migration for existing tables)
+  try {
+    const cols = await query("SHOW COLUMNS FROM cod_settlements LIKE 'status'");
+    if (!cols.length) {
+      await execute("ALTER TABLE cod_settlements ADD COLUMN status VARCHAR(20) DEFAULT 'pending' AFTER notes");
+    }
+  } catch (_) { /* ignore */ }
 }
 
 /* ── Ensure cod_collected column exists on orders ─────────── */
@@ -31,6 +39,10 @@ async function ensureCodCollectedColumn() {
     if (!cols.length) {
       await execute("ALTER TABLE orders ADD COLUMN cod_collected TINYINT NOT NULL DEFAULT 0 AFTER cod_amount");
     }
+    // Fix legacy: delivered COD orders that still have cod_collected=0
+    await execute(
+      "UPDATE orders SET cod_collected = 1 WHERE payment_method = 'cod' AND status = 'delivered' AND (cod_collected = 0 OR cod_collected IS NULL)"
+    ).catch(() => {});
   } catch (e) { /* ignore if column already exists */ }
 }
 
@@ -89,8 +101,9 @@ router.get('/summary', async (req, res) => {
          COUNT(o.id) AS total_orders,
          SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) AS delivered,
          COALESCE(SUM(o.cod_amount), 0) AS total_cod,
-         COALESCE(SUM(CASE WHEN o.cod_collected = 1 THEN o.cod_amount ELSE 0 END), 0) AS collected,
-         COALESCE(SUM(CASE WHEN o.cod_collected = 0 OR o.cod_collected IS NULL THEN o.cod_amount ELSE 0 END), 0) AS pending
+         COALESCE(SUM(CASE WHEN o.status = 'delivered' AND o.cod_collected < 2 THEN o.cod_amount ELSE 0 END), 0) AS collected,
+         COALESCE(SUM(CASE WHEN o.status NOT IN ('delivered','failed','returned','cancelled') THEN o.cod_amount ELSE 0 END), 0) AS pending,
+         COALESCE(SUM(CASE WHEN o.cod_collected >= 2 THEN o.cod_amount ELSE 0 END), 0) AS settled
        FROM orders o
        INNER JOIN drivers d ON o.driver_id = d.id
        WHERE o.tenant_id = ? AND o.payment_method = 'cod'
@@ -166,13 +179,12 @@ router.post('/settle', async (req, res) => {
 
     // Record settlement
     await execute(
-      `INSERT INTO cod_settlements (tenant_id, driver_id, amount, order_ids, notes, settled_by)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO cod_settlements (tenant_id, driver_id, amount, order_ids, notes, status, settled_by)
+       VALUES (?, ?, ?, ?, ?, 'completed', ?)`,
       [req.tenantId, driver_id, settledAmount, JSON.stringify(settledIds), notes || null, req.user?.id || null]
     );
 
-    // Mark orders as settled (optional: add cod_settled column or use a flag)
-    // For now we mark cod_collected = 2 to indicate "settled"
+    // Mark orders as settled (cod_collected = 2)
     if (settledIds.length) {
       await execute(
         `UPDATE orders SET cod_collected = 2
@@ -220,8 +232,8 @@ router.post('/:id/settle', async (req, res) => {
 
     // Log settlement record
     await execute(
-      `INSERT INTO cod_settlements (tenant_id, driver_id, amount, order_ids, notes, settled_by)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO cod_settlements (tenant_id, driver_id, amount, order_ids, notes, status, settled_by)
+       VALUES (?, ?, ?, ?, ?, 'completed', ?)`,
       [req.tenantId, order.driver_id || null, order.cod_amount || 0,
        JSON.stringify([parseInt(orderId)]),
        notes ? `${settlement_method || ''}: ${notes}` : (settlement_method || null),
