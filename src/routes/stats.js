@@ -82,12 +82,14 @@ router.get('/', authMiddleware, async (req, res) => {
       "SELECT status, COUNT(*) as count FROM orders WHERE tenant_id = ? GROUP BY status",
       [tenantId]
     );
-    // Top zones
+    // Top zones — show all active zones, LEFT JOIN so zones with 0 orders still appear
     const topZones = await query(
-      `SELECT z.name, COUNT(o.id) as orders FROM orders o
-       JOIN zones z ON o.zone_id = z.id
-       WHERE o.tenant_id = ? AND MONTH(o.created_at) = MONTH(CURDATE())
-       GROUP BY z.id ORDER BY orders DESC LIMIT 5`,
+      `SELECT z.name, z.emirate, z.base_delivery_fee, z.radius,
+              COUNT(o.id) as orders
+       FROM zones z
+       LEFT JOIN orders o ON o.zone_id = z.id AND o.tenant_id = z.tenant_id
+       WHERE z.tenant_id = ? AND z.is_active = 1
+       GROUP BY z.id ORDER BY orders DESC, z.name ASC LIMIT 5`,
       [tenantId]
     );
     // Top drivers this month
