@@ -1,0 +1,2496 @@
+/**
+ * ═══════════════════════════════════════════════════════════════════════
+ *  DRIVER APP — Comprehensive Mobile API
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ *  Mounted at: /api/driver-app
+ *
+ *  Sections:
+ *    A. Auth & Profile
+ *    B. Dashboard
+ *    C. Assigned Orders / Routes
+ *    D. Pickup Flow
+ *    E. Delivery Stops
+ *    F. Barcode Scanning
+ *    G. Proof of Delivery (POD)
+ *    H. COD Handling
+ *    I. Stop Outcome Actions
+ *    J. Route Progress
+ *    K. Live Location Tracking
+ *    L. Notifications & Communication
+ *    M. Delivery History
+ *    N. Driver Wallet / COD Summary
+ *    O. Settings & Device
+ *    P. Shift & Availability
+ *
+ *  Flow: Login → Dashboard → Route Card → Pickup → Scan → Deliver → COD → POD → Complete
+ *  5-Tab Navigation: Dashboard | Routes | Scan | COD | Profile
+ * ═══════════════════════════════════════════════════════════════════════
+ */
+import express from 'express';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
+import bcrypt from 'bcryptjs';
+import { query, execute } from '../lib/database.js';
+import { authMiddleware, generateToken } from '../middleware/auth.js';
+
+const router = express.Router();
+
+/* ── Upload Setup ───────────────────────────────────────────── */
+const UPLOADS_DIR = path.resolve('uploads');
+const ensureDir = (dir) => { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }); };
+ensureDir(path.join(UPLOADS_DIR, 'proofs'));
+ensureDir(path.join(UPLOADS_DIR, 'signatures'));
+ensureDir(path.join(UPLOADS_DIR, 'stop-proofs'));
+ensureDir(path.join(UPLOADS_DIR, 'drivers'));
+
+const ALLOWED_IMAGE = /\.(jpg|jpeg|png|webp)$/i;
+const MB = 1024 * 1024;
+function makeStorage(subfolder) {
+  return multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, path.join(UPLOADS_DIR, subfolder)),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      cb(null, `${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
+    },
+  });
+}
+function makeUpload(subfolder, maxSizeMB = 5) {
+  return multer({
+    storage: makeStorage(subfolder),
+    limits: { fileSize: maxSizeMB * MB },
+    fileFilter: (_req, file, cb) => {
+      if (!ALLOWED_IMAGE.test(file.originalname)) return cb(new Error('Only JPG, PNG, WEBP allowed'));
+      cb(null, true);
+    },
+  });
+}
+const proofUpload     = makeUpload('proofs', 10);
+const signatureUpload = makeUpload('signatures', 5);
+const stopProofUpload = makeUpload('stop-proofs', 10);
+const avatarUpload    = makeUpload('drivers', 5);
+
+/* ── Helper: resolve driver record from JWT user ────────────── */
+async function getDriver(req) {
+  const [driver] = await query(
+    'SELECT * FROM drivers WHERE user_id = ? AND tenant_id = ?',
+    [req.user.id, req.tenantId]
+  );
+  return driver || null;
+}
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  A. AUTHENTICATION & PROFILE                                 ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/login
+ * Driver-only login (username, email, or phone)
+ */
+router.post('/login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ success: false, message: 'Username/email/phone and password are required' });
+    }
+
+    const users = await query(
+      `SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.full_name,
+              u.role, u.is_active, u.avatar_url,
+              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
+              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
+              d.id as driver_id
+       FROM users u
+       LEFT JOIN tenants t ON u.tenant_id = t.id
+       LEFT JOIN drivers d ON d.user_id = u.id
+       WHERE u.role = 'driver'
+         AND (u.username = ? OR u.email = ? OR d.phone = ? OR d.email = ?)`,
+      [username, username, username, username]
+    );
+
+    if (!users.length) return res.status(401).json({ success: false, message: 'Invalid credentials' });
+
+    const user = users[0];
+    if (!user.is_active) return res.status(403).json({ success: false, message: 'Account is inactive' });
+    if (user.tenant_status === 'suspended') return res.status(403).json({ success: false, message: 'Account suspended' });
+
+    const valid = await bcrypt.compare(password, user.password);
+    if (!valid) return res.status(401).json({ success: false, message: 'Invalid credentials' });
+
+    const token = generateToken(user);
+    await execute('UPDATE users SET last_login_at = NOW() WHERE id = ?', [user.id]);
+
+    // Load full driver profile
+    const [driver] = await query(
+      `SELECT d.*, z.name as zone_name FROM drivers d
+       LEFT JOIN zones z ON d.zone_id = z.id
+       WHERE d.user_id = ? AND d.tenant_id = ?`,
+      [user.id, user.tenant_id]
+    );
+
+    // Set driver online
+    if (driver) {
+      await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
+    }
+
+    return res.json({
+      success: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        full_name: user.full_name,
+        role: 'driver',
+        tenant_id: user.tenant_id,
+        avatar_url: user.avatar_url,
+        tenant: {
+          id: user.tenant_id,
+          name: user.tenant_name,
+          slug: user.tenant_slug,
+          logo_url: user.tenant_logo,
+          logo_url_white: user.tenant_logo_white,
+        },
+      },
+      driver: driver ? {
+        id: driver.id,
+        full_name: driver.full_name,
+        phone: driver.phone,
+        email: driver.email,
+        photo_url: driver.photo_url || driver.avatar_url,
+        vehicle_type: driver.vehicle_type,
+        vehicle_plate: driver.vehicle_plate,
+        vehicle_model: driver.vehicle_model,
+        vehicle_color: driver.vehicle_color,
+        status: 'available',
+        rating: driver.rating,
+        zone_id: driver.zone_id,
+        zone_name: driver.zone_name,
+        total_deliveries: driver.total_deliveries,
+        national_id: driver.national_id,
+        license_number: driver.license_number,
+      } : null,
+    });
+  } catch (err) {
+    console.error('[DriverApp] login error:', err);
+    return res.status(500).json({ success: false, message: 'Login failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/forgot-password
+ * Request password reset — sends OTP to driver's phone/email
+ */
+router.post('/forgot-password', async (req, res) => {
+  try {
+    const { identifier } = req.body; // username, email, or phone
+    if (!identifier) return res.status(400).json({ success: false, message: 'Email, phone, or username is required' });
+
+    const users = await query(
+      `SELECT u.id, u.email, u.username, u.full_name, d.phone
+       FROM users u
+       LEFT JOIN drivers d ON d.user_id = u.id
+       WHERE u.role = 'driver'
+         AND (u.username = ? OR u.email = ? OR d.phone = ? OR d.email = ?)`,
+      [identifier, identifier, identifier, identifier]
+    );
+
+    if (!users.length) {
+      // Don't reveal if user exists — always return success
+      return res.json({ success: true, message: 'If the account exists, a reset code has been sent' });
+    }
+
+    const user = users[0];
+    // Generate 6-digit OTP
+    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 min
+
+    await execute(
+      'UPDATE users SET password_reset_token = ?, password_reset_expires = ? WHERE id = ?',
+      [otp, expires, user.id]
+    );
+
+    // In production: send OTP via SMS/email service
+    // For dev: log it
+    console.log(`[DriverApp] Password reset OTP for ${user.username}: ${otp}`);
+
+    return res.json({
+      success: true,
+      message: 'If the account exists, a reset code has been sent',
+      // Remove in production:
+      _dev_otp: process.env.NODE_ENV !== 'production' ? otp : undefined,
+    });
+  } catch (err) {
+    console.error('[DriverApp] forgot-password error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to process request' });
+  }
+});
+
+/**
+ * POST /api/driver-app/reset-password
+ * Reset password using OTP
+ */
+router.post('/reset-password', async (req, res) => {
+  try {
+    const { identifier, otp, new_password } = req.body;
+    if (!identifier || !otp || !new_password) {
+      return res.status(400).json({ success: false, message: 'identifier, otp, and new_password are required' });
+    }
+    if (new_password.length < 6) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    }
+
+    const users = await query(
+      `SELECT u.id, u.password_reset_token, u.password_reset_expires
+       FROM users u
+       LEFT JOIN drivers d ON d.user_id = u.id
+       WHERE u.role = 'driver'
+         AND (u.username = ? OR u.email = ? OR d.phone = ? OR d.email = ?)`,
+      [identifier, identifier, identifier, identifier]
+    );
+
+    if (!users.length) return res.status(400).json({ success: false, message: 'Invalid request' });
+
+    const user = users[0];
+    if (!user.password_reset_token || user.password_reset_token !== otp) {
+      return res.status(400).json({ success: false, message: 'Invalid or expired reset code' });
+    }
+    if (new Date(user.password_reset_expires) < new Date()) {
+      return res.status(400).json({ success: false, message: 'Reset code has expired' });
+    }
+
+    const hash = await bcrypt.hash(new_password, 12);
+    await execute(
+      'UPDATE users SET password = ?, password_reset_token = NULL, password_reset_expires = NULL WHERE id = ?',
+      [hash, user.id]
+    );
+
+    return res.json({ success: true, message: 'Password reset successfully. Please login with your new password.' });
+  } catch (err) {
+    console.error('[DriverApp] reset-password error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to reset password' });
+  }
+});
+
+// ── All routes below require authentication ──────────────────
+router.use(authMiddleware);
+
+/**
+ * GET /api/driver-app/profile
+ * Get driver profile with stats
+ */
+router.get('/profile', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [stats] = await query(
+      `SELECT
+         COUNT(*) as total_orders,
+         SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
+         SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
+         SUM(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 ELSE 0 END) as active,
+         COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END), 0) as total_earned,
+         COALESCE(SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN delivery_fee ELSE 0 END), 0) as earned_today
+       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
+      [driver.id, req.tenantId]
+    );
+
+    const [zone] = driver.zone_id
+      ? await query('SELECT id, name, city FROM zones WHERE id = ?', [driver.zone_id])
+      : [null];
+
+    return res.json({
+      success: true,
+      data: {
+        id: driver.id,
+        user_id: driver.user_id,
+        full_name: driver.full_name,
+        phone: driver.phone,
+        email: driver.email,
+        photo_url: driver.photo_url || driver.avatar_url,
+        vehicle_type: driver.vehicle_type,
+        vehicle_plate: driver.vehicle_plate,
+        vehicle_model: driver.vehicle_model,
+        vehicle_color: driver.vehicle_color,
+        national_id: driver.national_id,
+        license_number: driver.license_number,
+        status: driver.status,
+        is_active: driver.is_active,
+        rating: driver.rating,
+        zone: zone || null,
+        stats,
+        joined_at: driver.joined_at,
+        created_at: driver.created_at,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] profile error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load profile' });
+  }
+});
+
+/**
+ * PUT /api/driver-app/profile
+ * Update driver profile (vehicle info, avatar)
+ */
+router.put('/profile', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { vehicle_type, vehicle_plate, vehicle_model, vehicle_color, phone, email } = req.body;
+
+    const updates = [];
+    const params = [];
+    if (vehicle_type)  { updates.push('vehicle_type = ?');  params.push(vehicle_type); }
+    if (vehicle_plate) { updates.push('vehicle_plate = ?'); params.push(vehicle_plate); }
+    if (vehicle_model) { updates.push('vehicle_model = ?'); params.push(vehicle_model); }
+    if (vehicle_color) { updates.push('vehicle_color = ?'); params.push(vehicle_color); }
+    if (phone)         { updates.push('phone = ?');         params.push(phone); }
+    if (email)         { updates.push('email = ?');         params.push(email); }
+
+    if (updates.length) {
+      params.push(driver.id, req.tenantId);
+      await execute(`UPDATE drivers SET ${updates.join(', ')} WHERE id = ? AND tenant_id = ?`, params);
+    }
+
+    return res.json({ success: true, message: 'Profile updated' });
+  } catch (err) {
+    console.error('[DriverApp] update profile error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update profile' });
+  }
+});
+
+/**
+ * POST /api/driver-app/profile/avatar
+ * Upload/update driver avatar photo
+ */
+router.post('/profile/avatar', avatarUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const url = `/uploads/drivers/${req.file.filename}`;
+    await execute('UPDATE drivers SET photo_url = ?, avatar_url = ? WHERE id = ? AND tenant_id = ?',
+      [url, url, driver.id, req.tenantId]);
+
+    return res.json({ success: true, url, message: 'Avatar updated' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Avatar upload failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/change-password
+ */
+router.post('/change-password', async (req, res) => {
+  try {
+    const { current_password, new_password } = req.body;
+    if (!current_password || !new_password) {
+      return res.status(400).json({ success: false, message: 'current_password and new_password required' });
+    }
+    if (new_password.length < 6) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    }
+
+    const [user] = await query('SELECT password FROM users WHERE id = ?', [req.user.id]);
+    const valid = await bcrypt.compare(current_password, user.password);
+    if (!valid) return res.status(401).json({ success: false, message: 'Current password is incorrect' });
+
+    const hashed = await bcrypt.hash(new_password, 10);
+    await execute('UPDATE users SET password = ? WHERE id = ?', [hashed, req.user.id]);
+
+    return res.json({ success: true, message: 'Password changed successfully' });
+  } catch (err) {
+    console.error('[DriverApp] change-password error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to change password' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  B. DASHBOARD                                                ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/dashboard
+ * Full dashboard data for the driver's home screen
+ */
+router.get('/dashboard', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    // Today's stats
+    const [today] = await query(
+      `SELECT
+         COUNT(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 END) as active_orders,
+         COUNT(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN 1 END) as delivered_today,
+         COUNT(CASE WHEN status = 'failed' AND DATE(failed_at) = CURDATE() THEN 1 END) as failed_today,
+         COUNT(CASE WHEN status = 'returned' AND DATE(returned_at) = CURDATE() THEN 1 END) as returned_today,
+         COUNT(CASE WHEN DATE(created_at) = CURDATE() AND status NOT IN ('cancelled') THEN 1 END) as assigned_today,
+         COALESCE(SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN delivery_fee ELSE 0 END), 0) as earned_today,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN cod_amount ELSE 0 END), 0) as cod_collected_today,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as cod_pending
+       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
+      [driver.id, req.tenantId]
+    );
+
+    // Pending pickup count
+    const [pickups] = await query(
+      `SELECT COUNT(*) as pending_pickups
+       FROM orders WHERE tenant_id = ? AND pickup_driver_id = ?
+         AND pickup_status IN ('pending_pickup','pickup_scheduled')
+         AND status NOT IN ('cancelled','delivered','returned')`,
+      [req.tenantId, driver.id]
+    );
+
+    // Next pending stop (for "Navigate to next" button)
+    const nextStops = await query(
+      `SELECT os.id, os.address, os.contact_name, os.lat, os.lng, os.cod_amount,
+              o.order_number, o.tracking_token
+       FROM order_stops os
+       JOIN orders o ON o.id = os.order_id
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND os.status = 'pending'
+         AND o.status IN ('picked_up','in_transit')
+       ORDER BY os.sequence_number ASC
+       LIMIT 3`,
+      [driver.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        driver: {
+          id: driver.id,
+          full_name: driver.full_name,
+          status: driver.status,
+          rating: driver.rating,
+          photo_url: driver.photo_url || driver.avatar_url,
+          vehicle_type: driver.vehicle_type,
+        },
+        today: {
+          ...today,
+          pending_pickups: pickups.pending_pickups,
+          stops_remaining: nextStops.length,
+        },
+        next_stops: nextStops,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] dashboard error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load dashboard' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  C. ASSIGNED ORDERS / ROUTES                                 ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/orders/:id/accept
+ * Accept an assigned order
+ */
+router.post('/orders/:id/accept', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      'SELECT * FROM orders WHERE id = ? AND driver_id = ? AND tenant_id = ?',
+      [req.params.id, driver.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found or not assigned to you' });
+    if (order.status !== 'assigned') {
+      return res.status(400).json({ success: false, message: `Cannot accept order in '${order.status}' status` });
+    }
+
+    await execute(
+      `UPDATE orders SET accepted_at = NOW() WHERE id = ?`,
+      [order.id]
+    );
+    // Log status
+    await execute(
+      `INSERT INTO order_status_logs (order_id, tenant_id, status, changed_by, notes)
+       VALUES (?, ?, 'assigned', ?, 'Driver accepted order')`,
+      [order.id, req.tenantId, req.user.id]
+    );
+
+    return res.json({ success: true, message: 'Order accepted', order_id: order.id });
+  } catch (err) {
+    console.error('[DriverApp] accept order error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to accept order' });
+  }
+});
+
+/**
+ * POST /api/driver-app/orders/:id/reject
+ * Reject an assigned order — returns it to dispatch pool
+ */
+router.post('/orders/:id/reject', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { reason } = req.body;
+    if (!reason) return res.status(400).json({ success: false, message: 'Rejection reason is required' });
+
+    const [order] = await query(
+      'SELECT * FROM orders WHERE id = ? AND driver_id = ? AND tenant_id = ?',
+      [req.params.id, driver.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found or not assigned to you' });
+    if (order.status !== 'assigned') {
+      return res.status(400).json({ success: false, message: `Cannot reject order in '${order.status}' status` });
+    }
+
+    // Un-assign driver, set back to pending
+    await execute(
+      `UPDATE orders SET driver_id = NULL, status = 'pending', dispatch_status = 'pending' WHERE id = ?`,
+      [order.id]
+    );
+    // Log rejection
+    await execute(
+      `INSERT INTO order_status_logs (order_id, tenant_id, status, changed_by, notes)
+       VALUES (?, ?, 'pending', ?, ?)`,
+      [order.id, req.tenantId, req.user.id, `Driver rejected: ${reason}`]
+    );
+
+    return res.json({ success: true, message: 'Order rejected and returned to dispatch pool', order_id: order.id });
+  } catch (err) {
+    console.error('[DriverApp] reject order error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to reject order' });
+  }
+});
+
+/**
+ * GET /api/driver-app/orders
+ * All orders assigned to this driver (filterable by status)
+ */
+router.get('/orders', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { status, date, page = 1, limit = 50 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let where = 'o.driver_id = ? AND o.tenant_id = ?';
+    const params = [driver.id, req.tenantId];
+
+    if (status) {
+      if (status === 'active') {
+        where += " AND o.status IN ('assigned','picked_up','in_transit')";
+      } else if (status === 'completed') {
+        where += " AND o.status IN ('delivered','returned')";
+      } else {
+        where += ' AND o.status = ?';
+        params.push(status);
+      }
+    }
+    if (date) {
+      where += ' AND DATE(o.created_at) = ?';
+      params.push(date);
+    }
+
+    const orders = await query(
+      `SELECT o.id, o.order_number, o.tracking_token, o.status,
+              o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
+              o.recipient_name, o.recipient_phone, o.recipient_address,
+              o.recipient_area, o.recipient_emirate, o.recipient_lat, o.recipient_lng,
+              o.pickup_status, o.pickup_scheduled_at, o.pickup_confirmed_at,
+              o.order_type, o.category, o.payment_method, o.cod_amount, o.delivery_fee,
+              o.weight_kg, o.description, o.special_instructions,
+              o.is_multi_stop, o.total_stops, o.completed_stops, o.total_packages,
+              o.signature_url, o.proof_of_delivery_url,
+              o.created_at, o.picked_up_at, o.delivered_at, o.failed_at,
+              c.full_name AS client_name, c.phone AS client_phone,
+              z.name AS zone_name
+       FROM orders o
+       LEFT JOIN clients c ON o.client_id = c.id
+       LEFT JOIN zones z ON o.zone_id = z.id
+       WHERE ${where}
+       ORDER BY
+         CASE o.status
+           WHEN 'in_transit' THEN 1
+           WHEN 'picked_up' THEN 2
+           WHEN 'assigned' THEN 3
+           ELSE 4
+         END,
+         o.created_at DESC
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), offset]
+    );
+
+    const [{ total }] = await query(
+      `SELECT COUNT(*) as total FROM orders o WHERE ${where}`, params
+    );
+
+    return res.json({ success: true, data: orders, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+  } catch (err) {
+    console.error('[DriverApp] orders error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load orders' });
+  }
+});
+
+/**
+ * GET /api/driver-app/orders/:id
+ * Full order detail with packages, stops, status logs
+ */
+router.get('/orders/:id', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      `SELECT o.*, c.full_name AS client_name, c.phone AS client_phone,
+              z.name AS zone_name
+       FROM orders o
+       LEFT JOIN clients c ON o.client_id = c.id
+       LEFT JOIN zones z ON o.zone_id = z.id
+       WHERE o.id = ? AND o.tenant_id = ? AND (o.driver_id = ? OR o.pickup_driver_id = ?)`,
+      [req.params.id, req.tenantId, driver.id, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Packages
+    const packages = await query(
+      'SELECT id, barcode, tracking_number, sequence, recipient_name, recipient_phone, address, area, emirate, status, cod_amount, cod_collected, payment_method, weight_kg, category, description FROM packages WHERE order_id = ? AND tenant_id = ?',
+      [order.id, req.tenantId]
+    );
+
+    // Stops (multi-stop)
+    const stops = await query(
+      'SELECT * FROM order_stops WHERE order_id = ? AND tenant_id = ? ORDER BY sequence_number ASC',
+      [order.id, req.tenantId]
+    );
+
+    // Status logs
+    const statusLogs = await query(
+      'SELECT * FROM order_status_logs WHERE order_id = ? ORDER BY created_at ASC',
+      [order.id]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        ...order,
+        packages,
+        stops,
+        status_logs: statusLogs,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] order detail error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load order' });
+  }
+});
+
+/**
+ * GET /api/driver-app/route
+ * Today's delivery route — all pending stops across all active orders, sorted by sequence
+ */
+router.get('/route', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    // Pending pickups
+    const pickups = await query(
+      `SELECT o.id as order_id, o.order_number, o.tracking_token,
+              o.sender_name as contact_name, o.sender_phone as contact_phone,
+              o.sender_address as address, o.sender_lat as lat, o.sender_lng as lng,
+              o.pickup_status, o.pickup_scheduled_at,
+              o.total_packages, o.cod_amount, o.payment_method,
+              'pickup' as stop_type
+       FROM orders o
+       WHERE o.tenant_id = ? AND o.pickup_driver_id = ?
+         AND o.pickup_status IN ('pending_pickup','pickup_scheduled')
+         AND o.status NOT IN ('cancelled','delivered','returned')
+       ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
+      [req.tenantId, driver.id]
+    );
+
+    // Delivery stops (from order_stops for multi-stop, or from order itself for single-stop)
+    const multiStops = await query(
+      `SELECT os.id as stop_id, os.order_id, o.order_number, o.tracking_token,
+              os.contact_name, os.contact_phone, os.address, os.area, os.emirate,
+              os.lat, os.lng, os.cod_amount, os.sequence_number, os.status as stop_status,
+              os.special_instructions, o.payment_method,
+              'delivery' as stop_type
+       FROM order_stops os
+       JOIN orders o ON o.id = os.order_id
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND os.status = 'pending'
+         AND o.status IN ('picked_up','in_transit')
+       ORDER BY os.sequence_number ASC`,
+      [driver.id, req.tenantId]
+    );
+
+    // Single-stop orders without order_stops entries
+    const singleStops = await query(
+      `SELECT o.id as order_id, o.order_number, o.tracking_token,
+              o.recipient_name as contact_name, o.recipient_phone as contact_phone,
+              o.recipient_address as address, o.recipient_area as area, o.recipient_emirate as emirate,
+              o.recipient_lat as lat, o.recipient_lng as lng,
+              o.cod_amount, o.payment_method, o.special_instructions,
+              1 as sequence_number, 'pending' as stop_status,
+              'delivery' as stop_type
+       FROM orders o
+       LEFT JOIN order_stops os ON os.order_id = o.id
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND o.status IN ('picked_up','in_transit')
+         AND o.is_multi_stop = 0
+         AND os.id IS NULL
+       ORDER BY o.created_at ASC`,
+      [driver.id, req.tenantId]
+    );
+
+    // Summary
+    const [summary] = await query(
+      `SELECT
+         COUNT(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 END) as total_active_orders,
+         SUM(CASE WHEN status IN ('picked_up','in_transit') THEN total_stops - completed_stops ELSE 0 END) as remaining_stops,
+         SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN 1 ELSE 0 END) as completed_today,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as pending_cod
+       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
+      [driver.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        summary,
+        pickups,
+        delivery_stops: [...multiStops, ...singleStops],
+        total_stops: pickups.length + multiStops.length + singleStops.length,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] route error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load route' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  D. PICKUP FLOW                                              ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/pickups
+ * List my pending pickups
+ */
+router.get('/pickups', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const rows = await query(
+      `SELECT o.id, o.order_number, o.tracking_token, o.status,
+              o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
+              o.recipient_name, o.recipient_address, o.recipient_area, o.recipient_emirate,
+              o.pickup_status, o.pickup_scheduled_at, o.pickup_scheduled_end,
+              o.pickup_notes, o.pickup_confirmed_at,
+              o.order_type, o.category, o.payment_method, o.cod_amount,
+              o.weight_kg, o.description, o.special_instructions,
+              o.total_packages,
+              c.full_name AS client_name, c.phone AS client_phone,
+              z.name AS zone_name
+       FROM orders o
+       LEFT JOIN clients c ON o.client_id = c.id
+       LEFT JOIN zones z ON o.zone_id = z.id
+       WHERE o.tenant_id = ?
+         AND o.pickup_driver_id = ?
+         AND o.pickup_status IN ('pending_pickup', 'pickup_scheduled')
+         AND o.status NOT IN ('cancelled', 'delivered', 'returned')
+       ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
+      [req.tenantId, driver.id]
+    );
+
+    return res.json({ success: true, data: rows });
+  } catch (err) {
+    console.error('[DriverApp] pickups error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load pickups' });
+  }
+});
+
+/**
+ * POST /api/driver-app/pickups/:orderId/en-route
+ * Driver is heading to pickup location
+ */
+router.post('/pickups/:orderId/en-route', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { lat, lng } = req.body;
+    const [order] = await query(
+      'SELECT id, pickup_status, status FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found or not assigned to you' });
+
+    await execute(
+      "UPDATE orders SET pickup_status = 'pickup_scheduled' WHERE id = ? AND tenant_id = ?",
+      [order.id, req.tenantId]
+    );
+
+    // Log status
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, order.status, req.user.id, 'Driver en route to pickup', lat || null, lng || null]
+    );
+
+    return res.json({ success: true, message: 'En route to pickup' });
+  } catch (err) {
+    console.error('[DriverApp] en-route error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update status' });
+  }
+});
+
+/**
+ * POST /api/driver-app/pickups/:orderId/arrived
+ * Driver arrived at pickup location
+ */
+router.post('/pickups/:orderId/arrived', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { lat, lng } = req.body;
+    const [order] = await query(
+      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Update pickup_request
+    const [existingReq] = await query(
+      `SELECT id FROM pickup_requests WHERE order_id = ? AND tenant_id = ? AND status NOT IN ('picked_up','failed','cancelled') ORDER BY id DESC LIMIT 1`,
+      [order.id, req.tenantId]
+    );
+    if (existingReq) {
+      await execute(
+        "UPDATE pickup_requests SET status = 'arrived', arrived_at = NOW(), lat = ?, lng = ? WHERE id = ?",
+        [lat || null, lng || null, existingReq.id]
+      );
+    }
+
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, 'assigned', req.user.id, 'Driver arrived at pickup location', lat || null, lng || null]
+    );
+
+    return res.json({ success: true, message: 'Arrived at pickup location' });
+  } catch (err) {
+    console.error('[DriverApp] pickup arrived error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update status' });
+  }
+});
+
+/**
+ * POST /api/driver-app/pickups/:orderId/confirm
+ * Confirm pickup — packages collected
+ * Body: { barcode_scanned, notes, lat, lng, scanned_packages: [barcode1, barcode2] }
+ */
+router.post('/pickups/:orderId/confirm', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { barcode_scanned, notes, lat, lng, scanned_packages } = req.body;
+    const [order] = await query(
+      'SELECT id, pickup_status, status, tracking_token FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    if (order.pickup_status === 'picked_up') {
+      return res.status(400).json({ success: false, message: 'Already picked up' });
+    }
+
+    const now = new Date();
+
+    // Mark order as picked up
+    await execute(
+      `UPDATE orders SET
+         pickup_status = 'picked_up', pickup_confirmed_at = ?,
+         pickup_notes = COALESCE(?, pickup_notes),
+         status = CASE WHEN status IN ('pending','confirmed','assigned') THEN 'picked_up' ELSE status END,
+         picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned') THEN ? ELSE picked_up_at END
+       WHERE id = ? AND tenant_id = ?`,
+      [now, notes || null, now, order.id, req.tenantId]
+    );
+
+    // Update packages status if scanned
+    if (Array.isArray(scanned_packages) && scanned_packages.length) {
+      for (const barcode of scanned_packages) {
+        await execute(
+          "UPDATE packages SET status = 'picked_up', picked_up_at = ? WHERE barcode = ? AND order_id = ? AND tenant_id = ?",
+          [now, barcode, order.id, req.tenantId]
+        );
+      }
+    }
+
+    // Log
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, 'picked_up', req.user.id, `Pickup confirmed by driver. ${notes || ''}`.trim(), lat || null, lng || null]
+    );
+
+    // Update pickup_request
+    const [existingReq] = await query(
+      `SELECT id FROM pickup_requests WHERE order_id = ? AND tenant_id = ? AND status NOT IN ('picked_up','failed','cancelled') ORDER BY id DESC LIMIT 1`,
+      [order.id, req.tenantId]
+    );
+    if (existingReq) {
+      await execute(
+        "UPDATE pickup_requests SET status = 'picked_up', picked_up_at = ?, barcode_scanned = ?, lat = ?, lng = ? WHERE id = ?",
+        [now, barcode_scanned || null, lat || null, lng || null, existingReq.id]
+      );
+    }
+
+    return res.json({ success: true, message: 'Pickup confirmed successfully' });
+  } catch (err) {
+    console.error('[DriverApp] pickup confirm error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to confirm pickup' });
+  }
+});
+
+/**
+ * POST /api/driver-app/pickups/:orderId/fail
+ * Report pickup failure
+ */
+router.post('/pickups/:orderId/fail', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { reason, lat, lng } = req.body;
+    if (!reason) return res.status(400).json({ success: false, message: 'reason is required' });
+
+    const [order] = await query(
+      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    await execute(
+      "UPDATE orders SET pickup_status = 'pickup_failed', pickup_notes = ? WHERE id = ? AND tenant_id = ?",
+      [reason, order.id, req.tenantId]
+    );
+
+    // Log
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, 'assigned', req.user.id, `Pickup failed: ${reason}`, lat || null, lng || null]
+    );
+
+    // Update pickup_request
+    const [existingReq] = await query(
+      `SELECT id FROM pickup_requests WHERE order_id = ? AND tenant_id = ? AND status NOT IN ('picked_up','failed','cancelled') ORDER BY id DESC LIMIT 1`,
+      [order.id, req.tenantId]
+    );
+    if (existingReq) {
+      await execute(
+        "UPDATE pickup_requests SET status = 'failed', failed_at = NOW(), failure_reason = ?, lat = ?, lng = ? WHERE id = ?",
+        [reason, lat || null, lng || null, existingReq.id]
+      );
+    }
+
+    return res.json({ success: true, message: 'Pickup failure reported' });
+  } catch (err) {
+    console.error('[DriverApp] pickup fail error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to report pickup failure' });
+  }
+});
+
+/**
+ * POST /api/driver-app/orders/:orderId/start-delivery
+ * Transition order from picked_up → in_transit (out for delivery)
+ */
+router.post('/orders/:orderId/start-delivery', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { lat, lng } = req.body;
+    const [order] = await query(
+      "SELECT id, status FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    if (!['assigned', 'picked_up'].includes(order.status)) {
+      return res.status(400).json({ success: false, message: `Cannot start delivery from status '${order.status}'` });
+    }
+
+    await execute(
+      "UPDATE orders SET status = 'in_transit', in_transit_at = NOW() WHERE id = ? AND tenant_id = ?",
+      [order.id, req.tenantId]
+    );
+    await execute(
+      "UPDATE drivers SET status = 'busy' WHERE id = ?", [driver.id]
+    );
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, 'in_transit', req.user.id, 'Out for delivery', lat || null, lng || null]
+    );
+
+    return res.json({ success: true, message: 'Delivery started — out for delivery' });
+  } catch (err) {
+    console.error('[DriverApp] start-delivery error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to start delivery' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  E. DELIVERY STOPS                                           ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/orders/:orderId/stops
+ * List stops for a specific order
+ */
+router.get('/orders/:orderId/stops', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      'SELECT id, order_number, status, total_stops, completed_stops FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const stops = await query(
+      'SELECT * FROM order_stops WHERE order_id = ? AND tenant_id = ? ORDER BY sequence_number ASC',
+      [order.id, req.tenantId]
+    );
+
+    return res.json({ success: true, data: { order, stops } });
+  } catch (err) {
+    console.error('[DriverApp] stops error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load stops' });
+  }
+});
+
+/**
+ * POST /api/driver-app/stops/:stopId/arrived
+ * Mark arrival at a delivery stop
+ */
+router.post('/stops/:stopId/arrived', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { lat, lng } = req.body;
+
+    const [stop] = await query(
+      `SELECT os.*, o.driver_id, o.tenant_id FROM order_stops os
+       JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
+      [req.params.stopId, req.tenantId, driver.id]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    await execute(
+      "UPDATE order_stops SET status = 'arrived', arrived_at = NOW() WHERE id = ?",
+      [stop.id]
+    );
+
+    return res.json({ success: true, message: 'Arrived at stop' });
+  } catch (err) {
+    console.error('[DriverApp] stop arrived error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update stop' });
+  }
+});
+
+/**
+ * POST /api/driver-app/stops/:stopId/complete
+ * Complete a delivery stop (delivered)
+ * Body: { cod_collected, signature_url, proof_photo_url, notes, lat, lng }
+ */
+router.post('/stops/:stopId/complete', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { cod_collected, signature_url, proof_photo_url, notes, lat, lng } = req.body;
+
+    const [stop] = await query(
+      `SELECT os.*, o.driver_id, o.tenant_id, o.id as order_id, o.total_stops, o.completed_stops,
+              o.order_number, o.is_multi_stop
+       FROM order_stops os
+       JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
+      [req.params.stopId, req.tenantId, driver.id]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    const now = new Date();
+    await execute(
+      `UPDATE order_stops SET
+         status = 'completed', completed_at = ?,
+         cod_collected = ?, signature_url = COALESCE(?, signature_url),
+         proof_photo_url = COALESCE(?, proof_photo_url), notes = COALESCE(?, notes)
+       WHERE id = ?`,
+      [now, cod_collected ? 1 : 0, signature_url || null, proof_photo_url || null, notes || null, stop.id]
+    );
+
+    // Update order completed_stops count
+    const newCompleted = (stop.completed_stops || 0) + 1;
+    const allDone = newCompleted >= (stop.total_stops || 1);
+
+    await execute(
+      'UPDATE orders SET completed_stops = ? WHERE id = ?',
+      [newCompleted, stop.order_id]
+    );
+
+    // If all stops completed → mark order as delivered
+    if (allDone) {
+      await execute(
+        `UPDATE orders SET status = 'delivered', delivered_at = ? WHERE id = ? AND status != 'delivered'`,
+        [now, stop.order_id]
+      );
+      await execute(
+        'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+        [stop.order_id, 'delivered', req.user.id, 'All stops completed', lat || null, lng || null]
+      );
+      // Release driver
+      const [activeCount] = await query(
+        "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+        [driver.id, stop.order_id]
+      );
+      if (activeCount.cnt === 0) {
+        await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: allDone ? 'All stops completed — order delivered!' : 'Stop completed',
+      all_done: allDone,
+      completed_stops: newCompleted,
+      total_stops: stop.total_stops,
+    });
+  } catch (err) {
+    console.error('[DriverApp] stop complete error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to complete stop' });
+  }
+});
+
+/**
+ * POST /api/driver-app/stops/:stopId/fail
+ * Mark a stop as failed
+ * Body: { reason, lat, lng }
+ */
+router.post('/stops/:stopId/fail', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { reason, lat, lng } = req.body;
+    if (!reason) return res.status(400).json({ success: false, message: 'reason is required' });
+
+    const [stop] = await query(
+      `SELECT os.*, o.driver_id, o.tenant_id, o.id as order_id
+       FROM order_stops os
+       JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
+      [req.params.stopId, req.tenantId, driver.id]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    await execute(
+      "UPDATE order_stops SET status = 'failed', failed_at = NOW(), failure_reason = ? WHERE id = ?",
+      [reason, stop.id]
+    );
+
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [stop.order_id, 'failed', req.user.id, `Stop #${stop.sequence_number} failed: ${reason}`, lat || null, lng || null]
+    );
+
+    return res.json({ success: true, message: 'Stop marked as failed' });
+  } catch (err) {
+    console.error('[DriverApp] stop fail error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update stop' });
+  }
+});
+
+/**
+ * POST /api/driver-app/stops/:stopId/skip
+ * Skip a stop (to revisit later)
+ */
+router.post('/stops/:stopId/skip', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { reason } = req.body;
+
+    const [stop] = await query(
+      `SELECT os.*, o.driver_id FROM order_stops os
+       JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
+      [req.params.stopId, req.tenantId, driver.id]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    await execute(
+      "UPDATE order_stops SET status = 'skipped', notes = COALESCE(?, notes) WHERE id = ?",
+      [reason || 'Skipped by driver', stop.id]
+    );
+
+    return res.json({ success: true, message: 'Stop skipped' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to skip stop' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  F. BARCODE SCANNING                                         ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/scan
+ * Scan a barcode — returns package info & validates ownership
+ * Body: { barcode }
+ */
+router.post('/scan', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { barcode } = req.body;
+    if (!barcode) return res.status(400).json({ success: false, message: 'barcode is required' });
+
+    // Try packages table first
+    const [pkg] = await query(
+      `SELECT p.*, o.order_number, o.status as order_status, o.driver_id, o.pickup_driver_id,
+              o.tracking_token, o.payment_method, o.recipient_name as order_recipient,
+              o.recipient_phone as order_phone, o.recipient_address as order_address
+       FROM packages p
+       JOIN orders o ON o.id = p.order_id
+       WHERE p.barcode = ? AND p.tenant_id = ?`,
+      [barcode, req.tenantId]
+    );
+
+    if (!pkg) {
+      // Try order barcode / tracking token
+      const [order] = await query(
+        `SELECT id, order_number, tracking_token, status, driver_id, pickup_driver_id,
+                recipient_name, recipient_phone, recipient_address, cod_amount, payment_method
+         FROM orders
+         WHERE (barcode = ? OR tracking_token = ? OR order_number = ?) AND tenant_id = ?`,
+        [barcode, barcode, barcode, req.tenantId]
+      );
+      if (!order) {
+        return res.status(404).json({ success: false, message: 'Barcode not found', barcode });
+      }
+      // Validate driver assignment
+      const isAssigned = order.driver_id === driver.id || order.pickup_driver_id === driver.id;
+      return res.json({
+        success: true,
+        type: 'order',
+        is_assigned: isAssigned,
+        data: order,
+      });
+    }
+
+    // Validate driver assignment
+    const isAssigned = pkg.driver_id === driver.id || pkg.pickup_driver_id === driver.id;
+
+    return res.json({
+      success: true,
+      type: 'package',
+      is_assigned: isAssigned,
+      data: {
+        package_id: pkg.id,
+        barcode: pkg.barcode,
+        tracking_number: pkg.tracking_number,
+        sequence: pkg.sequence,
+        order_id: pkg.order_id,
+        order_number: pkg.order_number,
+        order_status: pkg.order_status,
+        recipient_name: pkg.recipient_name || pkg.order_recipient,
+        recipient_phone: pkg.recipient_phone || pkg.order_phone,
+        address: pkg.address || pkg.order_address,
+        status: pkg.status,
+        cod_amount: pkg.cod_amount,
+        payment_method: pkg.payment_method,
+        weight_kg: pkg.weight_kg,
+        category: pkg.category,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] scan error:', err);
+    return res.status(500).json({ success: false, message: 'Scan failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/scan/batch
+ * Scan multiple barcodes at once (during pickup)
+ * Body: { barcodes: [barcode1, barcode2, ...] }
+ */
+router.post('/scan/batch', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { barcodes } = req.body;
+    if (!Array.isArray(barcodes) || !barcodes.length) {
+      return res.status(400).json({ success: false, message: 'barcodes array is required' });
+    }
+
+    const results = [];
+    for (const barcode of barcodes) {
+      const [pkg] = await query(
+        `SELECT p.id, p.barcode, p.order_id, p.status, p.recipient_name,
+                o.order_number, o.driver_id, o.pickup_driver_id
+         FROM packages p
+         JOIN orders o ON o.id = p.order_id
+         WHERE p.barcode = ? AND p.tenant_id = ?`,
+        [barcode, req.tenantId]
+      );
+
+      if (pkg) {
+        const isAssigned = pkg.driver_id === driver.id || pkg.pickup_driver_id === driver.id;
+        results.push({ barcode, found: true, is_assigned: isAssigned, package_id: pkg.id, order_number: pkg.order_number, status: pkg.status });
+      } else {
+        results.push({ barcode, found: false, is_assigned: false });
+      }
+    }
+
+    const found = results.filter(r => r.found).length;
+    const assigned = results.filter(r => r.is_assigned).length;
+
+    return res.json({
+      success: true,
+      data: results,
+      summary: { total: barcodes.length, found, not_found: barcodes.length - found, assigned, unassigned: found - assigned },
+    });
+  } catch (err) {
+    console.error('[DriverApp] batch scan error:', err);
+    return res.status(500).json({ success: false, message: 'Batch scan failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/scan/verify-delivery
+ * Scan barcode at delivery point to verify correct package
+ * Body: { barcode, stop_id? }
+ */
+router.post('/scan/verify-delivery', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { barcode, stop_id } = req.body;
+    if (!barcode) return res.status(400).json({ success: false, message: 'barcode is required' });
+
+    const [pkg] = await query(
+      `SELECT p.*, o.driver_id, o.order_number, o.status as order_status, o.recipient_name as order_recipient
+       FROM packages p
+       JOIN orders o ON o.id = p.order_id
+       WHERE p.barcode = ? AND p.tenant_id = ?`,
+      [barcode, req.tenantId]
+    );
+    if (!pkg) return res.status(404).json({ success: false, message: 'Package not found', barcode });
+
+    const isCorrectDriver = pkg.driver_id === driver.id;
+    let isCorrectStop = true;
+
+    // If stop_id provided, verify the package belongs to this stop
+    if (stop_id) {
+      const [stop] = await query(
+        `SELECT os.order_id, os.contact_name FROM order_stops os WHERE os.id = ?`,
+        [stop_id]
+      );
+      if (stop && stop.order_id !== pkg.order_id) {
+        isCorrectStop = false;
+      }
+    }
+
+    return res.json({
+      success: true,
+      verified: isCorrectDriver && isCorrectStop,
+      is_correct_driver: isCorrectDriver,
+      is_correct_stop: isCorrectStop,
+      package: {
+        id: pkg.id,
+        barcode: pkg.barcode,
+        order_number: pkg.order_number,
+        recipient_name: pkg.recipient_name || pkg.order_recipient,
+        status: pkg.status,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] verify-delivery error:', err);
+    return res.status(500).json({ success: false, message: 'Verification failed' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  G. PROOF OF DELIVERY (POD)                                  ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/orders/:orderId/proof-photo
+ * Upload proof of delivery photo
+ */
+router.post('/orders/:orderId/proof-photo', proofUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      'SELECT id FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const url = `/uploads/proofs/${req.file.filename}`;
+    await execute('UPDATE orders SET proof_of_delivery_url = ? WHERE id = ?', [url, order.id]);
+
+    return res.json({ success: true, url, message: 'Proof photo uploaded' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Photo upload failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/orders/:orderId/signature
+ * Upload recipient signature
+ */
+router.post('/orders/:orderId/signature', signatureUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      'SELECT id FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const url = `/uploads/signatures/${req.file.filename}`;
+    await execute('UPDATE orders SET signature_url = ? WHERE id = ?', [url, order.id]);
+
+    return res.json({ success: true, url, message: 'Signature uploaded' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Signature upload failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/stops/:stopId/proof-photo
+ * Upload proof photo for a specific stop
+ */
+router.post('/stops/:stopId/proof-photo', stopProofUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [stop] = await query(
+      `SELECT os.id FROM order_stops os JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
+      [req.params.stopId, req.tenantId, driver.id]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    const url = `/uploads/stop-proofs/${req.file.filename}`;
+    await execute('UPDATE order_stops SET proof_photo_url = ? WHERE id = ?', [url, stop.id]);
+
+    return res.json({ success: true, url, message: 'Stop proof photo uploaded' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Photo upload failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/stops/:stopId/signature
+ * Upload signature for a specific stop
+ */
+router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [stop] = await query(
+      `SELECT os.id FROM order_stops os JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
+      [req.params.stopId, req.tenantId, driver.id]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    const url = `/uploads/signatures/${req.file.filename}`;
+    await execute('UPDATE order_stops SET signature_url = ? WHERE id = ?', [url, stop.id]);
+
+    return res.json({ success: true, url, message: 'Stop signature uploaded' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Signature upload failed' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  H. COD HANDLING                                             ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/cod/pending
+ * List all pending COD orders for this driver
+ */
+router.get('/cod/pending', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const rows = await query(
+      `SELECT o.id, o.order_number, o.tracking_token, o.status,
+              o.recipient_name, o.recipient_phone, o.recipient_address,
+              o.cod_amount, o.cod_collected, o.payment_method,
+              o.delivered_at, o.created_at
+       FROM orders o
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND o.payment_method = 'cod'
+         AND o.status IN ('in_transit','picked_up','assigned','delivered')
+         AND (o.cod_collected = 0 OR o.cod_collected IS NULL OR o.cod_collected < 2)
+       ORDER BY o.created_at DESC`,
+      [driver.id, req.tenantId]
+    );
+
+    const totalPending = rows.reduce((sum, r) => sum + parseFloat(r.cod_amount || 0), 0);
+
+    return res.json({ success: true, data: rows, total_pending: totalPending });
+  } catch (err) {
+    console.error('[DriverApp] cod pending error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load COD orders' });
+  }
+});
+
+/**
+ * POST /api/driver-app/cod/:orderId/collect
+ * Mark COD as collected from recipient
+ * Body: { amount_collected, payment_method_detail: 'cash'|'card' }
+ */
+router.post('/cod/:orderId/collect', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { amount_collected, payment_method_detail, notes } = req.body;
+    const [order] = await query(
+      `SELECT id, cod_amount, cod_collected, payment_method
+       FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ? AND payment_method = 'cod'`,
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'COD order not found' });
+
+    const amount = amount_collected || order.cod_amount;
+
+    // cod_collected: 0=not collected, 1=collected by driver, 2=settled with admin
+    await execute(
+      'UPDATE orders SET cod_collected = 1, cod_collected_at = NOW() WHERE id = ? AND tenant_id = ?',
+      [order.id, req.tenantId]
+    );
+
+    // Log
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
+      [order.id, 'in_transit', req.user.id, `COD ${amount} AED collected via ${payment_method_detail || 'cash'}. ${notes || ''}`.trim()]
+    );
+
+    return res.json({ success: true, message: `COD ${amount} AED collected`, amount });
+  } catch (err) {
+    console.error('[DriverApp] cod collect error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to collect COD' });
+  }
+});
+
+/**
+ * GET /api/driver-app/cod/summary
+ * Daily COD summary for the driver
+ */
+router.get('/cod/summary', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { date } = req.query;
+    const targetDate = date || new Date().toISOString().split('T')[0];
+
+    const [summary] = await query(
+      `SELECT
+         COUNT(*) as total_cod_orders,
+         COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as collected,
+         COALESCE(SUM(CASE WHEN status IN ('in_transit','picked_up','assigned') THEN cod_amount ELSE 0 END), 0) as pending,
+         COALESCE(SUM(CASE WHEN cod_collected >= 2 THEN cod_amount ELSE 0 END), 0) as settled,
+         COALESCE(SUM(cod_amount), 0) as total_cod_amount
+       FROM orders
+       WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
+         AND DATE(created_at) = ?`,
+      [driver.id, req.tenantId, targetDate]
+    );
+
+    // Unsettled carried over from previous days
+    const [unsettled] = await query(
+      `SELECT COALESCE(SUM(cod_amount), 0) as unsettled_total
+       FROM orders WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
+         AND status = 'delivered' AND cod_collected < 2`,
+      [driver.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        date: targetDate,
+        ...summary,
+        unsettled_carry_over: unsettled.unsettled_total,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] cod summary error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load COD summary' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  I. STOP OUTCOME — DELIVER / FAIL / RETURN (single order)   ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/orders/:orderId/deliver
+ * Mark a single-stop order as delivered
+ * Body: { signature_url?, proof_photo_url?, cod_collected?, notes?, lat, lng }
+ */
+router.post('/orders/:orderId/deliver', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { signature_url, proof_photo_url, cod_collected, notes, lat, lng } = req.body;
+
+    const [order] = await query(
+      "SELECT id, status, payment_method, cod_amount FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    if (!['picked_up', 'in_transit', 'assigned'].includes(order.status)) {
+      return res.status(400).json({ success: false, message: `Cannot deliver from status '${order.status}'` });
+    }
+
+    // If COD, mark as collected
+    const codVal = (order.payment_method === 'cod' && cod_collected !== false) ? 1 : 0;
+
+    await execute(
+      `UPDATE orders SET
+         status = 'delivered', delivered_at = NOW(),
+         signature_url = COALESCE(?, signature_url),
+         proof_of_delivery_url = COALESCE(?, proof_of_delivery_url),
+         cod_collected = CASE WHEN payment_method = 'cod' THEN ? ELSE cod_collected END,
+         cod_collected_at = CASE WHEN payment_method = 'cod' AND ? = 1 THEN NOW() ELSE cod_collected_at END,
+         notes = COALESCE(?, notes)
+       WHERE id = ? AND tenant_id = ?`,
+      [signature_url || null, proof_photo_url || null, codVal, codVal, notes || null, order.id, req.tenantId]
+    );
+
+    // Log status
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, 'delivered', req.user.id, `Delivered by driver. ${notes || ''}`.trim(), lat || null, lng || null]
+    );
+
+    // Update driver stats
+    await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [driver.id]);
+
+    // Release driver if no more active orders
+    const [activeCount] = await query(
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+      [driver.id, order.id]
+    );
+    if (activeCount.cnt === 0) {
+      await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
+    }
+
+    return res.json({ success: true, message: 'Order delivered successfully' });
+  } catch (err) {
+    console.error('[DriverApp] deliver error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to deliver order' });
+  }
+});
+
+/**
+ * POST /api/driver-app/orders/:orderId/fail
+ * Mark order as failed
+ * Body: { reason, lat, lng }
+ */
+router.post('/orders/:orderId/fail', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { reason, lat, lng } = req.body;
+    if (!reason) return res.status(400).json({ success: false, message: 'reason is required' });
+
+    const [order] = await query(
+      "SELECT id, status FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    await execute(
+      "UPDATE orders SET status = 'failed', failed_at = NOW(), failure_reason = ? WHERE id = ? AND tenant_id = ?",
+      [reason, order.id, req.tenantId]
+    );
+
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, 'failed', req.user.id, `Delivery failed: ${reason}`, lat || null, lng || null]
+    );
+
+    // Release driver
+    const [activeCount] = await query(
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+      [driver.id, order.id]
+    );
+    if (activeCount.cnt === 0) {
+      await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
+    }
+
+    return res.json({ success: true, message: 'Order marked as failed' });
+  } catch (err) {
+    console.error('[DriverApp] fail order error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update order' });
+  }
+});
+
+/**
+ * POST /api/driver-app/orders/:orderId/return
+ * Mark order for return
+ * Body: { reason, lat, lng }
+ */
+router.post('/orders/:orderId/return', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { reason, lat, lng } = req.body;
+
+    const [order] = await query(
+      "SELECT id, status FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    await execute(
+      "UPDATE orders SET status = 'returned', returned_at = NOW(), failure_reason = ? WHERE id = ? AND tenant_id = ?",
+      [reason || 'Returned by driver', order.id, req.tenantId]
+    );
+
+    await execute(
+      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+      [order.id, 'returned', req.user.id, `Return: ${reason || 'No reason'}`, lat || null, lng || null]
+    );
+
+    // Release driver
+    const [activeCount] = await query(
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+      [driver.id, order.id]
+    );
+    if (activeCount.cnt === 0) {
+      await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
+    }
+
+    return res.json({ success: true, message: 'Order marked for return' });
+  } catch (err) {
+    console.error('[DriverApp] return order error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to return order' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  J. ROUTE PROGRESS                                           ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/progress
+ * Overall route progress for the driver today
+ */
+router.get('/progress', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [progress] = await query(
+      `SELECT
+         COUNT(*) as total_orders,
+         SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
+         SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
+         SUM(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 ELSE 0 END) as remaining,
+         SUM(total_stops) as total_stops_all,
+         SUM(completed_stops) as completed_stops_all,
+         COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END), 0) as earned,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' THEN cod_amount ELSE 0 END), 0) as cod_collected
+       FROM orders WHERE driver_id = ? AND tenant_id = ?
+         AND DATE(created_at) = CURDATE()`,
+      [driver.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        ...progress,
+        completion_pct: progress.total_orders > 0
+          ? Math.round(((progress.delivered + progress.failed + progress.returned) / progress.total_orders) * 100)
+          : 0,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] progress error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load progress' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  K. LIVE LOCATION TRACKING                                   ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/location
+ * Update driver GPS location (called every 10-30 seconds)
+ * Body: { lat, lng, speed?, heading?, accuracy?, order_id? }
+ */
+router.post('/location', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { lat, lng, speed, heading, accuracy, order_id } = req.body;
+    if (!lat || !lng) return res.status(400).json({ success: false, message: 'lat and lng are required' });
+
+    await execute(
+      'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading, accuracy) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [driver.id, order_id || null, lat, lng, speed || null, heading || null, accuracy || null]
+    );
+
+    return res.json({ success: true, message: 'Location updated' });
+  } catch (err) {
+    console.error('[DriverApp] location error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update location' });
+  }
+});
+
+/**
+ * POST /api/driver-app/location/batch
+ * Submit multiple GPS points (offline buffer flush)
+ * Body: { points: [{ lat, lng, speed?, heading?, accuracy?, recorded_at }] }
+ */
+router.post('/location/batch', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { points } = req.body;
+    if (!Array.isArray(points) || !points.length) {
+      return res.status(400).json({ success: false, message: 'points array is required' });
+    }
+
+    let inserted = 0;
+    for (const pt of points) {
+      if (pt.lat && pt.lng) {
+        await execute(
+          'INSERT INTO driver_locations (driver_id, lat, lng, speed, heading, accuracy, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [driver.id, pt.lat, pt.lng, pt.speed || null, pt.heading || null, pt.accuracy || null, pt.recorded_at || new Date()]
+        );
+        inserted++;
+      }
+    }
+
+    return res.json({ success: true, message: `${inserted} points recorded`, inserted });
+  } catch (err) {
+    console.error('[DriverApp] location batch error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to record locations' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  L. NOTIFICATIONS & COMMUNICATION                            ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/notifications
+ * Get driver's notifications
+ */
+router.get('/notifications', async (req, res) => {
+  try {
+    const { page = 1, limit = 30, unread_only } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let where = 'user_id = ?';
+    const params = [req.user.id];
+    if (unread_only === 'true') {
+      where += ' AND is_read = 0';
+    }
+
+    const rows = await query(
+      `SELECT * FROM user_notifications WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), offset]
+    );
+
+    const [{ total }] = await query(`SELECT COUNT(*) as total FROM user_notifications WHERE ${where}`, params);
+    const [{ unread }] = await query('SELECT COUNT(*) as unread FROM user_notifications WHERE user_id = ? AND is_read = 0', [req.user.id]);
+
+    return res.json({ success: true, data: rows, unread, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+  } catch (err) {
+    console.error('[DriverApp] notifications error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load notifications' });
+  }
+});
+
+/**
+ * PATCH /api/driver-app/notifications/:id/read
+ * Mark a notification as read
+ */
+router.patch('/notifications/:id/read', async (req, res) => {
+  try {
+    await execute('UPDATE user_notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
+    return res.json({ success: true, message: 'Marked as read' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update' });
+  }
+});
+
+/**
+ * POST /api/driver-app/notifications/read-all
+ * Mark all notifications as read
+ */
+router.post('/notifications/read-all', async (req, res) => {
+  try {
+    await execute('UPDATE user_notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0', [req.user.id]);
+    return res.json({ success: true, message: 'All marked as read' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update' });
+  }
+});
+
+/**
+ * POST /api/driver-app/device-token
+ * Register push notification device token
+ * Body: { device_token, platform: 'ios'|'android', device_info? }
+ */
+router.post('/device-token', async (req, res) => {
+  try {
+    const { device_token, platform, device_info } = req.body;
+    if (!device_token) return res.status(400).json({ success: false, message: 'device_token is required' });
+
+    // Upsert — deactivate old tokens for this user, insert new one
+    await execute('UPDATE device_tokens SET is_active = 0 WHERE user_id = ? AND tenant_id = ?', [req.user.id, req.tenantId]);
+    await execute(
+      `INSERT INTO device_tokens (tenant_id, user_id, device_token, platform, device_info, is_active)
+       VALUES (?, ?, ?, ?, ?, 1)
+       ON DUPLICATE KEY UPDATE device_token = VALUES(device_token), platform = VALUES(platform), device_info = VALUES(device_info), is_active = 1`,
+      [req.tenantId, req.user.id, device_token, platform || 'android', device_info || null]
+    );
+
+    return res.json({ success: true, message: 'Device token registered' });
+  } catch (err) {
+    console.error('[DriverApp] device-token error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to register device token' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  M. DELIVERY HISTORY                                         ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/history
+ * Completed deliveries with filters
+ */
+router.get('/history', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { status, date_from, date_to, page = 1, limit = 30 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let where = "o.driver_id = ? AND o.tenant_id = ? AND o.status IN ('delivered','failed','returned')";
+    const params = [driver.id, req.tenantId];
+
+    if (status) { where += ' AND o.status = ?'; params.push(status); }
+    if (date_from) { where += ' AND DATE(o.delivered_at) >= ?'; params.push(date_from); }
+    if (date_to) { where += ' AND DATE(o.delivered_at) <= ?'; params.push(date_to); }
+
+    const orders = await query(
+      `SELECT o.id, o.order_number, o.tracking_token, o.status,
+              o.recipient_name, o.recipient_address, o.recipient_emirate,
+              o.payment_method, o.cod_amount, o.delivery_fee,
+              o.delivered_at, o.failed_at, o.returned_at, o.failure_reason,
+              o.signature_url, o.proof_of_delivery_url,
+              c.full_name AS client_name
+       FROM orders o
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE ${where}
+       ORDER BY COALESCE(o.delivered_at, o.failed_at, o.returned_at) DESC
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), offset]
+    );
+
+    const [{ total }] = await query(`SELECT COUNT(*) as total FROM orders o WHERE ${where}`, params);
+
+    return res.json({ success: true, data: orders, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+  } catch (err) {
+    console.error('[DriverApp] history error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load history' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  N. DRIVER WALLET / EARNINGS                                 ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/earnings
+ * Driver's earnings summary and list
+ */
+router.get('/earnings', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { date_from, date_to, page = 1, limit = 30 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let where = 'de.tenant_id = ? AND de.driver_id = ?';
+    const params = [req.tenantId, driver.id];
+    if (date_from) { where += ' AND de.created_at >= ?'; params.push(date_from); }
+    if (date_to) { where += ' AND de.created_at <= ?'; params.push(date_to + ' 23:59:59'); }
+
+    // Try driver_earnings table (may not exist)
+    let earnings = [];
+    let summary = { total_earned: 0, total_paid: 0, total_pending: 0 };
+    let total = 0;
+
+    try {
+      earnings = await query(
+        `SELECT de.*, o.order_number FROM driver_earnings de
+         LEFT JOIN orders o ON de.order_id = o.id
+         WHERE ${where}
+         ORDER BY de.created_at DESC LIMIT ? OFFSET ?`,
+        [...params, parseInt(limit), offset]
+      );
+      const [sumRow] = await query(
+        `SELECT COALESCE(SUM(net_amount), 0) as total_earned,
+                SUM(CASE WHEN status = 'paid' THEN net_amount ELSE 0 END) as total_paid,
+                SUM(CASE WHEN status = 'pending' THEN net_amount ELSE 0 END) as total_pending
+         FROM driver_earnings WHERE tenant_id = ? AND driver_id = ?`,
+        [req.tenantId, driver.id]
+      );
+      summary = sumRow;
+      const [cnt] = await query(`SELECT COUNT(*) as total FROM driver_earnings de WHERE ${where}`, params);
+      total = cnt.total;
+    } catch (e) {
+      // driver_earnings table might not exist — fall back to order earnings
+      const [fallback] = await query(
+        `SELECT COALESCE(SUM(delivery_fee), 0) as total_earned
+         FROM orders WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered'`,
+        [driver.id, req.tenantId]
+      );
+      summary = { total_earned: fallback.total_earned, total_paid: 0, total_pending: fallback.total_earned };
+    }
+
+    return res.json({ success: true, data: earnings, summary, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+  } catch (err) {
+    console.error('[DriverApp] earnings error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load earnings' });
+  }
+});
+
+/**
+ * GET /api/driver-app/earnings/daily
+ * Daily earnings breakdown
+ */
+router.get('/earnings/daily', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const { days = 30 } = req.query;
+
+    const rows = await query(
+      `SELECT DATE(delivered_at) as date,
+              COUNT(*) as deliveries,
+              COALESCE(SUM(delivery_fee), 0) as earned,
+              COALESCE(SUM(CASE WHEN payment_method = 'cod' THEN cod_amount ELSE 0 END), 0) as cod_collected
+       FROM orders
+       WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered'
+         AND delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+       GROUP BY DATE(delivered_at)
+       ORDER BY date DESC`,
+      [driver.id, req.tenantId, parseInt(days)]
+    );
+
+    return res.json({ success: true, data: rows });
+  } catch (err) {
+    console.error('[DriverApp] daily earnings error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load daily earnings' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  O. SETTINGS & DEVICE                                        ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * GET /api/driver-app/settings
+ * Get tenant-level settings relevant to driver (branding, COD rules, etc.)
+ */
+router.get('/settings', async (req, res) => {
+  try {
+    const [tenant] = await query(
+      'SELECT id, name, slug, logo_url, logo_url_white, settings FROM tenants WHERE id = ?',
+      [req.tenantId]
+    );
+    if (!tenant) return res.status(404).json({ success: false, message: 'Tenant not found' });
+
+    let settings = tenant.settings || {};
+    if (typeof settings === 'string') try { settings = JSON.parse(settings); } catch { settings = {}; }
+
+    return res.json({
+      success: true,
+      data: {
+        tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug, logo_url: tenant.logo_url, logo_url_white: tenant.logo_url_white },
+        settings: {
+          require_signature: settings.require_signature || false,
+          require_photo_proof: settings.require_photo_proof || false,
+          require_barcode_scan: settings.require_barcode_scan || false,
+          auto_cod_collect: settings.auto_cod_collect !== false,
+          navigation_provider: settings.navigation_provider || 'google_maps',
+          language: settings.driver_app_language || 'en',
+          currency: settings.currency || 'AED',
+        },
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] settings error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load settings' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  P. SHIFT & AVAILABILITY                                     ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/go-online
+ * Toggle driver to available
+ */
+router.post('/go-online', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
+    return res.json({ success: true, message: 'You are now online', status: 'available' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to go online' });
+  }
+});
+
+/**
+ * POST /api/driver-app/go-offline
+ * Toggle driver to offline
+ */
+router.post('/go-offline', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    // Check for active orders
+    const [active] = await query(
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up')",
+      [driver.id]
+    );
+    if (active.cnt > 0) {
+      return res.status(400).json({ success: false, message: `Cannot go offline — ${active.cnt} active order(s)` });
+    }
+
+    await execute("UPDATE drivers SET status = 'offline' WHERE id = ?", [driver.id]);
+    return res.json({ success: true, message: 'You are now offline', status: 'offline' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to go offline' });
+  }
+});
+
+/**
+ * POST /api/driver-app/on-break
+ * Toggle driver to on_break
+ */
+router.post('/on-break', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    await execute("UPDATE drivers SET status = 'on_break' WHERE id = ?", [driver.id]);
+    return res.json({ success: true, message: 'You are on break', status: 'on_break' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to update status' });
+  }
+});
+
+/**
+ * POST /api/driver-app/logout
+ * Logout — set driver offline, invalidate device token
+ */
+router.post('/logout', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (driver) {
+      await execute("UPDATE drivers SET status = 'offline' WHERE id = ?", [driver.id]);
+    }
+    // Deactivate device tokens
+    await execute('UPDATE device_tokens SET is_active = 0 WHERE user_id = ? AND tenant_id = ?', [req.user.id, req.tenantId]);
+
+    return res.json({ success: true, message: 'Logged out successfully' });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Logout failed' });
+  }
+});
+
+
+/* ╔═══════════════════════════════════════════════════════════════╗
+   ║  Q. SUPPORT & HELP                                            ║
+   ╚═══════════════════════════════════════════════════════════════╝ */
+
+/**
+ * POST /api/driver-app/support/ticket
+ * Create a support ticket
+ */
+router.post('/support/ticket', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    const { subject, description, category, priority, order_id } = req.body;
+    if (!subject) return res.status(400).json({ success: false, message: 'Subject is required' });
+
+    const validCategories = ['bug', 'feature_request', 'billing', 'account', 'technical', 'other'];
+    const validPriorities = ['low', 'medium', 'high', 'critical'];
+
+    const result = await execute(
+      `INSERT INTO support_tickets (tenant_id, tenant_name, user_id, user_name, subject, description, category, priority)
+       VALUES (?, (SELECT name FROM tenants WHERE id = ?), ?, ?, ?, ?, ?, ?)`,
+      [
+        req.tenantId, req.tenantId,
+        req.user.id,
+        driver ? driver.full_name : req.user.username,
+        subject,
+        description || `${subject}${order_id ? ` (Order #${order_id})` : ''}`,
+        validCategories.includes(category) ? category : 'other',
+        validPriorities.includes(priority) ? priority : 'medium',
+      ]
+    );
+
+    return res.json({
+      success: true,
+      message: 'Support ticket created',
+      ticket: {
+        id: result.insertId,
+        subject,
+        category: validCategories.includes(category) ? category : 'other',
+        priority: validPriorities.includes(priority) ? priority : 'medium',
+        status: 'open',
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] support ticket error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create ticket' });
+  }
+});
+
+/**
+ * POST /api/driver-app/support/report-issue
+ * Quick issue report (vehicle breakdown, accident, wrong package, etc.)
+ */
+router.post('/support/report-issue', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    const { issue_type, description, order_id, lat, lng } = req.body;
+    if (!issue_type) return res.status(400).json({ success: false, message: 'issue_type is required' });
+
+    const validTypes = ['vehicle_breakdown', 'accident', 'wrong_package', 'app_bug', 'safety_concern', 'other'];
+    const type = validTypes.includes(issue_type) ? issue_type : 'other';
+
+    const subject = `[Driver Issue] ${type.replace(/_/g, ' ').toUpperCase()}${order_id ? ` — Order #${order_id}` : ''}`;
+    const fullDesc = [
+      description || 'No details provided',
+      order_id ? `Order ID: ${order_id}` : null,
+      lat && lng ? `Location: ${lat}, ${lng}` : null,
+      `Driver: ${driver ? driver.full_name : req.user.username} (ID: ${driver ? driver.id : 'N/A'})`,
+    ].filter(Boolean).join('\n');
+
+    const result = await execute(
+      `INSERT INTO support_tickets (tenant_id, tenant_name, user_id, user_name, subject, description, category, priority)
+       VALUES (?, (SELECT name FROM tenants WHERE id = ?), ?, ?, ?, ?, 'technical', 'high')`,
+      [
+        req.tenantId, req.tenantId,
+        req.user.id,
+        driver ? driver.full_name : req.user.username,
+        subject,
+        fullDesc,
+      ]
+    );
+
+    // Update driver location if provided
+    if (driver && lat && lng) {
+      await execute(
+        `INSERT INTO driver_locations (driver_id, lat, lng) VALUES (?, ?, ?)`,
+        [driver.id, lat, lng]
+      );
+    }
+
+    return res.json({
+      success: true,
+      message: 'Issue reported to dispatch',
+      ticket_id: result.insertId,
+      issue_type: type,
+    });
+  } catch (err) {
+    console.error('[DriverApp] report issue error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to report issue' });
+  }
+});
+
+/**
+ * GET /api/driver-app/support/tickets
+ * List driver's own support tickets
+ */
+router.get('/support/tickets', async (req, res) => {
+  try {
+    const { page = 1, limit = 20, status } = req.query;
+    const offset = (page - 1) * limit;
+
+    let where = 'WHERE st.user_id = ? AND st.tenant_id = ?';
+    const params = [req.user.id, req.tenantId];
+
+    if (status) {
+      where += ' AND st.status = ?';
+      params.push(status);
+    }
+
+    const tickets = await query(
+      `SELECT st.id, st.subject, st.category, st.priority, st.status, st.created_at, st.updated_at,
+              st.resolution, st.resolved_at
+       FROM support_tickets st
+       ${where}
+       ORDER BY st.created_at DESC
+       LIMIT ? OFFSET ?`,
+      [...params, Number(limit), offset]
+    );
+
+    const [{ total }] = await query(
+      `SELECT COUNT(*) as total FROM support_tickets st ${where}`, params
+    );
+
+    return res.json({
+      success: true,
+      data: tickets,
+      pagination: { page: Number(page), limit: Number(limit), total },
+    });
+  } catch (err) {
+    console.error('[DriverApp] list tickets error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch tickets' });
+  }
+});
+
+/**
+ * GET /api/driver-app/help
+ * Return FAQ/help content for the driver app
+ */
+router.get('/help', async (req, res) => {
+  try {
+    const faqs = [
+      {
+        category: 'Getting Started',
+        items: [
+          { q: 'How do I go online?', a: 'From the Dashboard, tap the status toggle to switch to "Available". This tells dispatch you are ready for assignments.' },
+          { q: 'How do I view my assigned orders?', a: 'Tap the "Orders" tab at the bottom. You can filter by status (Assigned, In Transit, etc.).' },
+          { q: 'How do I navigate to a delivery address?', a: 'Open an order detail, then tap the "Navigate" button. It will open Google Maps or Waze with directions.' },
+        ],
+      },
+      {
+        category: 'Pickup',
+        items: [
+          { q: 'What is the pickup flow?', a: 'Tap "En Route" when heading to pickup → "Arrived" when you get there → Scan/verify packages → "Confirm Pickup" to collect.' },
+          { q: 'What if the sender is not available?', a: 'Tap "Failed Pickup" and select the reason. The order will return to dispatch for rescheduling.' },
+          { q: 'Do I need to scan barcodes at pickup?', a: 'If your company requires it (check Settings), yes. Use "Batch Scan" to scan all packages quickly.' },
+        ],
+      },
+      {
+        category: 'Delivery',
+        items: [
+          { q: 'How do I start a delivery?', a: 'From the order detail, tap "Start Delivery". This changes the status to "In Transit" and notifies the recipient.' },
+          { q: 'What if the customer refuses?', a: 'Tap "Fail" on the order or stop, select "Customer refused" as the reason.' },
+          { q: 'Can I skip a stop and come back later?', a: 'Yes, tap "Skip" on any stop. It remains pending and you can attempt it again later.' },
+          { q: 'Do I need to take photos?', a: 'Check Settings → "Require Photo Proof". If enabled, you must upload a proof photo before completing delivery.' },
+        ],
+      },
+      {
+        category: 'COD (Cash on Delivery)',
+        items: [
+          { q: 'How do I collect COD?', a: 'After delivering a COD order, tap "Collect COD" and confirm the amount. Keep the cash safe until end-of-day settlement.' },
+          { q: 'What if the customer pays a different amount?', a: 'You can edit the collected amount, but note the discrepancy. Contact dispatch if needed.' },
+          { q: 'How do I see my total COD?', a: 'Go to "COD" tab → "Daily Summary" to see collected, pending, and settled amounts.' },
+        ],
+      },
+      {
+        category: 'Account & Support',
+        items: [
+          { q: 'How do I change my password?', a: 'Go to Profile → Change Password. You need your current password to set a new one.' },
+          { q: 'I forgot my password', a: 'On the login screen, tap "Forgot Password", enter your phone/email, and follow the reset instructions.' },
+          { q: 'How do I report an issue?', a: 'Tap the "Help" icon on any screen → "Report Issue" → select the type and describe the problem.' },
+          { q: 'My app is not syncing', a: 'Check your internet connection. The app queues actions offline and syncs automatically when back online.' },
+        ],
+      },
+    ];
+
+    return res.json({ success: true, faqs });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch help content' });
+  }
+});
+
+
+/* ── Multer error handler ──────────────────────────────────── */
+router.use((err, _req, res, _next) => {
+  if (err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ success: false, message: 'File too large' });
+  }
+  return res.status(400).json({ success: false, message: err.message || 'Upload error' });
+});
+
+export default router;

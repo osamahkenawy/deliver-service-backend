@@ -78,6 +78,7 @@ import { apiKeyAuth } from './middleware/api-key-auth.js';
 import apiV1Routes from './routes/api-v1.js';
 import publicApiRoutes from './routes/public-api.js';
 import { publicCareersRouter, adminCareersRouter } from './routes/careers.js';
+import driverAppRoutes from './routes/driver-app.js';
 
 const app = express();
 
@@ -182,6 +183,7 @@ const authLimiter = rateLimit({
 
 app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api/client-portal/auth', authLimiter, clientAuthRoutes);
+app.use('/api/driver-app', authLimiter, driverAppRoutes);
 app.use('/api/tenants', tenantsRoutes);
 app.use('/api/tracking', trackingRoutes);
 
