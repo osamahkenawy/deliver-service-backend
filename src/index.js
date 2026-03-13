@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { config } from './config.js';
 import { initDatabase, execute, query } from './lib/database.js';
 import { startScheduledReports } from './lib/scheduled-reports.js';
@@ -79,8 +79,12 @@ import apiV1Routes from './routes/api-v1.js';
 import publicApiRoutes from './routes/public-api.js';
 import { publicCareersRouter, adminCareersRouter } from './routes/careers.js';
 import driverAppRoutes from './routes/driver-app.js';
+import stripeRoutes from './routes/stripe.js';
 
 const app = express();
+
+// Respect reverse-proxy client IPs (Nginx/Load Balancer) for rate limiting
+app.set('trust proxy', 1);
 
 // Middleware
 app.use(cors({
@@ -146,6 +150,9 @@ app.get('/api/health', (_req, res) => {
 // Public invoice PDF download — QR code scanning (no auth/tenant required)
 app.use('/api/invoices/public', invoicePublicRouter);
 
+// ── Stripe webhook (needs raw body — register before json parser for tenant routes) ──
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), stripeRoutes);
+
 // ── Landing Page public API (pricing, contact, trial signup) ──
 const publicApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -174,11 +181,27 @@ app.get('/api/v1/docs', (req, res, next) => {
 app.use('/api/v1', apiV1Limiter, apiKeyAuth, apiV1Routes);
 
 const authLimiter = rateLimit({
-  windowMs: 30 * 60 * 1000, // 30 minutes
-  max: 100,                  // 100 attempts per window per IP
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 300,                 // broader auth traffic budget
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, message: 'Too many requests, please try again later.' },
+  // Don't count lightweight GETs that are loaded frequently on login screen
+  skip: (req) => req.method === 'GET' && (req.path === '/branding' || req.path === '/session'),
+  // Scope to IP + credential identifier to avoid one noisy user blocking others on same network
+  keyGenerator: (req) => {
+    const identifier = String(req.body?.username || req.body?.email || '').trim().toLowerCase();
+    return `${ipKeyGenerator(req.ip)}:${identifier || 'anon'}`;
+  },
+  handler: (req, res) => {
+    const resetMs = req.rateLimit?.resetTime
+      ? Math.max(0, new Date(req.rateLimit.resetTime).getTime() - Date.now())
+      : 0;
+    const waitMinutes = Math.max(1, Math.ceil(resetMs / 60000));
+    return res.status(429).json({
+      success: false,
+      message: `Too many requests, please try again in ${waitMinutes} minute(s).`,
+    });
+  },
 });
 
 app.use('/api/auth', authLimiter, authRoutes);
@@ -268,6 +291,7 @@ app.use('/api/financial', requireRole('admin'), requireFeature('advanced_reporti
 app.use('/api/client-portal', requireRole('client'), clientPortalRoutes);
 app.use('/api/multi-stop', requireRole('admin', 'dispatcher', 'driver'), multiStopRoutes);
 app.use('/api/packages', requireRole('admin', 'dispatcher', 'driver'), packagesRoutes);
+app.use('/api/stripe', requireRole('admin'), stripeRoutes);
 
 // ── 404 / Error ───────────────────────────────────────────────
 app.use((_req, res) => {

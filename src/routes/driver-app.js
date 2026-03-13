@@ -701,15 +701,18 @@ router.get('/route', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    // Pending pickups
+    // Pending pickups — fallback to tenant company location if sender coords missing
     const pickups = await query(
       `SELECT o.id as order_id, o.order_number, o.tracking_token,
               o.sender_name as contact_name, o.sender_phone as contact_phone,
-              o.sender_address as address, o.sender_lat as lat, o.sender_lng as lng,
+              COALESCE(o.sender_address, CONCAT_WS(', ', t.address, t.city, t.country)) as address,
+              COALESCE(o.sender_lat, t.company_lat) as lat,
+              COALESCE(o.sender_lng, t.company_lng) as lng,
               o.pickup_status, o.pickup_scheduled_at,
               o.total_packages, o.cod_amount, o.payment_method,
               'pickup' as stop_type
        FROM orders o
+       LEFT JOIN tenants t ON t.id = o.tenant_id
        WHERE o.tenant_id = ? AND o.pickup_driver_id = ?
          AND o.pickup_status IN ('pending_pickup','pickup_scheduled')
          AND o.status NOT IN ('cancelled','delivered','returned')

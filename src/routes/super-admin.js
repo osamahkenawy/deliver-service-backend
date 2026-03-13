@@ -328,6 +328,69 @@ router.post('/tenants/:id/max-users', verifySuperAdmin, async (req, res) => {
   }
 });
 
+// POST /super-admin/tenants/:id/users — add a user to a tenant (with max_users limit enforcement)
+router.post('/tenants/:id/users', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+    const { full_name, username, email, phone, role, password } = req.body;
+
+    if (!full_name || !username || !email || !password) {
+      return res.status(400).json({ success: false, message: 'Name, username, email, and password are required' });
+    }
+
+    // Check tenant exists
+    const [tenant] = await query('SELECT id, name FROM tenants WHERE id = ?', [tenantId]);
+    if (!tenant) return res.status(404).json({ success: false, message: 'Tenant not found' });
+
+    // Check max_users limit
+    const [sub] = await query('SELECT max_users, plan FROM subscriptions WHERE tenant_id = ? AND status = "active" ORDER BY id DESC LIMIT 1', [tenantId]);
+    const maxUsers = sub?.max_users || 5;
+    const currentPlan = sub?.plan || 'starter';
+    const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ? AND is_active = 1', [tenantId]);
+    const currentUsers = countRow?.cnt || 0;
+
+    if (currentUsers >= maxUsers) {
+      return res.status(403).json({
+        success: false,
+        upgrade_required: true,
+        limit_type: 'max_users',
+        current_usage: currentUsers,
+        limit: maxUsers,
+        current_plan: currentPlan,
+        message: `User limit reached for ${tenant.name} (${currentUsers}/${maxUsers}). The tenant needs to upgrade their plan or you need to increase max_users for this tenant.`,
+        support: {
+          email: 'support@traseallo.com',
+          info_email: 'info@trasealla.com',
+          whatsapp: '+971503920037',
+        }
+      });
+    }
+
+    // Check duplicate username/email
+    const [dupUser] = await query('SELECT id FROM users WHERE tenant_id = ? AND (username = ? OR email = ?)', [tenantId, username, email]);
+    if (dupUser) {
+      return res.status(409).json({ success: false, message: 'A user with this username or email already exists in this tenant' });
+    }
+
+    const hash = await bcrypt.hash(password, 10);
+    const result = await execute(
+      `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+      [tenantId, full_name, username, email, phone || null, hash, role || 'dispatcher']
+    );
+
+    const [newUser] = await query('SELECT id, full_name, username, email, role, is_active, created_at FROM users WHERE id = ?', [result.insertId]);
+
+    res.status(201).json({
+      success: true,
+      data: newUser,
+      message: `User ${full_name} added to ${tenant.name} (${currentUsers + 1}/${maxUsers})`,
+    });
+  } catch (error) {
+    console.error('Super admin add user to tenant error:', error);
+    res.status(500).json({ success: false, message: 'Failed to add user to tenant' });
+  }
+});
+
 // Set allowed modules for tenant (stored in settings JSON)
 router.post('/tenants/:id/modules', verifySuperAdmin, async (req, res) => {
   try {

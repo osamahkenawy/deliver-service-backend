@@ -305,6 +305,12 @@ async function runMultiTenantMigrations() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   } catch (e) { /* exists */ }
 
+  // ── Pricing rules: expand client_type to VARCHAR for flexibility ──
+  try { await execute(`ALTER TABLE pricing_rules MODIFY COLUMN client_type VARCHAR(30) DEFAULT 'all'`); } catch (e) {}
+  // ── Pricing rules: add priority + description columns ──
+  try { await execute(`ALTER TABLE pricing_rules ADD COLUMN priority INT DEFAULT 0 AFTER is_active`); } catch (e) {}
+  try { await execute(`ALTER TABLE pricing_rules ADD COLUMN description TEXT DEFAULT NULL AFTER priority`); } catch (e) {}
+
   // ── #64 Distance column on orders ──
   try { await execute(`ALTER TABLE orders ADD COLUMN calculated_distance_km DECIMAL(8,2) DEFAULT NULL`); } catch (e) {}
 

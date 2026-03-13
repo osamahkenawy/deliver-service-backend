@@ -100,6 +100,23 @@ function getBaseUrl() {
 }
 
 /**
+ * Get the backend API base URL (for serving uploaded files like logos).
+ */
+function getApiBaseUrl() {
+  return process.env.BACKEND_URL || (process.env.NODE_ENV === 'production'
+    ? 'https://delivery.traseallo.com'
+    : `http://localhost:${config.port || 4001}`);
+}
+
+/**
+ * Default Traseallo logo URL — hosted from backend uploads so it works
+ * in all email clients regardless of frontend state.
+ */
+function getDefaultTraseAlloLogo() {
+  return `${getApiBaseUrl()}/uploads/logos/email/traseallo-logo.png`;
+}
+
+/**
  * Convert a stored logo path (e.g. /uploads/logos/xxx.png) to an
  * absolute URL that works inside email clients.
  */
@@ -119,9 +136,10 @@ function absoluteLogoUrl(rawUrl) {
 
 /**
  * Get tenant branding (name + logo URL).
+ * Falls back to Traseallo logo when tenant has no logo set.
  */
 async function getTenantBranding(tenantId) {
-  const systemLogoUrl = `${getBaseUrl()}/assets/images/logos/traseallo_logo_logistics_without_bg.png`;
+  const defaultLogo = getDefaultTraseAlloLogo();
   if (tenantId) {
     try {
       const rows = await query('SELECT name, logo_url, settings FROM tenants WHERE id = ?', [tenantId]);
@@ -133,23 +151,54 @@ async function getTenantBranding(tenantId) {
             : {};
         } catch (e) { /* ignore */ }
         const name = settings.company_name || rows[0].name || 'Traseallo Solutions';
-        const logoUrl = absoluteLogoUrl(rows[0].logo_url) || systemLogoUrl;
-        return { name, logoUrl, isSystem: false };
+
+        // Only use tenant logo if it's a non-empty string
+        const rawLogo = rows[0].logo_url;
+        const hasLogo = rawLogo && typeof rawLogo === 'string' && rawLogo.trim().length > 0;
+        const logoUrl = hasLogo ? (absoluteLogoUrl(rawLogo) || defaultLogo) : defaultLogo;
+        const isSystem = !hasLogo;
+
+        return { name, logoUrl, isSystem };
       }
     } catch (e) { /* ignore */ }
   }
-  return { name: 'Traseallo Solutions', logoUrl: systemLogoUrl, isSystem: true };
+  return { name: 'Traseallo Solutions', logoUrl: defaultLogo, isSystem: true };
 }
 
 /**
  * Build a branded HTML email template for delivery notifications.
+ *
+ * Accepts either explicit params or a `branding` shortcut:
+ *   buildEmailTemplate({ logoUrl, logoAlt, title, bodyHtml, ... })
+ *   buildEmailTemplate({ branding, title, bodyHtml, ... })
+ *   buildEmailTemplate({ branding, title, body, ... })   // body = alias for bodyHtml
  */
-function buildEmailTemplate({
-  logoUrl, logoAlt = 'Logo', accentColor = '#f97316',
-  title, subtitle, bodyHtml,
-  ctaText, ctaUrl, copyLink, expiryNote,
-  footerName = 'Traseallo Solutions', isSystem = true,
-}) {
+function buildEmailTemplate(opts, legacyBodyHtml) {
+  // Legacy 2-arg call:  buildEmailTemplate(branding, htmlString)
+  if (legacyBodyHtml !== undefined && typeof legacyBodyHtml === 'string') {
+    const branding = opts || {};
+    return buildEmailTemplate({
+      logoUrl: branding.logoUrl,
+      logoAlt: branding.name || 'Traseallo',
+      title: '',
+      bodyHtml: legacyBodyHtml,
+      footerName: branding.name || 'Traseallo Solutions',
+      isSystem: branding.isSystem !== false,
+    });
+  }
+
+  // Support `branding` object shortcut
+  const branding = opts.branding || {};
+  const {
+    logoUrl  = branding.logoUrl  || getDefaultTraseAlloLogo(),
+    logoAlt  = branding.name     || 'Traseallo',
+    accentColor = '#f97316',
+    title, subtitle,
+    bodyHtml = opts.body || '',
+    ctaText, ctaUrl, copyLink, expiryNote,
+    footerName = branding.name || 'Traseallo Solutions',
+    isSystem   = branding.isSystem !== undefined ? branding.isSystem : true,
+  } = opts;
   const logoBlock = `
     <table cellpadding="0" cellspacing="0" style="display:inline-table;">
       <tr>
@@ -380,5 +429,5 @@ export function buildOrderStatusEmail({ order, status, trackingUrl, branding }) 
   });
 }
 
-export { buildEmailTemplate, getTenantBranding, getFromName };
-export default { sendEmail, sendNotificationEmail, buildOrderStatusEmail, buildEmailTemplate, getTenantBranding };
+export { buildEmailTemplate, getTenantBranding, getFromName, getDefaultTraseAlloLogo };
+export default { sendEmail, sendNotificationEmail, buildOrderStatusEmail, buildEmailTemplate, getTenantBranding, getDefaultTraseAlloLogo };

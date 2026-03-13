@@ -186,9 +186,9 @@ router.post('/start-trial', async (req, res) => {
 async function sendContactConfirmationEmail({ firstName, lastName, email, subject }) {
   const name = [firstName, lastName].filter(Boolean).join(' ');
 
-  // Use backend-served logos (copied from trasealloLandingPage assets)
+  // Default Traseallo logo from backend uploads
   const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
-  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-main.png`;
+  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-logo.png`;
 
   const html = `<!DOCTYPE html>
 <html lang="en">

@@ -32,6 +32,7 @@ router.get('/', async (req, res) => {
     );
     const drivers = await query(
       `SELECT d.*, z.name as zone_name,
+              u.username as username,
               (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders,
               (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id) as total_orders,
               (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as delivered_orders,
@@ -40,6 +41,7 @@ router.get('/', async (req, res) => {
               (SELECT recorded_at FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_ping
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
+       LEFT JOIN users u ON d.user_id = u.id
        ${where} ORDER BY d.status = 'available' DESC, d.full_name ASC LIMIT ${lim} OFFSET ${offset}`,
       params
     );
@@ -162,6 +164,7 @@ router.get('/:id', async (req, res) => {
   try {
     const [driver] = await query(
       `SELECT d.*, z.name as zone_name,
+              u.username as username,
               (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders,
               (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id) as total_orders,
               (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as delivered_orders,
@@ -172,6 +175,7 @@ router.get('/:id', async (req, res) => {
               (SELECT lng FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_lng
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
+       LEFT JOIN users u ON d.user_id = u.id
        WHERE d.id = ? AND d.tenant_id = ?`,
       [req.params.id, req.tenantId]
     );

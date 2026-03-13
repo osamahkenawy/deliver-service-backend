@@ -515,6 +515,7 @@ router.post('/', async (req, res) => {
       sender_name, sender_phone, sender_address, sender_lat, sender_lng,
       recipient_name, recipient_phone, recipient_email, recipient_address, recipient_area,
       recipient_emirate = 'Dubai', recipient_lat, recipient_lng,
+      address_type, building_name, floor_number, flat_number,
       weight_kg, dimensions, description, special_instructions, scheduled_at,
       payment_method = 'cod', cod_amount = 0, delivery_fee = 0,
       discount = 0, items = [], notes,
@@ -607,18 +608,43 @@ router.post('/', async (req, res) => {
       } catch (e) { console.error('Zone auto-detect error:', e); }
     }
 
+    // ── Auto-fill sender from tenant (company) if not provided ──
+    let _sender_name    = sender_name    || null;
+    let _sender_phone   = sender_phone   || null;
+    let _sender_address = sender_address || null;
+    let _sender_lat     = sender_lat     || null;
+    let _sender_lng     = sender_lng     || null;
+    if (!_sender_address) {
+      try {
+        const [tenant] = await query(
+          'SELECT name, phone, address, building_name, floor, office_number, area, company_lat, company_lng, city, emirate, country FROM tenants WHERE id = ?',
+          [req.tenantId]
+        );
+        if (tenant) {
+          if (!_sender_name)    _sender_name    = tenant.name || null;
+          if (!_sender_phone)   _sender_phone   = tenant.phone || null;
+          const addrParts = [tenant.building_name, tenant.floor ? `Floor ${tenant.floor}` : null, tenant.office_number ? `Office ${tenant.office_number}` : null, tenant.address, tenant.area, tenant.city, tenant.emirate, tenant.country];
+          _sender_address = addrParts.filter(Boolean).join(', ') || null;
+          _sender_lat     = tenant.company_lat || null;
+          _sender_lng     = tenant.company_lng || null;
+        }
+      } catch (e) { console.error('Tenant sender auto-fill error:', e); }
+    }
+
     const result = await execute(
       `INSERT INTO orders (tenant_id, order_number, client_id, zone_id, order_type, category,
         sender_name, sender_phone, sender_address, sender_lat, sender_lng,
         recipient_name, recipient_phone, recipient_email, recipient_address, recipient_area, recipient_emirate,
+        address_type, building_name, floor_number, flat_number,
         recipient_lat, recipient_lng, weight_kg, dimensions, description, special_instructions,
         scheduled_at, payment_method, cod_amount, delivery_fee, discount, total_amount,
         commission_rate, commission_amount, vat_rate, vat_amount, platform_fee, net_payable,
         status, tracking_token, pregenerated_token_id, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
       [req.tenantId, order_number, client_id || null, resolvedZoneId, _order_type, _category,
-       sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
+       _sender_name, _sender_phone, _sender_address, _sender_lat, _sender_lng,
        recipient_name, recipient_phone, resolvedEmail || null, recipient_address, recipient_area || null, recipient_emirate,
+       address_type || null, building_name || null, floor_number || null, flat_number || null,
        recipient_lat || null, recipient_lng || null, _weight_kg, dimensions || null,
        description || null, special_instructions || null, scheduled_at || null,
        _payment_method, _cod_amount, _delivery_fee, _discount, fin.totalAmount,
@@ -671,10 +697,11 @@ router.post('/', async (req, res) => {
             `INSERT INTO packages (
               tenant_id, order_id, barcode, tracking_number, sequence,
               recipient_name, recipient_phone, recipient_email,
-              address, area, emirate, lat, lng,
+              address, area, emirate, address_type, building_name, floor_number, flat_number,
+              lat, lng,
               weight_kg, dimensions, category, description, special_instructions,
               cod_amount, delivery_fee, payment_method, discount, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               req.tenantId, orderId, pkgBarcode, pkgBarcode, seq,
               pkg.recipient_name || recipient_name,
@@ -683,6 +710,10 @@ router.post('/', async (req, res) => {
               pkg.recipient_address || pkg.address || recipient_address,
               pkg.recipient_area || pkg.area || recipient_area || null,
               pkg.recipient_emirate || pkg.emirate || recipient_emirate || 'Dubai',
+              pkg.address_type || address_type || null,
+              pkg.building_name || building_name || null,
+              pkg.floor_number || floor_number || null,
+              pkg.flat_number || flat_number || null,
               pkg.recipient_lat || pkg.lat || null,
               pkg.recipient_lng || pkg.lng || null,
               pkg.weight_kg ? parseFloat(pkg.weight_kg) : null,

@@ -23,7 +23,7 @@ router.get('/', async (req, res) => {
       }
     }
     const [tenant] = await query(
-      'SELECT name, slug, industry, logo_url, logo_url_white, phone, email, address, city, country, currency, timezone FROM tenants WHERE id = ?',
+      'SELECT name, slug, industry, logo_url, logo_url_white, phone, email, address, building_name, floor, office_number, area, company_lat, company_lng, city, emirate, country, currency, timezone FROM tenants WHERE id = ?',
       [req.tenantId]
     );
     return res.json({ success: true, data: { ...tenant, settings } });
@@ -38,7 +38,7 @@ router.put('/', async (req, res) => {
     const { settings = {}, tenant = {} } = req.body;
 
     // Update tenant fields
-    const allowedTenantFields = ['name', 'logo_url', 'logo_url_white', 'phone', 'email', 'address', 'city', 'country', 'timezone'];
+    const allowedTenantFields = ['name', 'logo_url', 'logo_url_white', 'phone', 'email', 'address', 'building_name', 'floor', 'office_number', 'area', 'company_lat', 'company_lng', 'city', 'emirate', 'country', 'timezone'];
     const tenantUpdates = Object.entries(tenant).filter(([k]) => allowedTenantFields.includes(k));
     if (tenantUpdates.length) {
       const setClause = tenantUpdates.map(([k]) => `${k} = ?`).join(', ');
@@ -84,10 +84,25 @@ router.post('/users', async (req, res) => {
     }
 
     // ── D.2 Max Users Restriction (plan-gate aware) ─────────────
-    if (req.subscription && !req.subscription.bypass) {
-      const maxUsers = req.subscription.limits?.max_users || 5;
+    {
+      let maxUsers = 5;
+      let currentPlan = 'starter';
+
+      if (req.subscription && !req.subscription.bypass) {
+        maxUsers = req.subscription.limits?.max_users || 5;
+        currentPlan = req.subscription.plan || 'starter';
+      } else {
+        // Fallback for when subscription middleware hasn't loaded
+        const [sub] = await query('SELECT max_users, plan FROM subscriptions WHERE tenant_id = ? AND status = "active" ORDER BY id DESC LIMIT 1', [req.tenantId]);
+        if (sub) {
+          maxUsers = sub.max_users || 5;
+          currentPlan = sub.plan || 'starter';
+        }
+      }
+
       const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ? AND is_active = 1', [req.tenantId]);
       const currentUsers = countRow?.cnt || 0;
+
       if (currentUsers >= maxUsers) {
         return res.status(403).json({
           success: false,
@@ -95,24 +110,13 @@ router.post('/users', async (req, res) => {
           limit_type: 'max_users',
           current_usage: currentUsers,
           limit: maxUsers,
-          current_plan: req.subscription.plan,
-          message: `User limit reached (${currentUsers}/${maxUsers}). Upgrade your plan for more users.`
-        });
-      }
-    } else {
-      // Fallback for when subscription middleware hasn't loaded
-      const [sub] = await query('SELECT max_users FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1', [req.tenantId]);
-      const maxUsers = sub?.max_users || 10;
-      const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ?', [req.tenantId]);
-      const currentUsers = countRow?.cnt || 0;
-      if (currentUsers >= maxUsers) {
-        return res.status(403).json({
-          success: false,
-          upgrade_required: true,
-          limit_type: 'max_users',
-          current_usage: currentUsers,
-          limit: maxUsers,
-          message: `User limit reached (${currentUsers}/${maxUsers}). Upgrade your plan.`
+          current_plan: currentPlan,
+          message: `User limit reached (${currentUsers}/${maxUsers}). Please upgrade your plan or contact support to add more users.`,
+          support: {
+            email: 'support@traseallo.com',
+            info_email: 'info@trasealla.com',
+            whatsapp: '+971503920037',
+          }
         });
       }
     }
