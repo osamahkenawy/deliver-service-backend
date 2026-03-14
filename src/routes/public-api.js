@@ -8,6 +8,7 @@
  */
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
 import { sendEmail, buildEmailTemplate, getTenantBranding } from '../lib/email.js';
 import { config } from '../config.js';
@@ -354,6 +355,335 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
   });
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   POST /signup — Free trial signup (2-step form)
+   Creates: Tenant → Admin User → Subscription → Verification Token
+   Sends: Welcome email + Verification email
+   ═══════════════════════════════════════════════════════════════ */
+router.post('/signup', async (req, res) => {
+  try {
+    const {
+      // Step 1 — Company Info
+      company_name,
+      company_email,
+      company_phone,
+      // Step 2 — Admin Info
+      admin_full_name,
+      admin_email,
+      admin_phone,
+      password,
+    } = req.body;
+
+    // ── Required field validation ──
+    if (!company_name?.trim()) {
+      return res.status(400).json({ success: false, field: 'company_name', message: 'Company name is required.' });
+    }
+    if (!company_email?.trim()) {
+      return res.status(400).json({ success: false, field: 'company_email', message: 'Company email is required.' });
+    }
+    if (!company_phone?.trim()) {
+      return res.status(400).json({ success: false, field: 'company_phone', message: 'Company phone is required.' });
+    }
+    if (!admin_full_name?.trim()) {
+      return res.status(400).json({ success: false, field: 'admin_full_name', message: 'Admin full name is required.' });
+    }
+    if (!admin_email?.trim()) {
+      return res.status(400).json({ success: false, field: 'admin_email', message: 'Admin email is required.' });
+    }
+    if (!password) {
+      return res.status(400).json({ success: false, field: 'password', message: 'Password is required.' });
+    }
+
+    // ── Email format validation ──
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(company_email.trim())) {
+      return res.status(400).json({ success: false, field: 'company_email', message: 'Invalid company email address.' });
+    }
+    if (!emailRegex.test(admin_email.trim())) {
+      return res.status(400).json({ success: false, field: 'admin_email', message: 'Invalid admin email address.' });
+    }
+
+    const trimmedCompanyName  = company_name.trim();
+    const trimmedCompanyEmail = company_email.trim().toLowerCase();
+    const trimmedAdminEmail   = admin_email.trim().toLowerCase();
+
+    // ── Uniqueness checks ──
+    // 1. Company name
+    const existingTenantName = await query('SELECT id FROM tenants WHERE LOWER(name) = LOWER(?) LIMIT 1', [trimmedCompanyName]);
+    if (existingTenantName?.length) {
+      return res.status(409).json({ success: false, field: 'company_name', message: 'This company is already registered in Traseallo.' });
+    }
+
+    // 2. Company email
+    const existingTenantEmail = await query('SELECT id FROM tenants WHERE LOWER(email) = ? LIMIT 1', [trimmedCompanyEmail]);
+    if (existingTenantEmail?.length) {
+      return res.status(409).json({ success: false, field: 'company_email', message: 'This company email is already in use.' });
+    }
+
+    // 3. Admin email
+    const existingAdminEmail = await query('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [trimmedAdminEmail]);
+    if (existingAdminEmail?.length) {
+      return res.status(409).json({ success: false, field: 'admin_email', message: 'This admin email is already in use.' });
+    }
+
+    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const ua = req.headers['user-agent'] || '';
+
+    // ── Build unique slug ──
+    let slug = trimmedCompanyName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+    if (!slug) slug = 'company';
+    const existingSlug = await query('SELECT id FROM tenants WHERE slug = ?', [slug]);
+    if (existingSlug?.length) {
+      slug = `${slug}-${Date.now().toString(36)}`;
+    }
+
+    // ── Trial settings ──
+    const TRIAL_DAYS = 7;
+    const now = new Date();
+    const trialEnd = new Date(now.getTime() + TRIAL_DAYS * 24 * 60 * 60 * 1000);
+    const fmt = d => d.toISOString().slice(0, 19).replace('T', ' ');
+
+    // ── 1. Create Tenant (pending_verification) ──
+    const tenantResult = await execute(
+      `INSERT INTO tenants (name, slug, subdomain, email, phone, status, trial_ends_at, settings, industry)
+       VALUES (?, ?, ?, ?, ?, 'pending_verification', ?, '{}', NULL)`,
+      [trimmedCompanyName, slug, slug, trimmedCompanyEmail, company_phone?.trim() || null, fmt(trialEnd)]
+    );
+    const tenantId = tenantResult.insertId;
+
+    // ── 2. Create Admin User (email NOT verified) ──
+    const hash = await bcrypt.hash(password, 10);
+    const verificationToken = crypto.randomBytes(32).toString('hex');
+    const tokenExpiry = new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24 hours
+
+    await execute(
+      `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role, is_active, is_owner, email_verified, email_verification_token, email_verification_expires)
+       VALUES (?, ?, ?, ?, ?, ?, 'admin', TRUE, TRUE, 0, ?, ?)`,
+      [tenantId, admin_full_name.trim(), trimmedAdminEmail, trimmedAdminEmail, admin_phone?.trim() || null, hash, verificationToken, fmt(tokenExpiry)]
+    );
+
+    // ── 3. Create Trial Subscription ──
+    await execute(
+      `INSERT INTO subscriptions (tenant_id, plan, status, max_users, trial_start, trial_end, trial_days, features, started_at)
+       VALUES (?, 'trial', 'trialing', 5, ?, ?, ?, ?, NOW())`,
+      [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({ all: true })]
+    );
+
+    // ── 4. Log trial request ──
+    try {
+      await execute(
+        `INSERT INTO trial_requests (first_name, last_name, email, company_name, phone, plan_slug,
+         estimated_deliveries, ip_address, user_agent, source, status)
+         VALUES (?, NULL, ?, ?, ?, 'trial', 0, ?, ?, 'signup_page', 'pending_verification')`,
+        [admin_full_name.trim(), trimmedAdminEmail, trimmedCompanyName, admin_phone?.trim() || null, ip, ua]
+      );
+    } catch { /* trial_requests may not exist — ignore */ }
+
+    // ── 5. Send Verification Email ──
+    const frontendUrl = process.env.FRONTEND_URL || config.frontendUrl || 'http://localhost:5173';
+    const verificationUrl = `${frontendUrl}/verify-email?token=${verificationToken}`;
+    const loginUrl = `${frontendUrl}/login`;
+
+    sendVerificationEmail({
+      to: trimmedAdminEmail,
+      adminName: admin_full_name.trim(),
+      companyName: trimmedCompanyName,
+      verificationUrl,
+      tokenExpiry,
+    }).catch(err => console.error('[Signup] Verification email failed:', err.message));
+
+    // ── 6. Send Welcome Email ──
+    sendSignupWelcomeEmail({
+      to: trimmedAdminEmail,
+      adminName: admin_full_name.trim(),
+      companyName: trimmedCompanyName,
+      trialDays: TRIAL_DAYS,
+      trialEnd,
+      loginUrl,
+    }).catch(err => console.error('[Signup] Welcome email failed:', err.message));
+
+    // ── 7. Notify platform team ──
+    sendEmail({
+      to: 'info@traseallo.com',
+      subject: `🆕 New Signup — ${trimmedCompanyName}`,
+      html: buildEmailTemplate({}, `
+        <h2>New Trial Signup (Self-Service)</h2>
+        <p><strong>Company:</strong> ${trimmedCompanyName}</p>
+        <p><strong>Company Email:</strong> ${trimmedCompanyEmail}</p>
+        <p><strong>Admin:</strong> ${admin_full_name.trim()} (${trimmedAdminEmail})</p>
+        <p><strong>Phone:</strong> ${company_phone || '—'}</p>
+        <p><strong>Trial ends:</strong> ${trialEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' })}</p>
+        <p><strong>Status:</strong> Pending email verification</p>
+        <p><strong>IP:</strong> ${ip}</p>
+      `),
+    }).catch(() => {});
+
+    res.status(201).json({
+      success: true,
+      message: 'Your account has been created successfully. Please check your email to verify your account before logging in.',
+    });
+  } catch (err) {
+    console.error('[Public API] Signup error:', err.message);
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, message: 'This email or company name is already registered.' });
+    }
+    res.status(500).json({ success: false, message: 'Failed to create account. Please try again.' });
+  }
+});
+
+/* ═══════════════════════════════════════════════════════════════
+   GET /verify-email?token=xxx — Email verification
+   Marks user as verified, tenant → trial (active trial)
+   ═══════════════════════════════════════════════════════════════ */
+router.get('/verify-email', async (req, res) => {
+  try {
+    const { token } = req.query;
+    if (!token) {
+      return res.status(400).json({ success: false, message: 'Verification token is required.' });
+    }
+
+    // Find user with this token
+    const users = await query(
+      `SELECT u.id, u.tenant_id, u.email, u.full_name, u.email_verified, u.email_verification_expires
+       FROM users u
+       WHERE u.email_verification_token = ? LIMIT 1`,
+      [token]
+    );
+
+    if (!users?.length) {
+      return res.status(400).json({ success: false, message: 'Invalid or expired verification link.' });
+    }
+
+    const user = users[0];
+
+    // Already verified
+    if (user.email_verified) {
+      return res.json({ success: true, message: 'Email already verified. You can log in.', already_verified: true });
+    }
+
+    // Check expiry
+    if (user.email_verification_expires && new Date(user.email_verification_expires) < new Date()) {
+      return res.status(400).json({ success: false, message: 'Verification link has expired. Please request a new one.' });
+    }
+
+    // ── Mark user as verified ──
+    await execute(
+      `UPDATE users SET email_verified = 1, email_verification_token = NULL, email_verification_expires = NULL WHERE id = ?`,
+      [user.id]
+    );
+
+    // ── Update tenant status from pending_verification → trial ──
+    await execute(
+      `UPDATE tenants SET status = 'trial' WHERE id = ? AND status = 'pending_verification'`,
+      [user.tenant_id]
+    );
+
+    // ── Update trial_requests status ──
+    try {
+      await execute(
+        `UPDATE trial_requests SET status = 'activated' WHERE email = ? AND status = 'pending_verification'`,
+        [user.email]
+      );
+    } catch { /* ignore */ }
+
+    res.json({ success: true, message: 'Email verified successfully. You can now log in to Traseallo.' });
+  } catch (err) {
+    console.error('[Public API] Email verification error:', err.message);
+    res.status(500).json({ success: false, message: 'Verification failed. Please try again.' });
+  }
+});
+
+/* ═══════════════════════════════════════════════════════════════
+   POST /resend-verification — Resend verification email
+   ═══════════════════════════════════════════════════════════════ */
+router.post('/resend-verification', async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!email?.trim()) {
+      return res.status(400).json({ success: false, message: 'Email is required.' });
+    }
+
+    const trimmedEmail = email.trim().toLowerCase();
+    const users = await query(
+      `SELECT u.id, u.tenant_id, u.full_name, u.email, u.email_verified
+       FROM users u
+       WHERE LOWER(u.email) = ? AND u.is_owner = 1 LIMIT 1`,
+      [trimmedEmail]
+    );
+
+    if (!users?.length) {
+      // Don't reveal if email exists — just show generic success
+      return res.json({ success: true, message: 'If that email is registered, a verification link has been sent.' });
+    }
+
+    const user = users[0];
+    if (user.email_verified) {
+      return res.json({ success: true, message: 'Email is already verified. You can log in.' });
+    }
+
+    // Generate new token
+    const verificationToken = crypto.randomBytes(32).toString('hex');
+    const tokenExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const fmt = d => d.toISOString().slice(0, 19).replace('T', ' ');
+
+    await execute(
+      `UPDATE users SET email_verification_token = ?, email_verification_expires = ? WHERE id = ?`,
+      [verificationToken, fmt(tokenExpiry), user.id]
+    );
+
+    // Get company name
+    const tenantRows = await query('SELECT name FROM tenants WHERE id = ?', [user.tenant_id]);
+    const companyName = tenantRows?.[0]?.name || 'Your Company';
+
+    const frontendUrl = process.env.FRONTEND_URL || config.frontendUrl || 'http://localhost:5173';
+    const verificationUrl = `${frontendUrl}/verify-email?token=${verificationToken}`;
+
+    sendVerificationEmail({
+      to: user.email,
+      adminName: user.full_name,
+      companyName,
+      verificationUrl,
+      tokenExpiry,
+    }).catch(err => console.error('[Signup] Resend verification email failed:', err.message));
+
+    res.json({ success: true, message: 'If that email is registered, a verification link has been sent.' });
+  } catch (err) {
+    console.error('[Public API] Resend verification error:', err.message);
+    res.status(500).json({ success: false, message: 'Failed to resend verification. Please try again.' });
+  }
+});
+
+/* ═══════════════════════════════════════════════════════════════
+   POST /check-availability — Check if company/email is available
+   Used for real-time validation in the signup form
+   ═══════════════════════════════════════════════════════════════ */
+router.post('/check-availability', async (req, res) => {
+  try {
+    const { company_name, company_email, admin_email } = req.body;
+    const errors = {};
+
+    if (company_name?.trim()) {
+      const existing = await query('SELECT id FROM tenants WHERE LOWER(name) = LOWER(?) LIMIT 1', [company_name.trim()]);
+      if (existing?.length) errors.company_name = 'This company is already registered in Traseallo.';
+    }
+
+    if (company_email?.trim()) {
+      const existing = await query('SELECT id FROM tenants WHERE LOWER(email) = ? LIMIT 1', [company_email.trim().toLowerCase()]);
+      if (existing?.length) errors.company_email = 'This company email is already in use.';
+    }
+
+    if (admin_email?.trim()) {
+      const existing = await query('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [admin_email.trim().toLowerCase()]);
+      if (existing?.length) errors.admin_email = 'This admin email is already in use.';
+    }
+
+    res.json({ success: true, errors, available: Object.keys(errors).length === 0 });
+  } catch (err) {
+    console.error('[Public API] Check availability error:', err.message);
+    res.status(500).json({ success: false, message: 'Availability check failed.' });
+  }
+});
+
 export default router;
 
 /* ═══════════════════════════════════════════
@@ -453,6 +783,222 @@ async function sendTrialWelcomeEmail({ to, firstName, companyName, username, pas
   return sendEmail({
     to,
     subject: `Welcome to Traseallo – Your ${trialDays}-Day Free Trial Has Started`,
+    html,
+    fromName: 'Traseallo',
+  });
+}
+
+/* ═══════════════════════════════════════════
+   Helper: Send email verification link
+   ═══════════════════════════════════════════ */
+async function sendVerificationEmail({ to, adminName, companyName, verificationUrl, tokenExpiry }) {
+  const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
+  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-logo.png`;
+  const expiryFormatted = tokenExpiry.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f6f9;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f9;padding:40px 16px;">
+    <tr><td align="center">
+      <table width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;">
+        <tr>
+          <td align="center" style="padding:0 0 28px;">
+            <table cellpadding="0" cellspacing="0" style="display:inline-table;">
+              <tr>
+                <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
+                           box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
+                  <img src="${trasealloLogoUrl}" alt="Traseallo" height="44"
+                       style="display:block;height:44px;width:auto;max-width:220px;" />
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
+                     box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr><td style="background:linear-gradient(135deg,#1B3A5C,#244066);height:6px;font-size:0;line-height:0;">&nbsp;</td></tr>
+            </table>
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr>
+                <td style="padding:40px 40px 32px;">
+                  <div style="text-align:center;margin-bottom:24px;">
+                    <div style="display:inline-block;background:#eff6ff;border-radius:50%;padding:16px;">
+                      <span style="font-size:32px;">&#9993;</span>
+                    </div>
+                  </div>
+                  <h1 style="margin:0 0 8px;font-size:22px;font-weight:700;color:#111827;text-align:center;">Verify Your Email Address</h1>
+                  <p style="margin:0 0 24px;font-size:15px;color:#6b7280;text-align:center;">Hi ${adminName}, please verify your email to activate your account.</p>
+
+                  <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:20px;margin-bottom:24px;">
+                    <table cellpadding="0" cellspacing="0" style="width:100%;">
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;width:120px;">Company</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${companyName}</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Admin</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${adminName}</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Email</td><td style="padding:4px 0;font-size:14px;color:#111827;font-family:'Courier New',monospace;">${to}</td></tr>
+                    </table>
+                  </div>
+
+                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 24px;text-align:center;">
+                    Click the button below to verify your email and start using Traseallo.
+                  </p>
+
+                  <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
+                    <tr><td align="center">
+                      <a href="${verificationUrl}" style="display:inline-block;padding:15px 44px;background:linear-gradient(135deg,#1B3A5C,#244066);color:#fff;border-radius:10px;text-decoration:none;font-weight:700;font-size:15px;">
+                        &#10003;&nbsp; Verify My Email
+                      </a>
+                    </td></tr>
+                  </table>
+
+                  <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
+                    <tr>
+                      <td style="background:#f8fafc;border:1px solid #e9edf2;border-radius:10px;padding:14px 18px;">
+                        <p style="margin:0 0 6px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;">Or copy this link</p>
+                        <p style="margin:0;font-size:12px;color:#475569;word-break:break-all;font-family:'Courier New',monospace;">${verificationUrl}</p>
+                      </td>
+                    </tr>
+                  </table>
+
+                  <table width="100%" cellpadding="0" cellspacing="0">
+                    <tr>
+                      <td style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 16px;">
+                        <p style="margin:0;font-size:13px;color:#92400e;">
+                          &#9203; This verification link expires in <strong>24 hours</strong>.
+                        </p>
+                      </td>
+                    </tr>
+                  </table>
+
+                  <p style="margin:24px 0 0;font-size:13px;color:#6b7280;text-align:center;">
+                    If you did not sign up for Traseallo, you can safely ignore this email.
+                  </p>
+                </td>
+              </tr>
+            </table>
+            <table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #f1f5f9;">
+              <tr>
+                <td style="padding:20px 40px;text-align:center;">
+                  <p style="margin:0;font-size:12px;color:#9ca3af;">
+                    ${new Date().getFullYear()} &copy; Traseallo Solutions. All rights reserved.
+                  </p>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>`;
+
+  return sendEmail({
+    to,
+    subject: 'Verify Your Email Address — Traseallo',
+    html,
+    fromName: 'Traseallo',
+  });
+}
+
+/* ═══════════════════════════════════════════
+   Helper: Send signup welcome email (no credentials — verification required first)
+   ═══════════════════════════════════════════ */
+async function sendSignupWelcomeEmail({ to, adminName, companyName, trialDays, trialEnd, loginUrl }) {
+  const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
+  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-logo.png`;
+  const trialEndFormatted = trialEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f6f9;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f9;padding:40px 16px;">
+    <tr><td align="center">
+      <table width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;">
+        <tr>
+          <td align="center" style="padding:0 0 28px;">
+            <table cellpadding="0" cellspacing="0" style="display:inline-table;">
+              <tr>
+                <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
+                           box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
+                  <img src="${trasealloLogoUrl}" alt="Traseallo" height="44"
+                       style="display:block;height:44px;width:auto;max-width:220px;" />
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
+                     box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr><td style="background:linear-gradient(135deg,#f97316,#ea580c);height:6px;font-size:0;line-height:0;">&nbsp;</td></tr>
+            </table>
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr>
+                <td style="padding:40px 40px 32px;">
+                  <h1 style="margin:0 0 4px;font-size:24px;font-weight:700;color:#111827;">Welcome to Traseallo! &#128640;</h1>
+                  <p style="margin:0 0 24px;font-size:15px;color:#6b7280;">Your ${trialDays}-day free trial has started</p>
+
+                  <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:20px;margin-bottom:24px;">
+                    <p style="margin:0 0 4px;font-size:13px;color:#1e40af;font-weight:600;">&#127881; TRIAL DETAILS</p>
+                    <table cellpadding="0" cellspacing="0" style="width:100%;margin-top:8px;">
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;width:120px;">Company</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${companyName}</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Admin</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${adminName}</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Trial Period</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${trialDays} days</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Expires On</td><td style="padding:4px 0;font-size:14px;color:#dc2626;font-weight:700;">${trialEndFormatted}</td></tr>
+                    </table>
+                  </div>
+
+                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 16px;">
+                    Hi <strong>${adminName}</strong>, your workspace <strong>${companyName}</strong> has been created!
+                  </p>
+                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 16px;">
+                    During your trial, you have <strong>full access</strong> to all features — create orders, add drivers, manage dispatch,
+                    use live map, generate reports, and more.
+                  </p>
+
+                  <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:10px;padding:16px;margin-bottom:24px;">
+                    <p style="margin:0;font-size:14px;color:#92400e;">
+                      <strong>&#9888; Important:</strong> Please verify your email first before logging in. 
+                      Check your inbox for the verification email.
+                    </p>
+                  </div>
+
+                  <a href="${loginUrl}" style="display:block;text-align:center;padding:14px 24px;background:linear-gradient(135deg,#f97316,#ea580c);color:#fff;border-radius:10px;text-decoration:none;font-weight:700;font-size:15px;">
+                    Go to Login Page &#8594;
+                  </a>
+
+                  <p style="margin:24px 0 0;font-size:13px;color:#6b7280;text-align:center;">
+                    Need help? Contact us at <a href="mailto:support@traseallo.com" style="color:#f97316;">support@traseallo.com</a>
+                    or WhatsApp <a href="https://wa.me/971503920037" style="color:#f97316;">+971 50 392 0037</a>
+                  </p>
+                </td>
+              </tr>
+            </table>
+            <table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #f1f5f9;">
+              <tr>
+                <td style="padding:20px 40px;text-align:center;">
+                  <p style="margin:0;font-size:12px;color:#9ca3af;">
+                    ${new Date().getFullYear()} &copy; Traseallo Solutions. All rights reserved.
+                  </p>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>`;
+
+  return sendEmail({
+    to,
+    subject: `Welcome to Traseallo — Your ${trialDays}-Day Free Trial Has Started`,
     html,
     fromName: 'Traseallo',
   });

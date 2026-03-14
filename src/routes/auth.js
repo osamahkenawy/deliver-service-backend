@@ -18,7 +18,7 @@ router.post('/login', async (req, res) => {
 
     let sql = `
       SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.full_name,
-             u.role, u.is_active, u.is_owner, u.avatar_url,
+             u.role, u.is_active, u.is_owner, u.avatar_url, u.email_verified,
              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
              t.industry as tenant_type,
@@ -46,6 +46,12 @@ router.post('/login', async (req, res) => {
     }
     if (user.tenant_status === 'suspended') {
       return res.status(403).json({ success: false, message: 'Account suspended. Contact support.' });
+    }
+    if (user.tenant_status === 'pending_verification') {
+      return res.status(403).json({ success: false, message: 'Please verify your email before logging in. Check your inbox for the verification link.', code: 'EMAIL_NOT_VERIFIED' });
+    }
+    if (user.email_verified === 0 && user.is_owner) {
+      return res.status(403).json({ success: false, message: 'Please verify your email before logging in. Check your inbox for the verification link.', code: 'EMAIL_NOT_VERIFIED' });
     }
 
     const valid = await bcrypt.compare(password, user.password);
