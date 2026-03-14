@@ -2,19 +2,27 @@
  * stripe.js — Stripe payment integration for plan upgrades
  * 
  * Endpoints:
- *   POST /api/stripe/create-checkout-session  — create Stripe checkout session for plan upgrade
+ *   POST /api/stripe/create-checkout-session  — first-time subscription via Stripe Checkout
+ *   POST /api/stripe/preview-upgrade          — preview prorated cost before upgrading
+ *   POST /api/stripe/upgrade-subscription     — upgrade existing subscription with proration
  *   POST /api/stripe/webhook                  — handle Stripe webhook events
+ *   POST /api/stripe/verify-session           — verify checkout session & activate plan
  *   GET  /api/stripe/subscription-status      — get current subscription status
  */
 import express from 'express';
 import Stripe from 'stripe';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { sendEmail, buildEmailTemplate, getTenantBranding } from '../lib/email.js';
+import { config } from '../config.js';
 
 const router = express.Router();
 
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || '';
 const stripe = new Stripe(STRIPE_SECRET_KEY);
+
+// Export stripe instance for webhook handler in index.js
+export { stripe };
 
 // Plan pricing in AED (converted to fils for Stripe — 1 AED = 100 fils)
 const PLAN_PRICES = {
@@ -24,6 +32,7 @@ const PLAN_PRICES = {
     max_users: 5,
     max_drivers: 10,
     max_orders: 1000,
+    level: 1,
   },
   professional: {
     monthly: 135000,  // 1350 AED
@@ -31,6 +40,7 @@ const PLAN_PRICES = {
     max_users: 15,
     max_drivers: 50,
     max_orders: 5000,
+    level: 2,
   },
   enterprise: {
     monthly: 250000,  // 2500 AED
@@ -38,6 +48,7 @@ const PLAN_PRICES = {
     max_users: 9999,
     max_drivers: 9999,
     max_orders: 999999,
+    level: 3,
   },
 };
 
@@ -47,9 +58,64 @@ const PLAN_NAMES = {
   enterprise: 'Enterprise Plan',
 };
 
+// ─── Stripe Price Cache ──────────────────────────────────────
+// Cache Stripe Price IDs so we only create them once per server lifecycle.
+// Key: "plan_cycle" e.g. "professional_monthly"
+const stripePriceCache = {};
+
+/**
+ * Get or create a Stripe recurring Price for a given plan + billing cycle.
+ * Stripe requires a persistent Price object for subscription updates / proration.
+ */
+async function getOrCreateStripePrice(plan, billingCycle) {
+  const cacheKey = `${plan}_${billingCycle}`;
+  if (stripePriceCache[cacheKey]) return stripePriceCache[cacheKey];
+
+  const planConfig = PLAN_PRICES[plan];
+  if (!planConfig) throw new Error(`Unknown plan: ${plan}`);
+
+  const unitAmount = planConfig[billingCycle];
+  const interval = billingCycle === 'yearly' ? 'year' : 'month';
+  const planName = PLAN_NAMES[plan] || plan;
+
+  // Search for an existing active price with matching metadata
+  const existingPrices = await stripe.prices.search({
+    query: `active:'true' AND metadata['traseallo_plan']:'${plan}' AND metadata['traseallo_cycle']:'${billingCycle}'`,
+    limit: 1,
+  });
+
+  if (existingPrices.data.length > 0) {
+    const priceId = existingPrices.data[0].id;
+    stripePriceCache[cacheKey] = priceId;
+    console.log(`[Stripe] Found existing price ${priceId} for ${cacheKey}`);
+    return priceId;
+  }
+
+  // Create a new Product + Price
+  const product = await stripe.products.create({
+    name: `Traseallo ${planName}`,
+    description: `${planName} — ${billingCycle === 'yearly' ? 'Annual' : 'Monthly'} subscription`,
+    metadata: { traseallo_plan: plan },
+  });
+
+  const price = await stripe.prices.create({
+    product: product.id,
+    unit_amount: unitAmount,
+    currency: 'aed',
+    recurring: { interval },
+    metadata: { traseallo_plan: plan, traseallo_cycle: billingCycle },
+  });
+
+  stripePriceCache[cacheKey] = price.id;
+  console.log(`[Stripe] Created new price ${price.id} for ${cacheKey}`);
+  return price.id;
+}
+
 /**
  * POST /api/stripe/create-checkout-session
- * Creates a Stripe checkout session for a plan upgrade
+ * Creates a Stripe checkout session for FIRST-TIME subscription (no existing Stripe sub).
+ * If tenant already has a Stripe subscription, returns has_subscription=true so the
+ * frontend can use the upgrade-subscription endpoint instead.
  */
 router.post('/create-checkout-session', authMiddleware, async (req, res) => {
   try {
@@ -64,7 +130,21 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid billing cycle.' });
     }
 
-    const priceAmountFils = PLAN_PRICES[plan][billing_cycle];
+    // Check if tenant already has a Stripe subscription → route to upgrade instead
+    const [existingSub] = await query(
+      "SELECT stripe_subscription_id, stripe_customer_id, plan FROM subscriptions WHERE tenant_id = ? AND status = 'active' AND stripe_subscription_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+      [tenantId]
+    );
+
+    if (existingSub?.stripe_subscription_id) {
+      return res.json({
+        success: true,
+        has_subscription: true,
+        current_plan: existingSub.plan,
+        message: 'You already have an active subscription. Use the upgrade endpoint for proration.',
+      });
+    }
+
     const planName = PLAN_NAMES[plan];
 
     // Get tenant info for metadata
@@ -73,28 +153,15 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Tenant not found' });
     }
 
+    // Get or create a persistent Stripe Price
+    const priceId = await getOrCreateStripePrice(plan, billing_cycle);
+
     const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
 
     const session = await stripe.checkout.sessions.create({
       payment_method_types: ['card'],
       mode: 'subscription',
-      line_items: [{
-        price_data: {
-          currency: 'aed',
-          product_data: {
-            name: `Traseallo ${planName}`,
-            description: `${planName} — ${billing_cycle === 'yearly' ? 'Annual' : 'Monthly'} subscription`,
-            metadata: {
-              plan_slug: plan,
-            },
-          },
-          unit_amount: priceAmountFils,
-          recurring: {
-            interval: billing_cycle === 'yearly' ? 'year' : 'month',
-          },
-        },
-        quantity: 1,
-      }],
+      line_items: [{ price: priceId, quantity: 1 }],
       metadata: {
         tenant_id: String(tenantId),
         plan: plan,
@@ -102,7 +169,7 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
         tenant_name: tenant.name,
       },
       customer_email: tenant.email || req.user?.email,
-      success_url: `${frontendUrl}/settings?tab=subscription&payment=success&plan=${plan}`,
+      success_url: `${frontendUrl}/settings?tab=subscription&payment=success&plan=${plan}&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${frontendUrl}/settings?tab=subscription&payment=cancelled`,
       allow_promotion_codes: true,
     });
@@ -118,9 +185,636 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
   }
 });
 
+// ─── Proration: Preview ──────────────────────────────────────
+
+/**
+ * POST /api/stripe/preview-upgrade
+ * Preview the prorated cost of switching to a new plan.
+ * Returns the exact amounts Stripe will charge (credit + charge = net).
+ */
+router.post('/preview-upgrade', authMiddleware, async (req, res) => {
+  try {
+    const { plan, billing_cycle = 'monthly' } = req.body;
+    const tenantId = req.tenantId;
+
+    if (!plan || !PLAN_PRICES[plan]) {
+      return res.status(400).json({ success: false, message: 'Invalid plan.' });
+    }
+
+    // Get current subscription
+    const [sub] = await query(
+      "SELECT id, plan, billing_cycle, stripe_subscription_id, stripe_customer_id FROM subscriptions WHERE tenant_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+      [tenantId]
+    );
+
+    if (!sub?.stripe_subscription_id) {
+      return res.json({
+        success: true,
+        has_subscription: false,
+        message: 'No active Stripe subscription. A full checkout is required.',
+        full_amount: PLAN_PRICES[plan][billing_cycle] / 100,
+        currency: 'AED',
+      });
+    }
+
+    // Plan level validation
+    const currentLevel = PLAN_PRICES[sub.plan]?.level || 0;
+    const newLevel = PLAN_PRICES[plan]?.level || 0;
+    const isUpgrade = newLevel > currentLevel;
+    const isDowngrade = newLevel < currentLevel;
+    const isSamePlan = plan === sub.plan && billing_cycle === (sub.billing_cycle || 'monthly');
+
+    if (isSamePlan) {
+      return res.status(400).json({ success: false, message: 'You are already on this plan and billing cycle.' });
+    }
+
+    // Retrieve the Stripe subscription to get the current item
+    const stripeSub = await stripe.subscriptions.retrieve(sub.stripe_subscription_id);
+    if (!stripeSub || stripeSub.status === 'canceled') {
+      return res.json({
+        success: true,
+        has_subscription: false,
+        message: 'Stripe subscription is no longer active. A full checkout is required.',
+        full_amount: PLAN_PRICES[plan][billing_cycle] / 100,
+        currency: 'AED',
+      });
+    }
+
+    const currentItem = stripeSub.items.data[0];
+    if (!currentItem) {
+      return res.status(500).json({ success: false, message: 'Subscription has no items.' });
+    }
+
+    // Get new price ID
+    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle);
+
+    // Preview the upcoming invoice with the proposed change
+    const prorationDate = Math.floor(Date.now() / 1000);
+
+    const upcomingInvoice = await stripe.invoices.createPreview({
+      customer: sub.stripe_customer_id,
+      subscription: sub.stripe_subscription_id,
+      subscription_details: {
+        items: [{
+          id: currentItem.id,
+          price: newPriceId,
+        }],
+        proration_date: prorationDate,
+      },
+    });
+
+    // Parse invoice line items for clear breakdown
+    // In Stripe v20+, type/proration may be undefined on createPreview lines
+    // Detect proration items by description pattern as fallback
+    const lines = upcomingInvoice.lines.data.map(line => ({
+      description: line.description,
+      amount: line.amount / 100,
+      currency: 'AED',
+      proration: line.type === 'invoiceitem' || !!line.proration || (line.description && (line.description.includes('Unused time') || line.description.includes('Remaining time'))),
+    }));
+
+    // Separate proration items from the next cycle charge
+    const prorationItems = lines.filter(l => l.proration);
+    const recurringItems = lines.filter(l => !l.proration);
+
+    const creditAmount = prorationItems.filter(l => l.amount < 0).reduce((sum, l) => sum + l.amount, 0);
+    const chargeAmount = prorationItems.filter(l => l.amount > 0).reduce((sum, l) => sum + l.amount, 0);
+    const prorationNet = prorationItems.reduce((sum, l) => sum + l.amount, 0);
+
+    // Amount due now (proration only — the recurring charge is for next cycle)
+    const amountDueNow = Math.max(0, prorationNet);
+
+    // Current period end (when the full new price kicks in)
+    const periodEndTs = stripeSub.current_period_end;
+    const periodEnd = periodEndTs ? new Date(periodEndTs * 1000) : new Date();
+    const periodFormatted = isNaN(periodEnd.getTime())
+      ? 'Next billing cycle'
+      : periodEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+
+    return res.json({
+      success: true,
+      has_subscription: true,
+      is_upgrade: isUpgrade,
+      is_downgrade: isDowngrade,
+      current_plan: sub.plan,
+      current_plan_name: PLAN_NAMES[sub.plan] || sub.plan,
+      new_plan: plan,
+      new_plan_name: PLAN_NAMES[plan] || plan,
+      billing_cycle,
+      proration: {
+        credit: parseFloat(creditAmount.toFixed(2)),      // negative number (unused current plan)
+        charge: parseFloat(chargeAmount.toFixed(2)),      // positive number (remaining new plan)
+        net: parseFloat(prorationNet.toFixed(2)),          // net difference
+        amount_due_now: parseFloat(amountDueNow.toFixed(2)),
+      },
+      next_cycle: {
+        amount: PLAN_PRICES[plan][billing_cycle] / 100,
+        date: periodEnd.toISOString(),
+        date_formatted: periodFormatted,
+      },
+      line_items: lines,
+      proration_date: prorationDate,
+      currency: 'AED',
+    });
+  } catch (err) {
+    console.error('[Stripe] Preview upgrade error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to preview upgrade: ' + err.message });
+  }
+});
+
+// ─── Proration: Execute Upgrade ──────────────────────────────
+
+/**
+ * POST /api/stripe/upgrade-subscription
+ * Upgrade (or downgrade) an existing Stripe subscription in-place with proration.
+ * Stripe calculates the prorated difference and charges/credits immediately.
+ */
+router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
+  try {
+    const { plan, billing_cycle = 'monthly', proration_date } = req.body;
+    const tenantId = req.tenantId;
+
+    if (!plan || !PLAN_PRICES[plan]) {
+      return res.status(400).json({ success: false, message: 'Invalid plan.' });
+    }
+
+    // Get current subscription
+    const [sub] = await query(
+      "SELECT id, plan, billing_cycle, stripe_subscription_id, stripe_customer_id FROM subscriptions WHERE tenant_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+      [tenantId]
+    );
+
+    if (!sub?.stripe_subscription_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'No active Stripe subscription found. Please use checkout for first-time subscription.',
+        needs_checkout: true,
+      });
+    }
+
+    const currentLevel = PLAN_PRICES[sub.plan]?.level || 0;
+    const newLevel = PLAN_PRICES[plan]?.level || 0;
+    const isUpgrade = newLevel > currentLevel;
+
+    // Retrieve the Stripe subscription
+    const stripeSub = await stripe.subscriptions.retrieve(sub.stripe_subscription_id);
+    if (!stripeSub || stripeSub.status === 'canceled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Stripe subscription is no longer active. Please use checkout.',
+        needs_checkout: true,
+      });
+    }
+
+    const currentItem = stripeSub.items.data[0];
+    if (!currentItem) {
+      return res.status(500).json({ success: false, message: 'Subscription has no items.' });
+    }
+
+    // Get new price ID
+    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle);
+
+    // Build update params
+    const updateParams = {
+      items: [{
+        id: currentItem.id,
+        price: newPriceId,
+      }],
+      proration_behavior: 'always_invoice',   // generate & collect proration immediately
+      metadata: {
+        ...stripeSub.metadata,
+        plan: plan,
+        billing_cycle: billing_cycle,
+        previous_plan: sub.plan,
+        upgraded_at: new Date().toISOString(),
+      },
+    };
+
+    // Use the same proration_date from preview for consistency
+    if (proration_date) {
+      updateParams.proration_date = proration_date;
+    }
+
+    // Execute the subscription update
+    const updatedSub = await stripe.subscriptions.update(sub.stripe_subscription_id, updateParams);
+
+    // Activate new plan in our database (keep current_period_end from Stripe)
+    const planConfig = PLAN_PRICES[plan];
+    const periodEnd = new Date(updatedSub.current_period_end * 1000);
+
+    await execute(
+      `UPDATE subscriptions SET 
+        plan = ?, status = 'active', max_users = ?, billing_cycle = ?,
+        price_monthly = ?, price_yearly = ?,
+        current_period_end = ?
+      WHERE id = ?`,
+      [plan, planConfig.max_users, billing_cycle,
+       planConfig.monthly / 100, planConfig.yearly / 100,
+       periodEnd,
+       sub.id]
+    );
+
+    console.log(`[Stripe] Tenant ${tenantId} ${isUpgrade ? 'upgraded' : 'changed'} from ${sub.plan} to ${plan} (${billing_cycle}) with proration`);
+
+    // Log to platform_invoices (billing audit)
+    try {
+      await logBillingAudit(tenantId, sub.id, {
+        type: isUpgrade ? 'proration_upgrade' : 'proration_change',
+        previous_plan: sub.plan,
+        new_plan: plan,
+        billing_cycle,
+        stripe_subscription_id: sub.stripe_subscription_id,
+      });
+    } catch (auditErr) {
+      console.error('[Stripe] Billing audit log failed:', auditErr.message);
+    }
+
+    // Send invoice email (non-blocking)
+    sendProrationInvoiceEmail(tenantId, sub.plan, plan, billing_cycle, planConfig, isUpgrade).catch(err => {
+      console.error('[Stripe] Failed to send proration invoice email:', err.message);
+    });
+
+    return res.json({
+      success: true,
+      message: isUpgrade
+        ? `Upgraded to ${PLAN_NAMES[plan]}! Prorated charge applied for the remaining billing period.`
+        : `Plan changed to ${PLAN_NAMES[plan]}. Prorated adjustment applied.`,
+      plan,
+      billing_cycle,
+      is_upgrade: isUpgrade,
+      current_period_end: periodEnd.toISOString(),
+    });
+  } catch (err) {
+    console.error('[Stripe] Upgrade subscription error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to upgrade subscription: ' + err.message });
+  }
+});
+
+// ─── Billing Audit Log ───────────────────────────────────────
+
+/**
+ * Store a billing event in platform_invoices for audit trail.
+ */
+async function logBillingAudit(tenantId, subscriptionId, details) {
+  const invoiceNumber = `PRO-${tenantId}-${Date.now().toString(36).toUpperCase()}`;
+  const notes = JSON.stringify(details);
+
+  await execute(
+    `INSERT INTO platform_invoices (tenant_id, subscription_id, invoice_number, amount, currency, status, billing_period_start, billing_period_end, paid_at, payment_method, notes)
+     VALUES (?, ?, ?, 0, 'AED', 'paid', CURDATE(), CURDATE(), NOW(), 'stripe_proration', ?)`,
+    [tenantId, subscriptionId, invoiceNumber, notes]
+  );
+
+  console.log(`[Billing Audit] ${invoiceNumber} — ${details.type}: ${details.previous_plan} → ${details.new_plan}`);
+}
+
+/**
+ * Shared: activate a plan for a tenant after confirmed payment
+ * Called by both webhook and verify-session endpoints (for first-time checkout)
+ */
+async function activatePlan(tenantId, plan, billingCycle, stripeSubscriptionId = null, stripeCustomerId = null) {
+  const planConfig = PLAN_PRICES[plan];
+  if (!planConfig) {
+    console.error(`[Stripe] activatePlan: unknown plan "${plan}"`);
+    return false;
+  }
+
+  const periodDays = billingCycle === 'yearly' ? 365 : 30;
+
+  const [existingSub] = await query(
+    'SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
+    [tenantId]
+  );
+
+  if (existingSub) {
+    await execute(
+      `UPDATE subscriptions SET 
+        plan = ?, status = 'active', max_users = ?, billing_cycle = ?,
+        price_monthly = ?, price_yearly = ?,
+        current_period_start = NOW(), current_period_end = DATE_ADD(NOW(), INTERVAL ? DAY),
+        stripe_subscription_id = COALESCE(?, stripe_subscription_id),
+        stripe_customer_id = COALESCE(?, stripe_customer_id)
+      WHERE id = ?`,
+      [plan, planConfig.max_users, billingCycle,
+       planConfig.monthly / 100, planConfig.yearly / 100,
+       periodDays,
+       stripeSubscriptionId, stripeCustomerId,
+       existingSub.id]
+    );
+  } else {
+    await execute(
+      `INSERT INTO subscriptions (tenant_id, plan, status, max_users, billing_cycle, price_monthly, price_yearly, started_at, current_period_start, current_period_end, stripe_subscription_id, stripe_customer_id)
+       VALUES (?, ?, 'active', ?, ?, ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?)`,
+      [tenantId, plan, planConfig.max_users, billingCycle,
+       planConfig.monthly / 100, planConfig.yearly / 100,
+       periodDays,
+       stripeSubscriptionId, stripeCustomerId]
+    );
+  }
+
+  // Update tenant status to active
+  await execute('UPDATE tenants SET status = "active" WHERE id = ?', [tenantId]);
+
+  // Reactivate all users (in case they were deactivated during trial_expired/suspended)
+  await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [tenantId]);
+
+  console.log(`[Stripe] Tenant ${tenantId} activated ${plan} (${billingCycle})`);
+
+  // Log billing audit for new subscription
+  try {
+    const [subRow] = await query('SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1', [tenantId]);
+    await logBillingAudit(tenantId, subRow?.id, {
+      type: 'new_subscription',
+      previous_plan: null,
+      new_plan: plan,
+      billing_cycle: billingCycle,
+      stripe_subscription_id: stripeSubscriptionId,
+    });
+  } catch (auditErr) {
+    console.error('[Stripe] Billing audit log failed:', auditErr.message);
+  }
+
+  // Send invoice emails (non-blocking — don't fail the activation)
+  sendInvoiceEmails(tenantId, plan, billingCycle, planConfig).catch(err => {
+    console.error('[Stripe] Failed to send invoice emails:', err.message);
+  });
+
+  return true;
+}
+
+// Export activatePlan for use in standalone webhook handler
+export { activatePlan };
+
+/**
+ * Send invoice email to both company email and all tenant admins after payment.
+ */
+async function sendInvoiceEmails(tenantId, plan, billingCycle, planConfig) {
+  const recipients = await getInvoiceRecipients(tenantId);
+  if (recipients.size === 0) return;
+
+  const [tenant] = await query('SELECT id, name, slug, email FROM tenants WHERE id = ?', [tenantId]);
+  if (!tenant) return;
+  const admins = await query("SELECT email, full_name FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
+
+  const planName = PLAN_NAMES[plan] || plan;
+  const priceAED = billingCycle === 'yearly'
+    ? (planConfig.yearly / 100).toFixed(2)
+    : (planConfig.monthly / 100).toFixed(2);
+  const cycleLabel = billingCycle === 'yearly' ? 'Annual' : 'Monthly';
+  const invoiceNumber = `INV-${tenantId}-${Date.now().toString(36).toUpperCase()}`;
+  const invoiceDate = new Date().toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+  const periodEnd = new Date();
+  periodEnd.setDate(periodEnd.getDate() + (billingCycle === 'yearly' ? 365 : 30));
+  const nextBillingDate = periodEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+
+  const branding = await getTenantBranding(tenantId);
+
+  const bodyHtml = `
+    <p style="margin:0 0 20px;font-size:15px;color:#374151;">
+      Hi <strong>${admins[0]?.full_name || tenant.name}</strong>,
+    </p>
+    <p style="margin:0 0 24px;font-size:14px;color:#6b7280;">
+      Thank you for your payment! Your plan has been successfully activated.
+      Below is your invoice for your records.
+    </p>
+    ${buildInvoiceBoxHtml(invoiceNumber, invoiceDate, tenant.name, [
+      { description: `Traseallo ${planName}`, cycle: cycleLabel, amount: `AED ${priceAED}` },
+    ], `AED ${priceAED}`)}
+    <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:18px 22px;margin:0 0 24px;">
+      <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#166534;">&#10003; Plan Activated: ${planName}</p>
+      <p style="margin:0;font-size:13px;color:#166534;">
+        Users: up to <strong>${planConfig.max_users}</strong> &nbsp;&bull;&nbsp;
+        Orders: up to <strong>${planConfig.max_orders?.toLocaleString() || 'unlimited'}/mo</strong> &nbsp;&bull;&nbsp;
+        Next billing: <strong>${nextBillingDate}</strong>
+      </p>
+    </div>
+    ${buildContactLineHtml()}`;
+
+  const html = buildEmailTemplate({ branding, accentColor: '#f97316', title: '&#127881; Payment Confirmed — Invoice', subtitle: `Invoice ${invoiceNumber}`, bodyHtml, footerName: branding.name, isSystem: branding.isSystem });
+  const subject = `Payment Invoice — ${planName} (${cycleLabel}) — ${tenant.name}`;
+
+  return broadcastEmail(recipients, subject, html, tenantId);
+}
+
+/**
+ * Send proration invoice email after an in-place upgrade.
+ */
+async function sendProrationInvoiceEmail(tenantId, previousPlan, newPlan, billingCycle, planConfig, isUpgrade) {
+  const recipients = await getInvoiceRecipients(tenantId);
+  if (recipients.size === 0) return;
+
+  const [tenant] = await query('SELECT id, name, slug, email FROM tenants WHERE id = ?', [tenantId]);
+  if (!tenant) return;
+  const admins = await query("SELECT email, full_name FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
+
+  const prevName = PLAN_NAMES[previousPlan] || previousPlan;
+  const newName = PLAN_NAMES[newPlan] || newPlan;
+  const cycleLabel = billingCycle === 'yearly' ? 'Annual' : 'Monthly';
+  const newPriceAED = (planConfig[billingCycle] / 100).toFixed(2);
+  const invoiceNumber = `PRO-${tenantId}-${Date.now().toString(36).toUpperCase()}`;
+  const invoiceDate = new Date().toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+
+  const branding = await getTenantBranding(tenantId);
+
+  const bodyHtml = `
+    <p style="margin:0 0 20px;font-size:15px;color:#374151;">
+      Hi <strong>${admins[0]?.full_name || tenant.name}</strong>,
+    </p>
+    <p style="margin:0 0 24px;font-size:14px;color:#6b7280;">
+      Your plan has been ${isUpgrade ? 'upgraded' : 'changed'} from <strong>${prevName}</strong> to <strong>${newName}</strong>.
+      Stripe has automatically calculated the prorated difference for the remaining billing period.
+    </p>
+
+    <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:18px 22px;margin:0 0 24px;">
+      <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#1e40af;">&#128260; Proration Applied</p>
+      <p style="margin:0;font-size:13px;color:#1e40af;">
+        You were only charged the <strong>prorated difference</strong> for the remaining days in this billing period.
+        Your next full billing cycle will be at the new plan rate of <strong>AED ${newPriceAED}/${billingCycle === 'yearly' ? 'year' : 'month'}</strong>.
+      </p>
+    </div>
+
+    ${buildInvoiceBoxHtml(invoiceNumber, invoiceDate, tenant.name, [
+      { description: `${prevName} → ${newName}`, cycle: `Prorated (${cycleLabel})`, amount: 'See Stripe receipt' },
+    ], 'Prorated — see Stripe receipt')}
+
+    <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:18px 22px;margin:0 0 24px;">
+      <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#166534;">&#10003; Now Active: ${newName}</p>
+      <p style="margin:0;font-size:13px;color:#166534;">
+        Users: up to <strong>${planConfig.max_users}</strong> &nbsp;&bull;&nbsp;
+        Orders: up to <strong>${planConfig.max_orders?.toLocaleString() || 'unlimited'}/mo</strong>
+      </p>
+    </div>
+
+    <p style="margin:0 0 10px;font-size:13px;color:#6b7280;text-align:center;">
+      A detailed receipt from Stripe has also been sent to your billing email.
+    </p>
+    ${buildContactLineHtml()}`;
+
+  const html = buildEmailTemplate({ branding, accentColor: '#8b5cf6', title: isUpgrade ? '&#128640; Plan Upgraded — Prorated Invoice' : '&#128260; Plan Changed — Prorated Invoice', subtitle: `Invoice ${invoiceNumber}`, bodyHtml, footerName: branding.name, isSystem: branding.isSystem });
+  const subject = `Plan ${isUpgrade ? 'Upgrade' : 'Change'} Invoice — ${prevName} → ${newName} — ${tenant.name}`;
+
+  return broadcastEmail(recipients, subject, html, tenantId);
+}
+
+// ─── Email Helpers ───────────────────────────────────────────
+
+/**
+ * Get deduplicated recipient set: company email + tenant email + admin emails
+ */
+async function getInvoiceRecipients(tenantId) {
+  const [tenant] = await query('SELECT email FROM tenants WHERE id = ?', [tenantId]);
+  const admins = await query("SELECT email FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
+  const companyEmail = config.smtp.from || config.smtp.user;
+  const recipients = new Set();
+  if (companyEmail) recipients.add(companyEmail);
+  if (tenant?.email) recipients.add(tenant.email);
+  for (const a of admins) { if (a.email) recipients.add(a.email); }
+  return recipients;
+}
+
+/**
+ * Send an email to all recipients in a set.
+ */
+async function broadcastEmail(recipients, subject, html, tenantId) {
+  const results = [];
+  for (const to of recipients) {
+    const result = await sendEmail({ to, subject, html, tenantId });
+    results.push({ to, ...result });
+    console.log(`[Invoice Email] ${result.success ? '✅' : '❌'} Sent to ${to}`);
+  }
+  return results;
+}
+
+/**
+ * Build a reusable invoice table HTML block.
+ */
+function buildInvoiceBoxHtml(invoiceNumber, invoiceDate, companyName, lineItems, totalLabel) {
+  const rows = lineItems.map(item => `
+    <tr>
+      <td style="padding:14px;font-size:14px;color:#1e293b;font-weight:600;">${item.description}</td>
+      <td align="center" style="padding:14px;font-size:14px;color:#6b7280;">${item.cycle}</td>
+      <td align="right" style="padding:14px;font-size:14px;color:#1e293b;font-weight:600;">${item.amount}</td>
+    </tr>`).join('');
+
+  return `
+    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:28px;margin:0 0 24px;">
+      <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 20px;">
+        <tr>
+          <td style="font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;">Invoice Number</td>
+          <td align="right" style="font-size:14px;font-weight:700;color:#1e293b;">${invoiceNumber}</td>
+        </tr>
+        <tr>
+          <td style="padding-top:8px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;">Date</td>
+          <td align="right" style="padding-top:8px;font-size:14px;color:#1e293b;">${invoiceDate}</td>
+        </tr>
+        <tr>
+          <td style="padding-top:8px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;">Company</td>
+          <td align="right" style="padding-top:8px;font-size:14px;color:#1e293b;">${companyName}</td>
+        </tr>
+      </table>
+      <div style="border-top:1px solid #e2e8f0;margin:0 0 16px;"></div>
+      <table width="100%" cellpadding="0" cellspacing="0">
+        <tr style="background:#e2e8f0;border-radius:6px;">
+          <td style="padding:10px 14px;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;border-radius:6px 0 0 6px;">Description</td>
+          <td align="center" style="padding:10px 14px;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;">Cycle</td>
+          <td align="right" style="padding:10px 14px;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;border-radius:0 6px 6px 0;">Amount</td>
+        </tr>
+        ${rows}
+      </table>
+      <div style="border-top:2px solid #f97316;margin:16px 0 0;padding:14px 0 0;">
+        <table width="100%" cellpadding="0" cellspacing="0">
+          <tr>
+            <td style="font-size:15px;font-weight:700;color:#1e293b;">Total</td>
+            <td align="right" style="font-size:20px;font-weight:800;color:#f97316;">${totalLabel}</td>
+          </tr>
+        </table>
+      </div>
+    </div>`;
+}
+
+function buildContactLineHtml() {
+  return `<p style="margin:0;font-size:13px;color:#94a3b8;text-align:center;">
+      If you have any questions about this invoice, contact us at
+      <a href="mailto:info@traseallo.com" style="color:#f97316;">info@traseallo.com</a>
+      or WhatsApp <a href="https://wa.me/971503920037" style="color:#f97316;">+971 50 392 0037</a>.
+    </p>`;
+}
+
+/**
+ * POST /api/stripe/verify-session
+ * Called by frontend after returning from Stripe Checkout redirect.
+ * Retrieves the session from Stripe, verifies payment, and activates the plan.
+ * This is the RELIABLE path — webhooks are a backup.
+ */
+router.post('/verify-session', authMiddleware, async (req, res) => {
+  try {
+    const { session_id } = req.body;
+    const tenantId = req.tenantId;
+
+    if (!session_id) {
+      return res.status(400).json({ success: false, message: 'Missing session_id' });
+    }
+
+    // Retrieve the full checkout session from Stripe
+    const session = await stripe.checkout.sessions.retrieve(session_id, {
+      expand: ['subscription'],
+    });
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Session not found' });
+    }
+
+    // Verify this session belongs to this tenant
+    const sessionTenantId = session.metadata?.tenant_id;
+    if (String(sessionTenantId) !== String(tenantId)) {
+      return res.status(403).json({ success: false, message: 'Session does not belong to this tenant' });
+    }
+
+    // Check payment status
+    if (session.payment_status !== 'paid') {
+      return res.status(400).json({
+        success: false,
+        message: `Payment not completed. Status: ${session.payment_status}`,
+        payment_status: session.payment_status,
+      });
+    }
+
+    const { plan, billing_cycle } = session.metadata || {};
+    if (!plan) {
+      return res.status(400).json({ success: false, message: 'No plan info in session metadata' });
+    }
+
+    // Activate the plan
+    const activated = await activatePlan(
+      tenantId,
+      plan,
+      billing_cycle || 'monthly',
+      session.subscription?.id || session.subscription || null,
+      session.customer || null,
+    );
+
+    if (!activated) {
+      return res.status(500).json({ success: false, message: 'Failed to activate plan' });
+    }
+
+    return res.json({
+      success: true,
+      message: `Plan upgraded to ${plan} successfully!`,
+      plan,
+      billing_cycle: billing_cycle || 'monthly',
+    });
+  } catch (err) {
+    console.error('[Stripe] Verify session error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to verify session: ' + err.message });
+  }
+});
+
 /**
  * POST /api/stripe/webhook
  * Handle Stripe webhook events (plan activation, cancellation, etc.)
+ * NOTE: The main webhook handler is registered in index.js BEFORE express.json()
+ *       to preserve the raw body for signature verification.
+ *       This router-level handler is a fallback for dev mode.
  */
 router.post('/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
   const sig = req.headers['stripe-signature'];
@@ -131,8 +825,8 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
     if (webhookSecret && sig) {
       event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
     } else {
-      // Dev mode — parse directly
-      event = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+      const bodyStr = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
+      event = JSON.parse(bodyStr);
     }
   } catch (err) {
     console.error('[Stripe Webhook] Signature verification failed:', err.message);
@@ -140,91 +834,111 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
   }
 
   try {
-    switch (event.type) {
-      case 'checkout.session.completed': {
-        const session = event.data.object;
-        const { tenant_id, plan, billing_cycle } = session.metadata || {};
-
-        if (tenant_id && plan) {
-          const planConfig = PLAN_PRICES[plan];
-          if (planConfig) {
-            // Update subscription
-            const [existingSub] = await query(
-              'SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
-              [tenant_id]
-            );
-
-            const periodDays = billing_cycle === 'yearly' ? 365 : 30;
-            
-            if (existingSub) {
-              await execute(
-                `UPDATE subscriptions SET 
-                  plan = ?, status = 'active', max_users = ?, billing_cycle = ?,
-                  price_monthly = ?, price_yearly = ?,
-                  current_period_start = NOW(), current_period_end = DATE_ADD(NOW(), INTERVAL ? DAY),
-                  stripe_subscription_id = ?, stripe_customer_id = ?
-                WHERE id = ?`,
-                [plan, planConfig.max_users, billing_cycle,
-                 planConfig.monthly / 100, planConfig.yearly / 100,
-                 periodDays,
-                 session.subscription || null, session.customer || null,
-                 existingSub.id]
-              );
-            } else {
-              await execute(
-                `INSERT INTO subscriptions (tenant_id, plan, status, max_users, billing_cycle, price_monthly, price_yearly, started_at, current_period_start, current_period_end, stripe_subscription_id, stripe_customer_id)
-                 VALUES (?, ?, 'active', ?, ?, ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?)`,
-                [tenant_id, plan, planConfig.max_users, billing_cycle,
-                 planConfig.monthly / 100, planConfig.yearly / 100,
-                 periodDays,
-                 session.subscription || null, session.customer || null]
-              );
-            }
-
-            // Update tenant status to active
-            await execute('UPDATE tenants SET status = "active" WHERE id = ?', [tenant_id]);
-
-            console.log(`[Stripe] Tenant ${tenant_id} upgraded to ${plan} (${billing_cycle})`);
-          }
-        }
-        break;
-      }
-
-      case 'customer.subscription.deleted': {
-        const subscription = event.data.object;
-        // Find tenant by stripe subscription ID
-        const [sub] = await query(
-          'SELECT tenant_id FROM subscriptions WHERE stripe_subscription_id = ?',
-          [subscription.id]
-        );
-        if (sub) {
-          await execute(
-            "UPDATE subscriptions SET status = 'cancelled' WHERE stripe_subscription_id = ?",
-            [subscription.id]
-          );
-          console.log(`[Stripe] Subscription cancelled for tenant ${sub.tenant_id}`);
-        }
-        break;
-      }
-
-      case 'invoice.payment_failed': {
-        const invoice = event.data.object;
-        const [sub] = await query(
-          'SELECT tenant_id FROM subscriptions WHERE stripe_customer_id = ?',
-          [invoice.customer]
-        );
-        if (sub) {
-          console.log(`[Stripe] Payment failed for tenant ${sub.tenant_id}`);
-        }
-        break;
-      }
-    }
+    await handleStripeEvent(event);
   } catch (err) {
     console.error('[Stripe Webhook] Processing error:', err.message);
   }
 
   res.json({ received: true });
 });
+
+/**
+ * Shared event handler used by both the standalone webhook (index.js) and the router handler.
+ * Handles: checkout completion, subscription updates, cancellation, payment failures.
+ */
+export async function handleStripeEvent(event) {
+  switch (event.type) {
+    case 'checkout.session.completed': {
+      const session = event.data.object;
+      const { tenant_id, plan, billing_cycle } = session.metadata || {};
+      if (tenant_id && plan) {
+        await activatePlan(tenant_id, plan, billing_cycle || 'monthly', session.subscription || null, session.customer || null);
+      }
+      break;
+    }
+
+    case 'customer.subscription.updated': {
+      // Handles proration subscription updates from Stripe
+      const subscription = event.data.object;
+      const [sub] = await query(
+        'SELECT tenant_id, plan FROM subscriptions WHERE stripe_subscription_id = ?',
+        [subscription.id]
+      );
+      if (sub) {
+        const newPlan = subscription.metadata?.plan;
+        const newCycle = subscription.metadata?.billing_cycle;
+        if (newPlan && newPlan !== sub.plan) {
+          const planConfig = PLAN_PRICES[newPlan];
+          if (planConfig) {
+            const periodEnd = new Date(subscription.current_period_end * 1000);
+            await execute(
+              `UPDATE subscriptions SET plan = ?, max_users = ?, billing_cycle = ?,
+                price_monthly = ?, price_yearly = ?, current_period_end = ?, status = 'active'
+               WHERE stripe_subscription_id = ?`,
+              [newPlan, planConfig.max_users, newCycle || 'monthly',
+               planConfig.monthly / 100, planConfig.yearly / 100,
+               periodEnd, subscription.id]
+            );
+            console.log(`[Stripe Webhook] Subscription updated for tenant ${sub.tenant_id}: ${sub.plan} → ${newPlan}`);
+          }
+        }
+      }
+      break;
+    }
+
+    case 'customer.subscription.deleted': {
+      const subscription = event.data.object;
+      const [sub] = await query(
+        'SELECT tenant_id FROM subscriptions WHERE stripe_subscription_id = ?',
+        [subscription.id]
+      );
+      if (sub) {
+        await execute(
+          "UPDATE subscriptions SET status = 'cancelled', cancelled_at = NOW() WHERE stripe_subscription_id = ?",
+          [subscription.id]
+        );
+        console.log(`[Stripe] Subscription cancelled for tenant ${sub.tenant_id}`);
+      }
+      break;
+    }
+
+    case 'invoice.paid': {
+      // Log all paid invoices (including proration invoices) for audit trail
+      const invoice = event.data.object;
+      const [sub] = await query(
+        'SELECT id, tenant_id FROM subscriptions WHERE stripe_customer_id = ?',
+        [invoice.customer]
+      );
+      if (sub && invoice.amount_paid > 0) {
+        try {
+          await logBillingAudit(sub.tenant_id, sub.id, {
+            type: 'stripe_invoice_paid',
+            stripe_invoice_id: invoice.id,
+            amount: invoice.amount_paid / 100,
+            currency: invoice.currency?.toUpperCase() || 'AED',
+          });
+        } catch (e) { /* ignore duplicate */ }
+      }
+      break;
+    }
+
+    case 'invoice.payment_failed': {
+      const invoice = event.data.object;
+      const [sub] = await query(
+        'SELECT tenant_id FROM subscriptions WHERE stripe_customer_id = ?',
+        [invoice.customer]
+      );
+      if (sub) {
+        await execute(
+          "UPDATE subscriptions SET status = 'past_due' WHERE stripe_customer_id = ? AND status IN ('active', 'trialing')",
+          [invoice.customer]
+        );
+        console.log(`[Stripe] Payment failed for tenant ${sub.tenant_id} — marked as past_due`);
+      }
+      break;
+    }
+  }
+}
 
 /**
  * GET /api/stripe/subscription-status

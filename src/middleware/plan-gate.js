@@ -154,6 +154,9 @@ export async function loadSubscription(req, _res, next) {
         s.current_users,
         s.features AS sub_features,
         s.current_period_end,
+        s.trial_end AS sub_trial_end,
+        s.trial_start AS sub_trial_start,
+        s.trial_days AS sub_trial_days,
         p.id AS plan_id,
         p.name AS plan_name,
         p.slug AS plan_slug,
@@ -161,7 +164,7 @@ export async function loadSubscription(req, _res, next) {
         p.max_users AS plan_max_users,
         p.max_orders_per_month AS plan_max_orders
       FROM tenants t
-      LEFT JOIN subscriptions s ON s.tenant_id = t.id AND s.status = 'active'
+      LEFT JOIN subscriptions s ON s.tenant_id = t.id AND s.status IN ('active','trialing','trial_expired','past_due','suspended')
       LEFT JOIN plans p ON p.slug = s.plan AND p.is_active = 1
       WHERE t.id = ?
       LIMIT 1
@@ -184,12 +187,14 @@ export async function loadSubscription(req, _res, next) {
     } catch { subFeatures = null; }
     const hasAllOverride = subFeatures?.all === true;
 
-    // Calculate trial days remaining
+    // Calculate trial days remaining — prefer subscription.trial_end, fallback to tenant.trial_ends_at
     let trialDaysRemaining = null;
     let isTrialExpired = false;
-    if (row.tenant_status === 'trial' && row.trial_ends_at) {
+    const isTrialSub = row.subscription_status === 'trialing' || row.tenant_status === 'trial';
+    const trialEndDate = row.sub_trial_end || row.trial_ends_at;
+    if (isTrialSub && trialEndDate) {
       const now = new Date();
-      const trialEnd = new Date(row.trial_ends_at);
+      const trialEnd = new Date(trialEndDate);
       trialDaysRemaining = Math.ceil((trialEnd - now) / (1000 * 60 * 60 * 24));
       isTrialExpired = trialDaysRemaining < 0;
     }
@@ -208,9 +213,10 @@ export async function loadSubscription(req, _res, next) {
       display_name: PLAN_DISPLAY[planSlug] || planSlug,
       status: row.subscription_status || 'none',
       tenant_status: row.tenant_status,
-      is_trial: row.tenant_status === 'trial',
+      is_trial: isTrialSub,
       trial_days_remaining: trialDaysRemaining,
       trial_expired: isTrialExpired,
+      trial_end: trialEndDate || null,
       current_period_end: row.current_period_end,
       features: hasAllOverride ? PLAN_FEATURES.self_hosted : features,
       has_all_features: hasAllOverride,
@@ -240,12 +246,22 @@ function _defaultSubscription(plan = 'trial') {
     limits: { max_drivers: 10, max_users: 5, max_orders_per_month: 1000 },
     display_name: PLAN_DISPLAY[plan] || plan,
     is_trial: true,
+    trial_end: null,
     trial_days_remaining: null,
     bypass: false,
   };
 }
 
-/* ── checkTenantActive — block suspended/cancelled tenants ──── */
+/* ── checkTenantActive — block suspended/cancelled/trial_expired tenants ── */
+
+// Routes that must always pass through (billing, plan info, auth)
+const ALWAYS_ALLOW_PATHS = [
+  '/api/stripe',
+  '/api/plan-usage',
+  '/api/auth/logout',
+  '/api/auth/me',
+  '/api/auth/profile',
+];
 
 export function checkTenantActive() {
   return async (req, res, next) => {
@@ -256,7 +272,42 @@ export function checkTenantActive() {
     const sub = req.subscription;
     if (sub?.bypass) return next();
 
-    // Check tenant status
+    // Always allow billing/auth routes so users can upgrade or logout
+    const path = req.originalUrl || req.url || '';
+    if (ALWAYS_ALLOW_PATHS.some(p => path.startsWith(p))) return next();
+
+    // ─── Check subscription-level status first ───
+    const subStatus = sub?.status;
+
+    // Trial expired — hard block
+    if (subStatus === 'trial_expired' || (sub?.trial_expired && sub?.is_trial)) {
+      return res.status(403).json({
+        success: false,
+        upgrade_required: true,
+        trial_expired: true,
+        message: 'Your free trial has expired. Please upgrade to a paid plan to continue using the platform.',
+        current_plan: sub.plan,
+        trial_days_remaining: sub.trial_days_remaining,
+      });
+    }
+
+    // Past due — warn but allow limited access (grace period)
+    if (subStatus === 'past_due') {
+      res.set('X-Subscription-Warning', 'Your payment is past due. Please update your billing information.');
+    }
+
+    // Suspended subscription — hard block
+    if (subStatus === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        upgrade_required: true,
+        suspended: true,
+        message: 'Your subscription has been suspended due to non-payment. Please update your billing to restore access.',
+        current_plan: sub.plan,
+      });
+    }
+
+    // ─── Check tenant-level status ───
     if (sub?.tenant_status === 'suspended') {
       return res.status(403).json({
         success: false,
@@ -276,7 +327,7 @@ export function checkTenantActive() {
       });
     }
 
-    // Grace period: trial expired but within 7-day grace
+    // Grace period: trial expired but within 7-day grace (legacy check via tenant.trial_ends_at)
     if (sub?.trial_expired && sub?.trial_days_remaining !== null) {
       const daysOverdue = Math.abs(sub.trial_days_remaining);
       if (daysOverdue > 7) {
@@ -388,16 +439,12 @@ export function checkLimit(limitType) {
           label = 'Orders this month';
           break;
         }
-        case 'max_drivers': {
-          current = usage.active_drivers;
-          max = limits.max_drivers || 10;
-          label = 'Active drivers';
-          break;
-        }
+        case 'max_drivers':
         case 'max_users': {
+          // Drivers and users are unified — both check total users count
           current = usage.active_users;
           max = limits.max_users || 5;
-          label = 'Active users';
+          label = 'Users (including drivers)';
           break;
         }
         default:
@@ -437,24 +484,27 @@ export async function getUsageStats(tenantId) {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 19).replace('T', ' ');
 
-  const [[orderCount], [driverCount], [userCount]] = await Promise.all([
+  const [[orderCount], [userCount], [driverRoleCount]] = await Promise.all([
     query(
       'SELECT COUNT(*) AS cnt FROM orders WHERE tenant_id = ? AND created_at >= ?',
       [tenantId, monthStart]
     ),
     query(
-      "SELECT COUNT(*) AS cnt FROM drivers WHERE tenant_id = ? AND status = 'active'",
+      'SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND is_active = 1',
       [tenantId]
     ),
     query(
-      'SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND is_active = 1',
+      "SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND is_active = 1 AND role = 'driver'",
       [tenantId]
     ),
   ]);
 
+  // Drivers and users are unified — all are "users" in the users table.
+  // active_users = total active users (admins + dispatchers + drivers)
+  // active_drivers = subset of users with role='driver' (for display only)
   return {
     orders_this_month: orderCount?.cnt || 0,
-    active_drivers: driverCount?.cnt || 0,
+    active_drivers: driverRoleCount?.cnt || 0,
     active_users: userCount?.cnt || 0,
   };
 }
@@ -484,6 +534,7 @@ export async function getPlanUsageHandler(req, res) {
         status: sub.status,
         tenant_status: sub.tenant_status,
         is_trial: sub.is_trial,
+        trial_end: sub.trial_end || null,
         trial_days_remaining: sub.trial_days_remaining,
         trial_expired: sub.trial_expired,
         current_period_end: sub.current_period_end,
@@ -493,9 +544,8 @@ export async function getPlanUsageHandler(req, res) {
           orders_this_month: usage.orders_this_month,
           orders_limit: sub.limits.max_orders_per_month,
           orders_pct: Math.round((usage.orders_this_month / (sub.limits.max_orders_per_month || 1)) * 100),
+          // Drivers are a subset of users — unified under one "Users" limit
           active_drivers: usage.active_drivers,
-          drivers_limit: sub.limits.max_drivers,
-          drivers_pct: Math.round((usage.active_drivers / (sub.limits.max_drivers || 1)) * 100),
           active_users: usage.active_users,
           users_limit: sub.limits.max_users,
           users_pct: Math.round((usage.active_users / (sub.limits.max_users || 1)) * 100),

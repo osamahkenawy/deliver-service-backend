@@ -307,6 +307,193 @@ router.post('/tenants/:id/toggle-status', verifySuperAdmin, async (req, res) => 
   }
 });
 
+/* ── Trial Management Endpoints (Scenario 8) ─────────────────── */
+
+// POST /super-admin/tenants/:id/extend-trial — extend a tenant's trial
+router.post('/tenants/:id/extend-trial', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+    const { days } = req.body;
+    const extensionDays = parseInt(days, 10);
+
+    if (!extensionDays || extensionDays < 1 || extensionDays > 90) {
+      return res.status(400).json({ success: false, message: 'Days must be between 1 and 90' });
+    }
+
+    // Get current subscription
+    const [sub] = await query(
+      'SELECT id, trial_end, trial_days, status FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
+      [tenantId]
+    );
+
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'No subscription found for this tenant' });
+    }
+
+    // Calculate new trial_end: extend from current trial_end or from NOW if expired
+    const baseDate = sub.trial_end && new Date(sub.trial_end) > new Date() 
+      ? new Date(sub.trial_end) 
+      : new Date();
+    const newTrialEnd = new Date(baseDate);
+    newTrialEnd.setDate(newTrialEnd.getDate() + extensionDays);
+
+    const newTotalDays = (sub.trial_days || 7) + extensionDays;
+
+    await execute(
+      `UPDATE subscriptions 
+       SET trial_end = ?, trial_days = ?, trial_extended = 1, status = 'trialing'
+       WHERE id = ?`,
+      [newTrialEnd, newTotalDays, sub.id]
+    );
+
+    // Also restore tenant status if it was expired/suspended
+    await execute(
+      "UPDATE tenants SET status = 'trial', trial_ends_at = ? WHERE id = ? AND status IN ('trial_expired', 'suspended', 'trial')",
+      [newTrialEnd, tenantId]
+    );
+
+    // Reactivate users if they were deactivated
+    await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [tenantId]);
+
+    console.log(`[SuperAdmin] Extended trial for tenant ${tenantId} by ${extensionDays} days → ends ${newTrialEnd.toISOString()}`);
+
+    res.json({
+      success: true,
+      message: `Trial extended by ${extensionDays} days`,
+      trial_end: newTrialEnd,
+      total_trial_days: newTotalDays,
+    });
+  } catch (error) {
+    console.error('Extend trial error:', error);
+    res.status(500).json({ error: 'Failed to extend trial' });
+  }
+});
+
+// POST /super-admin/tenants/:id/stop-trial — immediately expire a tenant's trial
+router.post('/tenants/:id/stop-trial', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+
+    const [sub] = await query(
+      "SELECT id, status FROM subscriptions WHERE tenant_id = ? AND status = 'trialing' ORDER BY id DESC LIMIT 1",
+      [tenantId]
+    );
+
+    if (!sub) {
+      return res.status(400).json({ success: false, message: 'No active trial found for this tenant' });
+    }
+
+    await execute(
+      "UPDATE subscriptions SET status = 'trial_expired', trial_end = NOW() WHERE id = ?",
+      [sub.id]
+    );
+    await execute(
+      "UPDATE tenants SET status = 'trial_expired' WHERE id = ?",
+      [tenantId]
+    );
+
+    console.log(`[SuperAdmin] Stopped trial for tenant ${tenantId}`);
+
+    res.json({ success: true, message: 'Trial stopped — tenant is now in trial_expired state' });
+  } catch (error) {
+    console.error('Stop trial error:', error);
+    res.status(500).json({ error: 'Failed to stop trial' });
+  }
+});
+
+// POST /super-admin/tenants/:id/activate-plan — convert trial/expired tenant to active paid plan
+router.post('/tenants/:id/activate-plan', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+    const { plan } = req.body;
+
+    const validPlans = ['starter', 'professional', 'enterprise', 'self_hosted'];
+    if (!plan || !validPlans.includes(plan)) {
+      return res.status(400).json({ success: false, message: `Plan must be one of: ${validPlans.join(', ')}` });
+    }
+
+    // Update or create subscription
+    const [existingSub] = await query(
+      'SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
+      [tenantId]
+    );
+
+    const periodEnd = new Date();
+    periodEnd.setFullYear(periodEnd.getFullYear() + 1); // 1 year default
+
+    if (existingSub) {
+      await execute(
+        `UPDATE subscriptions 
+         SET plan = ?, status = 'active', current_period_end = ?, trial_end = NULL
+         WHERE id = ?`,
+        [plan, periodEnd, existingSub.id]
+      );
+    } else {
+      await execute(
+        `INSERT INTO subscriptions (tenant_id, plan, status, current_period_end, max_users, created_at) 
+         VALUES (?, ?, 'active', ?, 10, NOW())`,
+        [tenantId, plan, periodEnd]
+      );
+    }
+
+    // Activate tenant
+    await execute("UPDATE tenants SET status = 'active' WHERE id = ?", [tenantId]);
+    await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [tenantId]);
+
+    console.log(`[SuperAdmin] Activated plan '${plan}' for tenant ${tenantId}`);
+
+    res.json({ success: true, message: `Tenant activated with ${plan} plan`, plan });
+  } catch (error) {
+    console.error('Activate plan error:', error);
+    res.status(500).json({ error: 'Failed to activate plan' });
+  }
+});
+
+// GET /super-admin/tenants/:id/trial-status — detailed trial info for a tenant
+router.get('/tenants/:id/trial-status', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+
+    const [sub] = await query(
+      `SELECT s.*, t.name, t.email, t.status AS tenant_status, t.trial_ends_at,
+              DATEDIFF(s.trial_end, NOW()) AS days_remaining,
+              DATEDIFF(NOW(), s.trial_start) AS days_used
+       FROM subscriptions s
+       JOIN tenants t ON t.id = s.tenant_id
+       WHERE s.tenant_id = ?
+       ORDER BY s.id DESC LIMIT 1`,
+      [tenantId]
+    );
+
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'No subscription found' });
+    }
+
+    res.json({
+      success: true,
+      trial: {
+        subscription_id: sub.id,
+        plan: sub.plan,
+        status: sub.status,
+        tenant_status: sub.tenant_status,
+        trial_start: sub.trial_start,
+        trial_end: sub.trial_end,
+        trial_days: sub.trial_days,
+        trial_extended: !!sub.trial_extended,
+        days_remaining: sub.days_remaining,
+        days_used: sub.days_used,
+        is_trialing: sub.status === 'trialing',
+        is_expired: sub.status === 'trial_expired',
+        tenant_email: sub.email,
+        tenant_name: sub.name,
+      },
+    });
+  } catch (error) {
+    console.error('Get trial status error:', error);
+    res.status(500).json({ error: 'Failed to get trial status' });
+  }
+});
+
 // Set max users for tenant (stored in subscriptions table)
 router.post('/tenants/:id/max-users', verifySuperAdmin, async (req, res) => {
   try {

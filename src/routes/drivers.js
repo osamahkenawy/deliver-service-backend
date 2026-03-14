@@ -231,20 +231,20 @@ async function createDriverAccount(tenantId, { full_name, phone, email, password
 // POST /api/drivers
 router.post('/', async (req, res) => {
   try {
-    // D.2 — Check driver limit before creating
+    // D.2 — Check user limit before creating (drivers count as users)
     if (req.subscription && !req.subscription.bypass) {
       const tenantId = req.tenantId || req.user?.tenant_id;
       const usage = await getUsageStats(tenantId);
-      const maxDrivers = req.subscription.limits?.max_drivers || 10;
-      if (usage.active_drivers >= maxDrivers) {
+      const maxUsers = req.subscription.limits?.max_users || 5;
+      if (usage.active_users >= maxUsers) {
         return res.status(403).json({
           success: false,
           upgrade_required: true,
-          limit_type: 'max_drivers',
-          current_usage: usage.active_drivers,
-          limit: maxDrivers,
+          limit_type: 'max_users',
+          current_usage: usage.active_users,
+          limit: maxUsers,
           current_plan: req.subscription.plan,
-          message: `Driver limit reached (${usage.active_drivers}/${maxDrivers}). Upgrade your plan for more drivers.`,
+          message: `User limit reached (${usage.active_users}/${maxUsers}). Drivers count as users. Upgrade your plan to add more.`,
         });
       }
     }

@@ -113,7 +113,29 @@ router.post('/login', async (req, res) => {
 
     const user = users[0];
     if (!user.is_active) return res.status(403).json({ success: false, message: 'Account is inactive' });
-    if (user.tenant_status === 'suspended') return res.status(403).json({ success: false, message: 'Account suspended' });
+    if (user.tenant_status === 'suspended') return res.status(403).json({ success: false, message: 'Account suspended. Your company account has been suspended. Please contact your administrator.' });
+
+    // Check subscription status for trial expired / payment issues
+    const [tenantSub] = await query(
+      'SELECT status, trial_end, plan FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
+      [user.tenant_id]
+    );
+    if (tenantSub) {
+      if (tenantSub.status === 'trial_expired') {
+        return res.status(403).json({
+          success: false,
+          subscription_blocked: true,
+          message: 'Your company\'s free trial has expired. Please ask your administrator to upgrade the plan.',
+        });
+      }
+      if (tenantSub.status === 'suspended') {
+        return res.status(403).json({
+          success: false,
+          subscription_blocked: true,
+          message: 'Your company\'s subscription is suspended due to a billing issue. Please contact your administrator.',
+        });
+      }
+    }
 
     const valid = await bcrypt.compare(password, user.password);
     if (!valid) return res.status(401).json({ success: false, message: 'Invalid credentials' });
@@ -275,6 +297,33 @@ router.post('/reset-password', async (req, res) => {
 
 // ── All routes below require authentication ──────────────────
 router.use(authMiddleware);
+
+// ── Subscription enforcement for driver app (Scenario 9) ─────
+router.use(async (req, res, next) => {
+  try {
+    const tenantId = req.tenantId;
+    if (!tenantId) return next(); // no tenant context
+
+    const [sub] = await query(
+      'SELECT status, plan FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
+      [tenantId]
+    );
+
+    if (sub && (sub.status === 'trial_expired' || sub.status === 'suspended')) {
+      return res.status(403).json({
+        success: false,
+        subscription_blocked: true,
+        message: sub.status === 'trial_expired'
+          ? 'Your company\'s free trial has expired. The driver app is temporarily unavailable. Please ask your administrator to upgrade.'
+          : 'Your company\'s subscription is suspended. The driver app is temporarily unavailable. Please contact your administrator.',
+      });
+    }
+    next();
+  } catch (err) {
+    console.error('[DriverApp] Subscription check error:', err.message);
+    next(); // don't block on errors
+  }
+});
 
 /**
  * GET /api/driver-app/profile

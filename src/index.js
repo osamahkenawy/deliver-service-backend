@@ -79,7 +79,7 @@ import apiV1Routes from './routes/api-v1.js';
 import publicApiRoutes from './routes/public-api.js';
 import { publicCareersRouter, adminCareersRouter } from './routes/careers.js';
 import driverAppRoutes from './routes/driver-app.js';
-import stripeRoutes from './routes/stripe.js';
+import stripeRoutes, { stripe as stripeInstance, handleStripeEvent } from './routes/stripe.js';
 
 const app = express();
 
@@ -110,6 +110,34 @@ app.use(cors({
   },
   credentials: true,
 }));
+
+// ── Stripe webhook — MUST be before express.json() to preserve raw body ──
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  const sig = req.headers['stripe-signature'];
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+  let event;
+  try {
+    if (webhookSecret && sig) {
+      event = stripeInstance.webhooks.constructEvent(req.body, sig, webhookSecret);
+    } else {
+      // Dev mode — parse directly (req.body is a Buffer from express.raw)
+      const bodyStr = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
+      event = JSON.parse(bodyStr);
+    }
+  } catch (err) {
+    console.error('[Stripe Webhook] Signature verification failed:', err.message);
+    return res.status(400).json({ error: 'Webhook signature verification failed' });
+  }
+
+  try {
+    await handleStripeEvent(event);
+  } catch (err) {
+    console.error('[Stripe Webhook] Processing error:', err.message);
+  }
+  res.json({ received: true });
+});
+
 app.use(express.json());
 app.use(cookieParser());
 app.use(sanitizeBody); // strip HTML/XSS from all incoming text fields
@@ -149,9 +177,6 @@ app.get('/api/health', (_req, res) => {
 // ── Public routes (no tenant needed) ─────────────────────
 // Public invoice PDF download — QR code scanning (no auth/tenant required)
 app.use('/api/invoices/public', invoicePublicRouter);
-
-// ── Stripe webhook (needs raw body — register before json parser for tenant routes) ──
-app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), stripeRoutes);
 
 // ── Landing Page public API (pricing, contact, trial signup) ──
 const publicApiLimiter = rateLimit({
