@@ -18,8 +18,11 @@ import { config } from '../config.js';
 
 const router = express.Router();
 
-const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || '';
-const stripe = new Stripe(STRIPE_SECRET_KEY);
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
+if (!STRIPE_SECRET_KEY) {
+  console.warn('[Stripe] STRIPE_SECRET_KEY not set in environment — Stripe features will fail');
+}
+const stripe = new Stripe(STRIPE_SECRET_KEY || 'sk_test_placeholder');
 
 // Export stripe instance for webhook handler in index.js
 export { stripe };
