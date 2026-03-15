@@ -106,7 +106,7 @@ const PLAN_FEATURES = {
 const PLAN_DISPLAY = {
   trial: 'Trial',
   starter: 'Starter',
-  professional: 'Pro',
+  professional: 'Growth',
   enterprise: 'Enterprise',
   self_hosted: 'Self-Hosted',
 };

@@ -28,37 +28,39 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || 'sk_test_placeholder');
 export { stripe };
 
 // Plan pricing in AED (converted to fils for Stripe — 1 AED = 100 fils)
+// Aligned with landing page: Starter 125, Growth/Pro 225, Enterprise 415 AED
+// All plans include unlimited drivers and dashboard members
 const PLAN_PRICES = {
   starter: {
-    monthly: 75000,   // 750 AED
-    yearly: 810000,   // 8100 AED (750 * 12 * 0.9 = 10% discount)
-    max_users: 5,
-    max_drivers: 10,
+    monthly: 12500,   // 125 AED
+    yearly: 135000,   // 1350 AED (125 * 12 * 0.9 = 10% discount)
+    max_users: 999999,
+    max_drivers: 999999,
     max_orders: 1000,
     level: 1,
   },
   professional: {
-    monthly: 135000,  // 1350 AED
-    yearly: 1458000,  // 14580 AED (1350 * 12 * 0.9)
-    max_users: 15,
-    max_drivers: 50,
-    max_orders: 5000,
+    monthly: 22500,   // 225 AED
+    yearly: 243000,   // 2430 AED (225 * 12 * 0.9)
+    max_users: 999999,
+    max_drivers: 999999,
+    max_orders: 2000,
     level: 2,
   },
   enterprise: {
-    monthly: 250000,  // 2500 AED
-    yearly: 2700000,  // 27000 AED (2500 * 12 * 0.9)
-    max_users: 9999,
-    max_drivers: 9999,
-    max_orders: 999999,
+    monthly: 41500,   // 415 AED
+    yearly: 448200,   // 4482 AED (415 * 12 * 0.9)
+    max_users: 999999,
+    max_drivers: 999999,
+    max_orders: 12000,
     level: 3,
   },
 };
 
 const PLAN_NAMES = {
-  starter: 'Starter Plan',
-  professional: 'Professional Plan',
-  enterprise: 'Enterprise Plan',
+  starter: 'Starter',
+  professional: 'Growth',
+  enterprise: 'Enterprise',
 };
 
 // ─── Stripe Price Cache ──────────────────────────────────────

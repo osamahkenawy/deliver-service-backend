@@ -1,6 +1,11 @@
 import nodemailer from 'nodemailer';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { config } from '../config.js';
 import { query } from './database.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 // ─── Singleton transporter ──────────────────────────────────
 let transporter = null;
@@ -117,6 +122,25 @@ function getDefaultTraseAlloLogo() {
 }
 
 /**
+ * Get the Traseallo logo as a CID attachment for embedding in emails.
+ * Returns { src, attachment } where:
+ *   - src = 'cid:traseallo-logo' (use in <img src="...">)
+ *   - attachment = Nodemailer attachment object to include in the email
+ */
+function getLogoCidAttachment() {
+  const logoPath = path.resolve(__dirname, '../../uploads/logos/email/traseallo-logo.png');
+  return {
+    src: 'cid:traseallo-logo',
+    attachment: {
+      filename: 'traseallo-logo.png',
+      path: logoPath,
+      cid: 'traseallo-logo',
+      contentDisposition: 'inline',
+    },
+  };
+}
+
+/**
  * Convert a stored logo path (e.g. /uploads/logos/xxx.png) to an
  * absolute URL that works inside email clients.
  */
@@ -189,8 +213,9 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
 
   // Support `branding` object shortcut
   const branding = opts.branding || {};
+  const cidLogo = getLogoCidAttachment();
   const {
-    logoUrl  = branding.logoUrl  || getDefaultTraseAlloLogo(),
+    logoUrl  = branding.logoUrl  || cidLogo.src,
     logoAlt  = branding.name     || 'Traseallo',
     accentColor = '#f97316',
     title, subtitle,
@@ -199,12 +224,14 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
     footerName = branding.name || 'Traseallo Solutions',
     isSystem   = branding.isSystem !== undefined ? branding.isSystem : true,
   } = opts;
+  // Use CID for the system logo (when branding has no custom logo)
+  const effectiveLogoUrl = (isSystem || logoUrl === cidLogo.src) ? cidLogo.src : logoUrl;
   const logoBlock = `
     <table cellpadding="0" cellspacing="0" style="display:inline-table;">
       <tr>
         <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
                    box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
-          <img src="${logoUrl}" alt="${logoAlt}" height="44"
+          <img src="${effectiveLogoUrl}" alt="${logoAlt}" height="44"
                style="display:block;height:44px;width:auto;max-width:220px;" />
         </td>
       </tr>
@@ -214,13 +241,19 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
     <table width="100%" cellpadding="0" cellspacing="0" style="margin:24px 0 32px;">
       <tr>
         <td align="center">
-          <a href="${ctaUrl}"
-             style="display:inline-block;background-color:${accentColor};color:#ffffff !important;
-                    text-decoration:none;padding:15px 44px;border-radius:10px;
-                    font-size:15px;font-weight:700;letter-spacing:0.02em;
-                    font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
-            &#8594;&nbsp; ${ctaText}
-          </a>
+          <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="${accentColor}">
+            <tr>
+              <td align="center" style="padding:15px 44px;border-radius:10px;" bgcolor="${accentColor}">
+                <a href="${ctaUrl}"
+                   style="display:inline-block;color:#ffffff;
+                          text-decoration:none;
+                          font-size:15px;font-weight:700;letter-spacing:0.02em;
+                          font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+                  &#8594;&nbsp; ${ctaText}
+                </a>
+              </td>
+            </tr>
+          </table>
         </td>
       </tr>
     </table>` : '';
@@ -262,7 +295,7 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
           <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
                      box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
             <table width="100%" cellpadding="0" cellspacing="0">
-              <tr><td style="background-color:${accentColor};height:4px;font-size:0;line-height:0;">&nbsp;</td></tr>
+              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="${accentColor}">&nbsp;</td></tr>
             </table>
             <table width="100%" cellpadding="0" cellspacing="0">
               <tr>
@@ -337,9 +370,10 @@ export async function sendEmail({ to, subject, html, text, tenantId, fromName, a
  */
 export async function sendNotificationEmail({ to, subject, title, body, ctaText, ctaUrl, tenantId, attachments, copyLink, expiryNote }) {
   const branding = await getTenantBranding(tenantId);
+  const cidLogo = getLogoCidAttachment();
 
   const html = buildEmailTemplate({
-    logoUrl: branding.logoUrl,
+    logoUrl: branding.isSystem ? cidLogo.src : branding.logoUrl,
     logoAlt: branding.name,
     accentColor: '#f97316',
     title: title || subject,
@@ -352,7 +386,11 @@ export async function sendNotificationEmail({ to, subject, title, body, ctaText,
     isSystem: branding.isSystem,
   });
 
-  return sendEmail({ to, subject, html, tenantId, fromName: branding.name, attachments });
+  // Always include the CID logo attachment when using system branding
+  const allAttachments = [...(Array.isArray(attachments) ? attachments : [])];
+  if (branding.isSystem) allAttachments.push(cidLogo.attachment);
+
+  return sendEmail({ to, subject, html, tenantId, fromName: branding.name, attachments: allAttachments.length ? allAttachments : undefined });
 }
 
 /**
@@ -376,15 +414,24 @@ export function buildOrderStatusEmail({ order, status, trackingUrl, branding }) 
     returned: '#8b5cf6', cancelled: '#94a3b8',
   };
 
-  const emoji  = statusEmoji[status]  || '📋';
+  const emoji  = statusEmoji[status]  || '&#128203;';
   const label  = statusLabel[status]  || status;
   const color  = statusColor[status]  || '#f97316';
+
+  // Map status colors to safe light backgrounds (email clients don't support hex-alpha)
+  const statusBg = {
+    pending: '#fef3c7', confirmed: '#d1fae5', assigned: '#e0e7ff',
+    picked_up: '#dbeafe', in_transit: '#ffedd5',
+    delivered: '#dcfce7', failed: '#fee2e2',
+    returned: '#ede9fe', cancelled: '#f1f5f9',
+  };
+  const bgColor = statusBg[status] || '#fff7ed';
 
   const bodyHtml = `
     <p style="margin:0 0 16px;font-size:15px;color:#374151;">
       Hi <strong>${order.recipient_name || 'there'}</strong>,
     </p>
-    <div style="background:${color}10;border-left:4px solid ${color};border-radius:0 8px 8px 0;padding:16px 20px;margin:0 0 20px;">
+    <div style="background:${bgColor};border-left:4px solid ${color};border-radius:0 8px 8px 0;padding:16px 20px;margin:0 0 20px;">
       <p style="margin:0;font-size:18px;font-weight:700;color:${color};">
         ${emoji} ${label}
       </p>
@@ -429,5 +476,5 @@ export function buildOrderStatusEmail({ order, status, trackingUrl, branding }) 
   });
 }
 
-export { buildEmailTemplate, getTenantBranding, getFromName, getDefaultTraseAlloLogo };
-export default { sendEmail, sendNotificationEmail, buildOrderStatusEmail, buildEmailTemplate, getTenantBranding, getDefaultTraseAlloLogo };
+export { buildEmailTemplate, getTenantBranding, getFromName, getDefaultTraseAlloLogo, getLogoCidAttachment };
+export default { sendEmail, sendNotificationEmail, buildOrderStatusEmail, buildEmailTemplate, getTenantBranding, getDefaultTraseAlloLogo, getLogoCidAttachment };

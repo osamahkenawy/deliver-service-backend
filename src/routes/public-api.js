@@ -10,7 +10,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
-import { sendEmail, buildEmailTemplate, getTenantBranding } from '../lib/email.js';
+import { sendEmail, buildEmailTemplate, getTenantBranding, getLogoCidAttachment } from '../lib/email.js';
 import { config } from '../config.js';
 
 const router = Router();
@@ -247,9 +247,9 @@ router.post('/start-trial', async (req, res) => {
 async function sendContactConfirmationEmail({ firstName, lastName, email, subject }) {
   const name = [firstName, lastName].filter(Boolean).join(' ');
 
-  // Default Traseallo logo from backend uploads
-  const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
-  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-logo.png`;
+  // CID-embedded logo (works without external URL)
+  const cidLogo = getLogoCidAttachment();
+  const trasealloLogoUrl = cidLogo.src;
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -257,16 +257,16 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
 <body style="margin:0;padding:0;background:#f4f6f9;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
   <table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f9;padding:40px 16px;">
     <tr><td align="center">
-      <table width="520" cellpadding="0" cellspacing="0" style="max-width:520px;width:100%;">
+      <table width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;">
 
-        <!-- traseallo Logo with white background -->
+        <!-- Traseallo Logo -->
         <tr>
           <td align="center" style="padding:0 0 28px;">
             <table cellpadding="0" cellspacing="0" style="display:inline-table;">
               <tr>
                 <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
                            box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
-                  <img src="${trasealloLogoUrl}" alt="traseallo" height="44"
+                  <img src="${trasealloLogoUrl}" alt="Traseallo" height="44"
                        style="display:block;height:44px;width:auto;max-width:220px;" />
                 </td>
               </tr>
@@ -280,27 +280,53 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
                      box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
             <!-- Accent bar -->
             <table width="100%" cellpadding="0" cellspacing="0">
-              <tr><td style="background-color:#1B3A5C;height:4px;font-size:0;line-height:0;">&nbsp;</td></tr>
+              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="#1B3A5C">&nbsp;</td></tr>
             </table>
             <!-- Body -->
             <table width="100%" cellpadding="0" cellspacing="0">
               <tr>
                 <td style="padding:40px 40px 32px;">
-                  <h1 style="margin:0 0 8px;font-size:22px;font-weight:700;color:#111827;">Thank you for reaching out!</h1>
-                  <p style="margin:0 0 28px;font-size:14px;color:#6b7280;">Hi ${firstName},</p>
-                  <div style="font-size:14px;color:#6b7280;line-height:1.75;">
-                    <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 16px;">
-                      We've received your message${subject ? ` regarding <strong>&ldquo;${subject}&rdquo;</strong>` : ''} and our team will get back to you shortly.
-                    </p>
-                    <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 16px;">
-                      In the meantime, feel free to explore our platform or reply to this email if you have additional questions.
-                    </p>
-                    <p style="font-size:14px;color:#6b7280;line-height:1.6;margin:24px 0 0;padding-top:16px;border-top:1px solid #e5e7eb;">
-                      Best regards,<br/>
-                      <strong>The traseallo Team</strong><br/>
-                      <a href="mailto:info@traseallo.com" style="color:#1B3A5C;">info@traseallo.com</a>
-                    </p>
+                  <div style="text-align:center;margin-bottom:24px;">
+                    <div style="display:inline-block;background:#eff6ff;border-radius:50%;padding:16px;">
+                      <span style="font-size:32px;">&#128172;</span>
+                    </div>
                   </div>
+                  <h1 style="margin:0 0 8px;font-size:22px;font-weight:700;color:#111827;text-align:center;">Thank You for Reaching Out!</h1>
+                  <p style="margin:0 0 24px;font-size:15px;color:#6b7280;text-align:center;">Hi ${firstName}, we received your message.</p>
+
+                  <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:20px;margin-bottom:24px;">
+                    <table cellpadding="0" cellspacing="0" style="width:100%;">
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;width:120px;">Name</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${name}</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Email</td><td style="padding:4px 0;font-size:14px;color:#111827;font-family:'Courier New',monospace;">${email}</td></tr>
+                      ${subject ? `<tr><td style="padding:4px 0;font-size:14px;color:#475569;">Subject</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${subject}</td></tr>` : ''}
+                    </table>
+                  </div>
+
+                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 16px;">
+                    We've received your message${subject ? ` regarding <strong>&ldquo;${subject}&rdquo;</strong>` : ''} and our team will get back to you shortly.
+                  </p>
+                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 24px;">
+                    In the meantime, feel free to explore our platform or reply to this email if you have additional questions.
+                  </p>
+
+                  <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 8px;">
+                    <tr><td align="center">
+                      <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="#1B3A5C">
+                        <tr>
+                          <td align="center" style="padding:14px 44px;border-radius:10px;" bgcolor="#1B3A5C">
+                            <a href="https://traseallo.com" style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+                              Explore Traseallo &#8594;
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
+                    </td></tr>
+                  </table>
+
+                  <p style="margin:24px 0 0;font-size:13px;color:#6b7280;text-align:center;">
+                    Need help? Contact us at <a href="mailto:info@traseallo.com" style="color:#f97316;">info@traseallo.com</a>
+                    or WhatsApp <a href="https://wa.me/971503920037" style="color:#f97316;">+971 50 392 0037</a>
+                  </p>
                 </td>
               </tr>
             </table>
@@ -309,32 +335,8 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
               <tr>
                 <td style="padding:20px 40px;text-align:center;">
                   <p style="margin:0;font-size:12px;color:#9ca3af;">
-                    ${new Date().getFullYear()} &copy; traseallo. All rights reserved.
+                    ${new Date().getFullYear()} &copy; Traseallo Solutions. All rights reserved.
                   </p>
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>
-
-        <!-- "A product of Traseallo" section -->
-        <tr>
-          <td align="center" style="padding:28px 0 0;">
-            <table cellpadding="0" cellspacing="0">
-              <tr>
-                <td style="padding:0 12px 0 0;">
-                  <table cellpadding="0" cellspacing="0">
-                    <tr>
-                      <td style="border-bottom:1px solid #cbd5e1;width:40px;font-size:0;line-height:0;">&nbsp;</td>
-                    </tr>
-                  </table>
-                </td>
-                <td style="font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:2px;white-space:nowrap;vertical-align:middle;">
-                  A Product of
-                </td>
-                <td style="padding:0 0 0 12px;vertical-align:middle;">
-                  <img src="${trasealloLogoUrl}" alt="Traseallo" height="28"
-                       style="display:block;height:28px;width:auto;" />
                 </td>
               </tr>
             </table>
@@ -352,13 +354,14 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
     subject: 'We received your message — traseallo',
     html,
     fromName: 'traseallo',
+    attachments: [cidLogo.attachment],
   });
 }
 
 /* ═══════════════════════════════════════════════════════════════
    POST /signup — Free trial signup (2-step form)
    Creates: Tenant → Admin User → Subscription → Verification Token
-   Sends: Welcome email + Verification email
+   Sends: Verification email only (welcome email sent after verification)
    ═══════════════════════════════════════════════════════════════ */
 router.post('/signup', async (req, res) => {
   try {
@@ -492,17 +495,9 @@ router.post('/signup', async (req, res) => {
       tokenExpiry,
     }).catch(err => console.error('[Signup] Verification email failed:', err.message));
 
-    // ── 6. Send Welcome Email ──
-    sendSignupWelcomeEmail({
-      to: trimmedAdminEmail,
-      adminName: admin_full_name.trim(),
-      companyName: trimmedCompanyName,
-      trialDays: TRIAL_DAYS,
-      trialEnd,
-      loginUrl,
-    }).catch(err => console.error('[Signup] Welcome email failed:', err.message));
+    // NOTE: Welcome email is sent AFTER email verification (in /verify-email handler)
 
-    // ── 7. Notify platform team ──
+    // ── 6. Notify platform team ──
     sendEmail({
       to: 'info@traseallo.com',
       subject: `🆕 New Signup — ${trimmedCompanyName}`,
@@ -566,9 +561,9 @@ router.get('/verify-email', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Verification link has expired. Please request a new one.' });
     }
 
-    // ── Mark user as verified ──
+    // ── Mark user as verified (keep token so re-clicks show "already verified" instead of error) ──
     await execute(
-      `UPDATE users SET email_verified = 1, email_verification_token = NULL, email_verification_expires = NULL WHERE id = ?`,
+      `UPDATE users SET email_verified = 1 WHERE id = ?`,
       [user.id]
     );
 
@@ -585,6 +580,21 @@ router.get('/verify-email', async (req, res) => {
         [user.email]
       );
     } catch { /* ignore */ }
+
+    // ── Send Welcome / Trial Started email now that email is verified ──
+    const tenantRows = await query('SELECT name, trial_ends_at FROM tenants WHERE id = ?', [user.tenant_id]);
+    const tenantName = tenantRows?.[0]?.name || 'Your Company';
+    const trialEndsAt = tenantRows?.[0]?.trial_ends_at ? new Date(tenantRows[0].trial_ends_at) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const frontendUrl = process.env.FRONTEND_URL || config.frontendUrl || 'http://localhost:5173';
+
+    sendSignupWelcomeEmail({
+      to: user.email,
+      adminName: user.full_name,
+      companyName: tenantName,
+      trialDays: 7,
+      trialEnd: trialEndsAt,
+      loginUrl: `${frontendUrl}/login`,
+    }).catch(err => console.error('[Verify] Welcome email failed:', err.message));
 
     res.json({ success: true, message: 'Email verified successfully. You can now log in to Traseallo.' });
   } catch (err) {
@@ -690,8 +700,8 @@ export default router;
    Helper: Send trial welcome email with login details
    ═══════════════════════════════════════════ */
 async function sendTrialWelcomeEmail({ to, firstName, companyName, username, password, trialEnd, trialDays, loginUrl, tenantId }) {
-  const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
-  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-logo.png`;
+  const cidLogo = getLogoCidAttachment();
+  const trasealloLogoUrl = cidLogo.src;
   const trialEndFormatted = trialEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
 
   const html = `<!DOCTYPE html>
@@ -720,16 +730,16 @@ async function sendTrialWelcomeEmail({ to, firstName, companyName, username, pas
           <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
                      box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
             <table width="100%" cellpadding="0" cellspacing="0">
-              <tr><td style="background:linear-gradient(135deg,#f97316,#ea580c);height:6px;font-size:0;line-height:0;">&nbsp;</td></tr>
+              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="#f97316">&nbsp;</td></tr>
             </table>
             <table width="100%" cellpadding="0" cellspacing="0">
               <tr>
                 <td style="padding:40px 40px 32px;">
-                  <h1 style="margin:0 0 4px;font-size:24px;font-weight:700;color:#111827;">Welcome to Traseallo! 🚀</h1>
+                  <h1 style="margin:0 0 4px;font-size:24px;font-weight:700;color:#111827;">Welcome to Traseallo! &#128640;</h1>
                   <p style="margin:0 0 24px;font-size:15px;color:#6b7280;">Your ${trialDays}-day free trial has started</p>
 
                   <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:20px;margin-bottom:24px;">
-                    <p style="margin:0 0 4px;font-size:13px;color:#1e40af;font-weight:600;">🎉 TRIAL DETAILS</p>
+                    <p style="margin:0 0 4px;font-size:13px;color:#1e40af;font-weight:600;">&#127881; TRIAL DETAILS</p>
                     <table cellpadding="0" cellspacing="0" style="width:100%;margin-top:8px;">
                       <tr><td style="padding:4px 0;font-size:14px;color:#475569;width:120px;">Company</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${companyName}</td></tr>
                       <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Trial Period</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${trialDays} days</td></tr>
@@ -738,12 +748,12 @@ async function sendTrialWelcomeEmail({ to, firstName, companyName, username, pas
                   </div>
 
                   <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:20px;margin-bottom:24px;">
-                    <p style="margin:0 0 4px;font-size:13px;color:#475569;font-weight:600;">🔐 YOUR LOGIN CREDENTIALS</p>
+                    <p style="margin:0 0 4px;font-size:13px;color:#475569;font-weight:600;">&#128274; YOUR LOGIN CREDENTIALS</p>
                     <table cellpadding="0" cellspacing="0" style="width:100%;margin-top:8px;">
                       <tr><td style="padding:4px 0;font-size:14px;color:#475569;width:120px;">Username</td><td style="padding:4px 0;font-size:14px;color:#111827;font-family:'Courier New',monospace;font-weight:600;">${username}</td></tr>
                       <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Password</td><td style="padding:4px 0;font-size:14px;color:#111827;font-family:'Courier New',monospace;font-weight:600;">${password}</td></tr>
                     </table>
-                    <p style="margin:12px 0 0;font-size:12px;color:#6b7280;">⚠️ Change your password after logging in for security.</p>
+                    <p style="margin:12px 0 0;font-size:12px;color:#6b7280;">&#9888;&#65039; Change your password after logging in for security.</p>
                   </div>
 
                   <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 24px;">
@@ -751,9 +761,19 @@ async function sendTrialWelcomeEmail({ to, firstName, companyName, username, pas
                     manage dispatch, use live map, generate reports, and more.
                   </p>
 
-                  <a href="${loginUrl}" style="display:block;text-align:center;padding:14px 24px;background:linear-gradient(135deg,#f97316,#ea580c);color:#fff;border-radius:10px;text-decoration:none;font-weight:700;font-size:15px;">
-                    Log In to Your Dashboard →
-                  </a>
+                  <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 8px;">
+                    <tr><td align="center">
+                      <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="#f97316">
+                        <tr>
+                          <td align="center" style="padding:14px 44px;border-radius:10px;" bgcolor="#f97316">
+                            <a href="${loginUrl}" style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+                              Log In to Your Dashboard &#8594;
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
+                    </td></tr>
+                  </table>
 
                   <p style="margin:24px 0 0;font-size:13px;color:#6b7280;text-align:center;">
                     Need help? Contact us at <a href="mailto:support@traseallo.com" style="color:#f97316;">support@traseallo.com</a>
@@ -785,6 +805,7 @@ async function sendTrialWelcomeEmail({ to, firstName, companyName, username, pas
     subject: `Welcome to Traseallo – Your ${trialDays}-Day Free Trial Has Started`,
     html,
     fromName: 'Traseallo',
+    attachments: [cidLogo.attachment],
   });
 }
 
@@ -792,8 +813,8 @@ async function sendTrialWelcomeEmail({ to, firstName, companyName, username, pas
    Helper: Send email verification link
    ═══════════════════════════════════════════ */
 async function sendVerificationEmail({ to, adminName, companyName, verificationUrl, tokenExpiry }) {
-  const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
-  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-logo.png`;
+  const cidLogo = getLogoCidAttachment();
+  const trasealloLogoUrl = cidLogo.src;
   const expiryFormatted = tokenExpiry.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
   const html = `<!DOCTYPE html>
@@ -820,7 +841,7 @@ async function sendVerificationEmail({ to, adminName, companyName, verificationU
           <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
                      box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
             <table width="100%" cellpadding="0" cellspacing="0">
-              <tr><td style="background:linear-gradient(135deg,#1B3A5C,#244066);height:6px;font-size:0;line-height:0;">&nbsp;</td></tr>
+              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="#1B3A5C">&nbsp;</td></tr>
             </table>
             <table width="100%" cellpadding="0" cellspacing="0">
               <tr>
@@ -847,9 +868,15 @@ async function sendVerificationEmail({ to, adminName, companyName, verificationU
 
                   <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
                     <tr><td align="center">
-                      <a href="${verificationUrl}" style="display:inline-block;padding:15px 44px;background:linear-gradient(135deg,#1B3A5C,#244066);color:#fff;border-radius:10px;text-decoration:none;font-weight:700;font-size:15px;">
-                        &#10003;&nbsp; Verify My Email
-                      </a>
+                      <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="#1B3A5C">
+                        <tr>
+                          <td align="center" style="padding:15px 44px;border-radius:10px;" bgcolor="#1B3A5C">
+                            <a href="${verificationUrl}" style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+                              &#10003;&nbsp; Verify My Email
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
                     </td></tr>
                   </table>
 
@@ -900,6 +927,7 @@ async function sendVerificationEmail({ to, adminName, companyName, verificationU
     subject: 'Verify Your Email Address — Traseallo',
     html,
     fromName: 'Traseallo',
+    attachments: [cidLogo.attachment],
   });
 }
 
@@ -907,8 +935,8 @@ async function sendVerificationEmail({ to, adminName, companyName, verificationU
    Helper: Send signup welcome email (no credentials — verification required first)
    ═══════════════════════════════════════════ */
 async function sendSignupWelcomeEmail({ to, adminName, companyName, trialDays, trialEnd, loginUrl }) {
-  const backendBase = process.env.BACKEND_URL || 'https://delivery.traseallo.com';
-  const trasealloLogoUrl = `${backendBase}/uploads/logos/email/traseallo-logo.png`;
+  const cidLogo = getLogoCidAttachment();
+  const trasealloLogoUrl = cidLogo.src;
   const trialEndFormatted = trialEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
 
   const html = `<!DOCTYPE html>
@@ -935,7 +963,7 @@ async function sendSignupWelcomeEmail({ to, adminName, companyName, trialDays, t
           <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
                      box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
             <table width="100%" cellpadding="0" cellspacing="0">
-              <tr><td style="background:linear-gradient(135deg,#f97316,#ea580c);height:6px;font-size:0;line-height:0;">&nbsp;</td></tr>
+              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="#f97316">&nbsp;</td></tr>
             </table>
             <table width="100%" cellpadding="0" cellspacing="0">
               <tr>
@@ -968,9 +996,19 @@ async function sendSignupWelcomeEmail({ to, adminName, companyName, trialDays, t
                     </p>
                   </div>
 
-                  <a href="${loginUrl}" style="display:block;text-align:center;padding:14px 24px;background:linear-gradient(135deg,#f97316,#ea580c);color:#fff;border-radius:10px;text-decoration:none;font-weight:700;font-size:15px;">
-                    Go to Login Page &#8594;
-                  </a>
+                  <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 8px;">
+                    <tr><td align="center">
+                      <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="#1B3A5C">
+                        <tr>
+                          <td align="center" style="padding:14px 44px;border-radius:10px;" bgcolor="#1B3A5C">
+                            <a href="${loginUrl}" style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+                              Go to Login Page &#8594;
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
+                    </td></tr>
+                  </table>
 
                   <p style="margin:24px 0 0;font-size:13px;color:#6b7280;text-align:center;">
                     Need help? Contact us at <a href="mailto:support@traseallo.com" style="color:#f97316;">support@traseallo.com</a>
@@ -1001,5 +1039,6 @@ async function sendSignupWelcomeEmail({ to, adminName, companyName, trialDays, t
     subject: `Welcome to Traseallo — Your ${trialDays}-Day Free Trial Has Started`,
     html,
     fromName: 'Traseallo',
+    attachments: [cidLogo.attachment],
   });
 }

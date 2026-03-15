@@ -53,17 +53,26 @@ export const tenantMiddleware = async (req, res, next) => {
         return res.status(404).json({ success: false, message: 'Tenant not found' });
       }
       
-      if (tenant.status === 'suspended') {
-        return res.status(403).json({ success: false, message: 'Account suspended. Please contact support.' });
-      }
-      
-      if (tenant.status === 'cancelled') {
-        return res.status(403).json({ success: false, message: 'Account cancelled.' });
-      }
-      
-      // Check if trial expired
-      if (tenant.status === 'trial' && tenant.trial_ends_at && new Date(tenant.trial_ends_at) < new Date()) {
-        return res.status(403).json({ success: false, message: 'Trial period expired. Please upgrade to continue.' });
+      // Allow billing & plan-info routes through even for suspended/cancelled tenants
+      // so they can reactivate via Stripe or check their plan status.
+      // Detailed access control for these statuses is enforced by checkTenantActive() middleware.
+      const reqPath = req.originalUrl || req.url || '';
+      const BILLING_PATHS = ['/api/stripe', '/api/plan-usage'];
+      const isBillingRoute = BILLING_PATHS.some(p => reqPath.startsWith(p));
+
+      if (!isBillingRoute) {
+        if (tenant.status === 'suspended') {
+          return res.status(403).json({ success: false, message: 'Account suspended. Please contact support.' });
+        }
+        
+        if (tenant.status === 'cancelled') {
+          return res.status(403).json({ success: false, message: 'Account cancelled.' });
+        }
+        
+        // Check if trial expired
+        if (tenant.status === 'trial' && tenant.trial_ends_at && new Date(tenant.trial_ends_at) < new Date()) {
+          return res.status(403).json({ success: false, message: 'Trial period expired. Please upgrade to continue.' });
+        }
       }
       
       req.tenantId = tenantId;

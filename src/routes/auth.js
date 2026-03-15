@@ -44,8 +44,11 @@ router.post('/login', async (req, res) => {
     if (!user.is_active) {
       return res.status(403).json({ success: false, message: 'Account is inactive' });
     }
+    // Allow suspended/trial_expired tenants to log in so they can reach Stripe to reactivate.
+    // The frontend will read the warning flags and show an upgrade/reactivation wall.
+    let subscription_warning = null;
     if (user.tenant_status === 'suspended') {
-      return res.status(403).json({ success: false, message: 'Account suspended. Contact support.' });
+      subscription_warning = { suspended: true, message: 'Your account has been suspended. Please upgrade or update billing to restore access.' };
     }
     if (user.tenant_status === 'pending_verification') {
       return res.status(403).json({ success: false, message: 'Please verify your email before logging in. Check your inbox for the verification link.', code: 'EMAIL_NOT_VERIFIED' });
@@ -118,7 +121,9 @@ router.post('/login', async (req, res) => {
       industry: userData.tenant_type,
       status: userData.tenant_status,
     };
-    return res.json({ success: true, data: { ...userData, tenant, token, role_name, permitted_modules } });
+    const response = { success: true, data: { ...userData, tenant, token, role_name, permitted_modules } };
+    if (subscription_warning) response.subscription_warning = subscription_warning;
+    return res.json(response);
   } catch (err) {
     console.error('Login error:', err);
     return res.status(500).json({ success: false, message: 'Login failed' });
@@ -156,8 +161,10 @@ router.post('/driver-login', async (req, res) => {
     if (!user.is_active) {
       return res.status(403).json({ success: false, message: 'Account is inactive. Contact your administrator.' });
     }
+    // Allow suspended tenant drivers to log in with a warning (admin can reactivate via Stripe)
+    let subscription_warning = null;
     if (user.tenant_status === 'suspended') {
-      return res.status(403).json({ success: false, message: 'Account suspended. Contact support.' });
+      subscription_warning = { suspended: true, message: 'Your company account has been suspended. Contact your administrator.' };
     }
 
     const valid = await bcrypt.compare(password, user.password);
@@ -223,6 +230,7 @@ router.post('/driver-login', async (req, res) => {
         orders_today: driver.orders_today,
         total_earned: driver.total_earned,
       } : null,
+      ...(subscription_warning ? { subscription_warning } : {}),
     });
   } catch (err) {
     console.error('Driver login error:', err);

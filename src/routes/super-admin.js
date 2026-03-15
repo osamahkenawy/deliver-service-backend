@@ -421,18 +421,22 @@ router.post('/tenants/:id/activate-plan', verifySuperAdmin, async (req, res) => 
     const periodEnd = new Date();
     periodEnd.setFullYear(periodEnd.getFullYear() + 1); // 1 year default
 
+    // Resolve max_users for the plan (all plans have unlimited users/drivers)
+    const planMaxUsers = { starter: 999999, professional: 999999, enterprise: 999999, self_hosted: 999999 };
+    const maxUsers = planMaxUsers[plan] || 999999;
+
     if (existingSub) {
       await execute(
         `UPDATE subscriptions 
-         SET plan = ?, status = 'active', current_period_end = ?, trial_end = NULL
+         SET plan = ?, status = 'active', max_users = ?, current_period_end = ?, trial_end = NULL
          WHERE id = ?`,
-        [plan, periodEnd, existingSub.id]
+        [plan, maxUsers, periodEnd, existingSub.id]
       );
     } else {
       await execute(
         `INSERT INTO subscriptions (tenant_id, plan, status, current_period_end, max_users, created_at) 
-         VALUES (?, ?, 'active', ?, 10, NOW())`,
-        [tenantId, plan, periodEnd]
+         VALUES (?, ?, 'active', ?, ?, NOW())`,
+        [tenantId, plan, periodEnd, maxUsers]
       );
     }
 
