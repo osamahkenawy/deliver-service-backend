@@ -371,38 +371,64 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
       [completedRow.cnt, req.params.orderId]
     );
 
-    // Check if ALL stops are now completed → auto-complete the order
+    // Check if ALL stops are now in terminal state (completed/failed/skipped) → auto-finalize the order
     const [totalRow] = await query(
       'SELECT COUNT(*) as total FROM order_stops WHERE order_id = ?',
       [req.params.orderId]
     );
     const [pendingRow] = await query(
-      "SELECT COUNT(*) as cnt FROM order_stops WHERE order_id = ? AND status NOT IN ('completed','skipped')",
+      "SELECT COUNT(*) as cnt FROM order_stops WHERE order_id = ? AND status NOT IN ('completed','failed','skipped')",
       [req.params.orderId]
     );
 
     let orderAutoCompleted = false;
     if (pendingRow.cnt === 0 && totalRow.total > 0) {
-      // All stops are done (completed or skipped)
-      const [order] = await query('SELECT status, payment_method, cod_amount FROM orders WHERE id = ?', [req.params.orderId]);
-      if (order && !['delivered','cancelled','returned'].includes(order.status)) {
-        // Build update: mark delivered + set COD collected if applicable
-        const orderSets = ["status = 'delivered'", 'delivered_at = NOW()', 'completed_stops = ?'];
-        const orderVals = [completedRow.cnt];
+      // All stops are terminal — determine final order status
+      const [failedRow] = await query(
+        "SELECT COUNT(*) as cnt FROM order_stops WHERE order_id = ? AND status = 'failed'",
+        [req.params.orderId]
+      );
+      const allFailed = failedRow.cnt === totalRow.total;
 
-        // Mark COD as collected by driver
-        if (order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0) {
-          orderSets.push('cod_collected = 1');
-          orderSets.push("payment_status = 'paid'");
+      const [order] = await query('SELECT id, status, payment_method, cod_amount, driver_id, tenant_id, order_number FROM orders WHERE id = ?', [req.params.orderId]);
+      if (order && !['delivered','failed','cancelled','returned'].includes(order.status)) {
+        if (allFailed) {
+          // ALL stops failed → mark order as failed
+          await execute(
+            "UPDATE orders SET status = 'failed', failed_at = NOW(), failure_reason = 'All delivery stops failed' WHERE id = ?",
+            [req.params.orderId]
+          );
+
+          // Log
+          await execute(
+            'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+            [req.params.orderId, 'failed', req.user?.id || null, 'All stops failed — order auto-failed', lat || null, lng || null]
+          );
+        } else {
+          // Some completed, some failed → partial delivery, mark as delivered
+          const orderSets = ["status = 'delivered'", 'delivered_at = NOW()', 'completed_stops = ?'];
+          const orderVals = [completedRow.cnt];
+
+          // Mark COD as collected by driver
+          if (order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0) {
+            orderSets.push('cod_collected = 1');
+            orderSets.push("payment_status = 'paid'");
+          }
+
+          orderVals.push(req.params.orderId);
+          await execute(
+            `UPDATE orders SET ${orderSets.join(', ')} WHERE id = ?`,
+            orderVals
+          );
+
+          // Log
+          await execute(
+            'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+            [req.params.orderId, 'delivered', req.user?.id || null, `Partial delivery: ${completedRow.cnt} completed, ${failedRow.cnt} failed`, lat || null, lng || null]
+          );
         }
 
-        orderVals.push(req.params.orderId);
-        await execute(
-          `UPDATE orders SET ${orderSets.join(', ')} WHERE id = ?`,
-          orderVals
-        );
-
-        // Cascade to packages: mark all non-terminal packages as delivered
+        // Cascade to packages: mark non-terminal packages based on their stop status
         await execute(
           `UPDATE packages SET status = 'delivered', delivered_at = NOW(),
              cod_collected = IF(cod_amount > 0, 1, cod_collected)
@@ -416,6 +442,39 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
           'UPDATE orders SET delivered_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ? AND status = "delivered"), total_packages = (SELECT COUNT(*) FROM packages WHERE order_id = ?) WHERE id = ?',
           [req.params.orderId, req.params.orderId, req.params.orderId]
         ).catch(() => {});
+
+        // Auto-create return requests for failed stops
+        if (failedRow.cnt > 0) {
+          const failedStops = await query(
+            "SELECT * FROM order_stops WHERE order_id = ? AND status = 'failed'",
+            [req.params.orderId]
+          );
+          for (const fs of failedStops) {
+            await execute(
+              `INSERT IGNORE INTO returns_requests (tenant_id, order_id, order_number, reason, notes, status, created_by)
+               VALUES (?, ?, ?, ?, ?, 'requested', ?)`,
+              [req.tenantId, req.params.orderId, order.order_number || '',
+               fs.failure_reason || 'Delivery failed',
+               `Auto-created: Stop #${fs.sequence_number} (${fs.contact_name || 'N/A'}) failed`,
+               req.user?.id || null]
+            ).catch(() => {});
+          }
+        }
+
+        // Release driver back to available
+        if (order.driver_id) {
+          const stillActive = await query(
+            "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+            [order.driver_id, req.params.orderId]
+          );
+          if (!stillActive.length) {
+            await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [order.driver_id]);
+          }
+          // Increment driver total deliveries (only if partial/full success)
+          if (!allFailed) {
+            await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]).catch(() => {});
+          }
+        }
 
         orderAutoCompleted = true;
       }

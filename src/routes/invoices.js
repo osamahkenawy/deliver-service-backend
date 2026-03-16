@@ -206,7 +206,7 @@ async function generateInvoicePDF(res, { invoice, tenant, client, items, order, 
   // ═══════════════════════════════════════════════════════════
   // TABLE — Items (bordered, Invoma style)
   // ═══════════════════════════════════════════════════════════
-  const tableTop = billY + 100;
+  const tableTop = billY + 120;
   const colItem  = M + 10;
   const colDesc  = M + 160;
   const colPrice = W - 230;

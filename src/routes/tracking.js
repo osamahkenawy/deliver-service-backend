@@ -506,6 +506,21 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
             "INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, 'delivered', ?, 'All packages delivered')",
             [order.id, req.user?.id || null]
           );
+          // Release driver back to available
+          if (order.driver_id) {
+            const stillActive = await query(
+              "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+              [order.driver_id, order.id]
+            );
+            if (!stillActive.length) {
+              await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [order.driver_id]);
+              await execute('DELETE FROM driver_locations WHERE driver_id = ?', [order.driver_id]).catch(() => {});
+            }
+          }
+          // Increment driver total deliveries
+          if (order.driver_id) {
+            await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]).catch(() => {});
+          }
           return res.json({
             success: true,
             message: `Package ${pkg.barcode} delivered — all packages complete, order marked as delivered`,
@@ -524,6 +539,17 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
             'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
             [order.id, terminalStatus, req.user?.id || null, `Partial delivery: ${deliveredCount}/${allPkgs.length} packages delivered`]
           );
+          // Release driver back to available on terminal status
+          if (order.driver_id) {
+            const stillActive = await query(
+              "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+              [order.driver_id, order.id]
+            );
+            if (!stillActive.length) {
+              await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [order.driver_id]);
+              await execute('DELETE FROM driver_locations WHERE driver_id = ?', [order.driver_id]).catch(() => {});
+            }
+          }
         }
 
         return res.json({

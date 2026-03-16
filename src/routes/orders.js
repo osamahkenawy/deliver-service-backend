@@ -562,7 +562,7 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Discount is too large' });
     }
 
-    const total_amount  = _delivery_fee - _discount;
+    const total_amount  = _cod_amount + _delivery_fee - _discount;
 
     // ── Financial Engine: commission, VAT, net payout (#60 #61 #62) ──
     let finConfig;
@@ -1262,7 +1262,7 @@ router.put('/:id', async (req, res) => {
     if (_delivery_fee > 99999999) return res.status(400).json({ success: false, message: 'Delivery fee is too large' });
     if (_discount > 99999999)     return res.status(400).json({ success: false, message: 'Discount is too large' });
 
-    const total_amount = _delivery_fee - _discount;
+    const total_amount = _cod_amount + _delivery_fee - _discount;
 
     // ── Financial Engine: commission, VAT, net payout (#60 #61 #62) ──
     let finConfig;
