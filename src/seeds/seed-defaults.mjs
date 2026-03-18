@@ -1,5 +1,5 @@
 /**
- * Seed default credentials for Traseallo Solutions Platform
+ * Seed default credentials for Trasealla Solutions Platform
  * Run: node src/seeds/seed-defaults.mjs
  * 
  * Credentials created:
@@ -34,9 +34,9 @@ try {
   // 3. Ensure default tenant exists
   await conn.execute(`
     INSERT IGNORE INTO tenants (id, name, slug, status, phone, email, city, country)
-    VALUES (1, 'Traseallo Solutions', 'traseallo', 'active', '+971500000000', 'admin@traseallo.com', 'Dubai', 'UAE')
+    VALUES (1, 'Trasealla Solutions', 'traseallo', 'active', '+971500000000', 'admin@traseallo.com', 'Dubai', 'UAE')
   `);
-  console.log('✓ Default tenant ready (id=1, Traseallo Solutions)');
+  console.log('✓ Default tenant ready (id=1, Trasealla Solutions)');
 
   // 4. Ensure super_admins table exists
   await conn.execute(`

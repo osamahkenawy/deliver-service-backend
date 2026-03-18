@@ -120,10 +120,15 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
   try {
     if (webhookSecret && sig) {
       event = stripeInstance.webhooks.constructEvent(req.body, sig, webhookSecret);
-    } else {
-      // Dev mode — parse directly (req.body is a Buffer from express.raw)
+    } else if (!webhookSecret) {
+      // BUG 12 FIX: Log a loud warning when STRIPE_WEBHOOK_SECRET is not configured.
+      // In production this is a security risk — anyone could send fake events.
+      console.warn('[Stripe Webhook] ⚠️  STRIPE_WEBHOOK_SECRET is not set — accepting unverified events. Set this env var in production!');
       const bodyStr = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
       event = JSON.parse(bodyStr);
+    } else {
+      // Secret is set but signature header is missing — reject
+      return res.status(400).json({ error: 'Missing stripe-signature header' });
     }
   } catch (err) {
     console.error('[Stripe Webhook] Signature verification failed:', err.message);
@@ -167,7 +172,7 @@ app.use((req, _res, next) => {
 app.get('/api/health', (_req, res) => {
   res.json({
     success: true,
-    message: 'Traseallo Solutions API is running',
+    message: 'Trasealla Solutions API is running',
     version: '1.0.0',
     environment: config.env,
     timestamp: new Date().toISOString(),
@@ -340,7 +345,7 @@ async function start() {
     httpServer.listen(config.port, () => {
       console.log(`
 ╔══════════════════════════════════════════════════════════════╗
-║        Traseallo Solutions PLATFORM — BACKEND                 ║
+║        Trasealla Solutions PLATFORM — BACKEND                 ║
 ╠══════════════════════════════════════════════════════════════╣
 ║  🚀 Server:  http://localhost:${config.port}                       ║
 ║  📊 Health:  http://localhost:${config.port}/api/health            ║

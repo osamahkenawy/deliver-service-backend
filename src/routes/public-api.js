@@ -80,10 +80,14 @@ router.get('/pricing', async (_req, res) => {
    ═══════════════════════════════════════════ */
 router.post('/contact', async (req, res) => {
   try {
-    const { firstName, lastName, email, subject, message } = req.body;
+    const { firstName, lastName, email, subject, message, phone } = req.body;
 
     if (!firstName || !email) {
       return res.status(400).json({ success: false, message: 'First name and email are required' });
+    }
+
+    if (!message) {
+      return res.status(400).json({ success: false, message: 'Message is required' });
     }
 
     // Basic email validation
@@ -95,10 +99,19 @@ router.post('/contact', async (req, res) => {
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
     const ua = req.headers['user-agent'] || '';
 
+    // Prevent duplicate submissions (same email + same message within 5 minutes)
+    const recentDup = await query(
+      `SELECT id FROM landing_contacts WHERE email = ? AND message = ? AND created_at > DATE_SUB(NOW(), INTERVAL 5 MINUTE) LIMIT 1`,
+      [email, message]
+    );
+    if (recentDup?.length) {
+      return res.status(429).json({ success: false, message: 'You already submitted this message recently. Please wait a few minutes.' });
+    }
+
     const result = await execute(
-      `INSERT INTO landing_contacts (first_name, last_name, email, subject, message, ip_address, user_agent, source)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'landing_page')`,
-      [firstName, lastName || null, email, subject || null, message || null, ip, ua]
+      `INSERT INTO landing_contacts (first_name, last_name, email, phone, subject, message, ip_address, user_agent, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'landing_page')`,
+      [firstName, lastName || null, email, phone || null, subject || null, message, ip, ua]
     );
 
     // Send confirmation email to the customer (non-blocking)
@@ -178,10 +191,13 @@ router.post('/start-trial', async (req, res) => {
     );
 
     // ── 3. Create Trial Subscription ──
+    // BUG 3 FIX: features should be empty (not {all:true}) so plan-gate enforces
+    // starter-level limits during trial. Trial plan inherits starter features.
+    // BUG 19 FIX: max_users 15 for trials (was 5 — too restrictive to evaluate the platform).
     await execute(
       `INSERT INTO subscriptions (tenant_id, plan, status, max_users, trial_start, trial_end, trial_days, features, started_at)
-       VALUES (?, 'trial', 'trialing', 5, ?, ?, ?, ?, NOW())`,
-      [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({ all: true })]
+       VALUES (?, 'trial', 'trialing', 15, ?, ?, ?, ?, NOW())`,
+      [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({})]
     );
 
     // ── 4. Log trial request ──
@@ -335,7 +351,7 @@ async function sendContactConfirmationEmail({ firstName, lastName, email, subjec
               <tr>
                 <td style="padding:20px 40px;text-align:center;">
                   <p style="margin:0;font-size:12px;color:#9ca3af;">
-                    ${new Date().getFullYear()} &copy; Traseallo Solutions. All rights reserved.
+                    ${new Date().getFullYear()} &copy; Trasealla Solutions. All rights reserved.
                   </p>
                 </td>
               </tr>
@@ -786,7 +802,7 @@ async function sendTrialWelcomeEmail({ to, firstName, companyName, username, pas
               <tr>
                 <td style="padding:20px 40px;text-align:center;">
                   <p style="margin:0;font-size:12px;color:#9ca3af;">
-                    ${new Date().getFullYear()} &copy; Traseallo Solutions. All rights reserved.
+                    ${new Date().getFullYear()} &copy; Trasealla Solutions. All rights reserved.
                   </p>
                 </td>
               </tr>
@@ -909,7 +925,7 @@ async function sendVerificationEmail({ to, adminName, companyName, verificationU
               <tr>
                 <td style="padding:20px 40px;text-align:center;">
                   <p style="margin:0;font-size:12px;color:#9ca3af;">
-                    ${new Date().getFullYear()} &copy; Traseallo Solutions. All rights reserved.
+                    ${new Date().getFullYear()} &copy; Trasealla Solutions. All rights reserved.
                   </p>
                 </td>
               </tr>
@@ -1021,7 +1037,7 @@ async function sendSignupWelcomeEmail({ to, adminName, companyName, trialDays, t
               <tr>
                 <td style="padding:20px 40px;text-align:center;">
                   <p style="margin:0;font-size:12px;color:#9ca3af;">
-                    ${new Date().getFullYear()} &copy; Traseallo Solutions. All rights reserved.
+                    ${new Date().getFullYear()} &copy; Trasealla Solutions. All rights reserved.
                   </p>
                 </td>
               </tr>

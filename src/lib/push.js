@@ -123,7 +123,7 @@ export async function sendPushToUser(userId, payload) {
   if (!subs.length) return { success: true, sent: 0, failed: 0 };
 
   const notifPayload = JSON.stringify({
-    title: payload.title || 'Traseallo Solutions',
+    title: payload.title || 'Trasealla Solutions',
     body:  payload.body  || '',
     icon:  payload.icon  || '/logo-192.png',
     badge: payload.badge || '/badge-72.png',
@@ -178,7 +178,7 @@ export async function sendPushToTenant(tenantId, payload) {
   if (!subs.length) return { success: true, sent: 0, failed: 0 };
 
   const notifPayload = JSON.stringify({
-    title: payload.title || 'Traseallo Solutions',
+    title: payload.title || 'Trasealla Solutions',
     body:  payload.body  || '',
     icon:  payload.icon  || '/logo-192.png',
     badge: payload.badge || '/badge-72.png',

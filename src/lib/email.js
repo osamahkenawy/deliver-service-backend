@@ -73,7 +73,7 @@ function getTransporter() {
 
 /**
  * Get the "From" display name for a tenant.
- * Falls back to: tenant.name → EMAIL_NAME env → "Traseallo Solutions"
+ * Falls back to: tenant.name → EMAIL_NAME env → "Trasealla Solutions"
  */
 async function getFromName(tenantId) {
   if (tenantId) {
@@ -91,7 +91,7 @@ async function getFromName(tenantId) {
       }
     } catch (e) { /* ignore, use fallback */ }
   }
-  return config.smtp.fromName || 'Traseallo Solutions';
+  return config.smtp.fromName || 'Trasealla Solutions';
 }
 
 /**
@@ -174,7 +174,7 @@ async function getTenantBranding(tenantId) {
             ? (typeof rows[0].settings === 'string' ? JSON.parse(rows[0].settings) : rows[0].settings)
             : {};
         } catch (e) { /* ignore */ }
-        const name = settings.company_name || rows[0].name || 'Traseallo Solutions';
+        const name = settings.company_name || rows[0].name || 'Trasealla Solutions';
 
         // Only use tenant logo if it's a non-empty string
         const rawLogo = rows[0].logo_url;
@@ -186,7 +186,7 @@ async function getTenantBranding(tenantId) {
       }
     } catch (e) { /* ignore */ }
   }
-  return { name: 'Traseallo Solutions', logoUrl: defaultLogo, isSystem: true };
+  return { name: 'Trasealla Solutions', logoUrl: defaultLogo, isSystem: true };
 }
 
 /**
@@ -206,7 +206,7 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
       logoAlt: branding.name || 'Traseallo',
       title: '',
       bodyHtml: legacyBodyHtml,
-      footerName: branding.name || 'Traseallo Solutions',
+      footerName: branding.name || 'Trasealla Solutions',
       isSystem: branding.isSystem !== false,
     });
   }
@@ -221,7 +221,7 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
     title, subtitle,
     bodyHtml = opts.body || '',
     ctaText, ctaUrl, copyLink, expiryNote,
-    footerName = branding.name || 'Traseallo Solutions',
+    footerName = branding.name || 'Trasealla Solutions',
     isSystem   = branding.isSystem !== undefined ? branding.isSystem : true,
   } = opts;
   // Use CID for the system logo (when branding has no custom logo)
@@ -280,8 +280,8 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
     </table>` : '';
 
   const footerHtml = isSystem
-    ? `Traseallo Solutions &nbsp;&bull;&nbsp; <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">traseallo.com</a>`
-    : `${footerName} &nbsp;&bull;&nbsp; Powered by <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">Traseallo Solutions</a>`;
+    ? `Trasealla Solutions &nbsp;&bull;&nbsp; <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">traseallo.com</a>`
+    : `${footerName} &nbsp;&bull;&nbsp; Powered by <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">Trasealla Solutions</a>`;
 
   return `<!DOCTYPE html>
 <html lang="en">

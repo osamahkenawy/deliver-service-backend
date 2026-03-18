@@ -29,7 +29,7 @@ export const config = {
     user:     process.env.EMAIL_USER     || process.env.SMTP_USER  || '',
     pass:     process.env.EMAIL_PASS     || process.env.SMTP_PASS  || '',
     from:     process.env.EMAIL_FROM     || process.env.SMTP_USER  || '',
-    fromName: process.env.EMAIL_NAME     || 'Traseallo Solutions',
+    fromName: process.env.EMAIL_NAME     || 'Trasealla Solutions',
     secure:   (process.env.EMAIL_SECURE  || 'false') === 'true',
     tls:      (process.env.EMAIL_TLS     || 'true')  === 'true',
   },

@@ -28,15 +28,17 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || 'sk_test_placeholder');
 export { stripe };
 
 // Plan pricing in AED (converted to fils for Stripe — 1 AED = 100 fils)
-// Aligned with landing page: Starter 125, Growth/Pro 225, Enterprise 415 AED
-// All plans include unlimited drivers and dashboard members
-const PLAN_PRICES = {
+// Hardcoded fallback — the primary source of truth is the `plans` DB table
+// (same table the landing page reads from via GET /api/public/pricing)
+const FALLBACK_PLAN_PRICES = {
   starter: {
     monthly: 12500,   // 125 AED
     yearly: 135000,   // 1350 AED (125 * 12 * 0.9 = 10% discount)
     max_users: 999999,
     max_drivers: 999999,
     max_orders: 1000,
+    baseStops: 1000,
+    extraRate: 0.007,
     level: 1,
   },
   professional: {
@@ -45,6 +47,8 @@ const PLAN_PRICES = {
     max_users: 999999,
     max_drivers: 999999,
     max_orders: 2000,
+    baseStops: 2000,
+    extraRate: 0.01,
     level: 2,
   },
   enterprise: {
@@ -53,55 +57,183 @@ const PLAN_PRICES = {
     max_users: 999999,
     max_drivers: 999999,
     max_orders: 12000,
+    baseStops: 12000,
+    extraRate: 0.012,
     level: 3,
   },
 };
 
-const PLAN_NAMES = {
+const FALLBACK_PLAN_NAMES = {
   starter: 'Starter',
   professional: 'Growth',
   enterprise: 'Enterprise',
 };
 
+// ─── Dynamic plan loader (reads from the same DB table the landing page uses) ──
+let _dbPlanCache = null;
+let _dbPlanCacheTime = 0;
+const DB_PLAN_CACHE_TTL = 60_000; // 1 minute
+
+async function loadDbPlans() {
+  const now = Date.now();
+  if (_dbPlanCache && now - _dbPlanCacheTime < DB_PLAN_CACHE_TTL) return _dbPlanCache;
+  try {
+    const rows = await query(
+      `SELECT slug, name, price_aed, max_drivers, max_users, max_orders_per_month,
+              base_stops, extra_rate_aed, sort_order
+       FROM plans WHERE is_active = 1 ORDER BY sort_order ASC`
+    );
+    if (rows?.length) {
+      const map = {};
+      rows.forEach((r, idx) => {
+        const monthlyFils = Math.round(Number(r.price_aed) * 100);
+        const yearlyFils = Math.round(monthlyFils * 12 * 0.9);
+        map[r.slug] = {
+          monthly: monthlyFils,
+          yearly: yearlyFils,
+          max_users: r.max_users ?? 999999,
+          max_drivers: r.max_drivers ?? 999999,
+          max_orders: r.max_orders_per_month ?? 1000,
+          baseStops: r.base_stops ?? 0,
+          extraRate: Number(r.extra_rate_aed) || 0,
+          level: idx + 1,
+          name: r.name,
+        };
+      });
+      _dbPlanCache = map;
+      _dbPlanCacheTime = now;
+      return map;
+    }
+  } catch (err) {
+    console.warn('[Stripe] Failed to load plans from DB, using fallback:', err.message);
+  }
+  return null;
+}
+
+/** Get plan config (DB first, then hardcoded fallback) */
+async function getPlanPrices() {
+  const db = await loadDbPlans();
+  return db || FALLBACK_PLAN_PRICES;
+}
+
+function getPlanName(planConfig, slug) {
+  if (planConfig?.[slug]?.name) return planConfig[slug].name;
+  return FALLBACK_PLAN_NAMES[slug] || slug;
+}
+
 // ─── Stripe Price Cache ──────────────────────────────────────
-// Cache Stripe Price IDs so we only create them once per server lifecycle.
-// Key: "plan_cycle" e.g. "professional_monthly"
+// Cache Stripe Price IDs with TTL and max size to prevent memory leaks.
 const stripePriceCache = {};
+const stripePriceCacheTimestamps = {};
+const STRIPE_PRICE_CACHE_TTL = 3600_000; // 1 hour
+const STRIPE_PRICE_CACHE_MAX_SIZE = 100;
+
+function getFromPriceCache(key) {
+  const ts = stripePriceCacheTimestamps[key];
+  if (!ts || Date.now() - ts > STRIPE_PRICE_CACHE_TTL) {
+    delete stripePriceCache[key];
+    delete stripePriceCacheTimestamps[key];
+    return undefined;
+  }
+  return stripePriceCache[key];
+}
+
+function setInPriceCache(key, value) {
+  // Evict oldest entries if cache is full
+  const keys = Object.keys(stripePriceCache);
+  if (keys.length >= STRIPE_PRICE_CACHE_MAX_SIZE) {
+    const oldest = keys.sort((a, b) => (stripePriceCacheTimestamps[a] || 0) - (stripePriceCacheTimestamps[b] || 0))[0];
+    delete stripePriceCache[oldest];
+    delete stripePriceCacheTimestamps[oldest];
+  }
+  stripePriceCache[key] = value;
+  stripePriceCacheTimestamps[key] = Date.now();
+}
+
+/** Invalidate all caches (call after plan price changes) */
+export function invalidatePlanCaches() {
+  _dbPlanCache = null;
+  _dbPlanCacheTime = 0;
+  Object.keys(stripePriceCache).forEach(k => { delete stripePriceCache[k]; delete stripePriceCacheTimestamps[k]; });
+  console.log('[Stripe] All plan caches invalidated');
+}
+
+/**
+ * Compute dynamic price in fils based on estimated deliveries.
+ * Formula: base + max(0, estimatedDeliveries - baseStops) * extraRate
+ * Returns price in fils (AED × 100).
+ */
+function computeDynamicPrice(planConfig, billingCycle, estimatedDeliveries) {
+  const baseFils = planConfig[billingCycle];
+  if (!estimatedDeliveries || estimatedDeliveries <= 0) return baseFils;
+
+  const baseStops = planConfig.baseStops || 0;
+  const extraRate = planConfig.extraRate || 0;
+  const extra = Math.max(0, estimatedDeliveries - baseStops);
+  const extraCostAed = extra * extraRate;
+  const extraCostFils = Math.round(extraCostAed * 100);
+  return baseFils + extraCostFils;
+}
 
 /**
  * Get or create a Stripe recurring Price for a given plan + billing cycle.
+ * If estimatedDeliveries is provided, creates a custom price for the dynamic amount.
  * Stripe requires a persistent Price object for subscription updates / proration.
  */
-async function getOrCreateStripePrice(plan, billingCycle) {
-  const cacheKey = `${plan}_${billingCycle}`;
-  if (stripePriceCache[cacheKey]) return stripePriceCache[cacheKey];
-
+async function getOrCreateStripePrice(plan, billingCycle, estimatedDeliveries = 0) {
+  const PLAN_PRICES = await getPlanPrices();
   const planConfig = PLAN_PRICES[plan];
   if (!planConfig) throw new Error(`Unknown plan: ${plan}`);
 
-  const unitAmount = planConfig[billingCycle];
+  const unitAmount = estimatedDeliveries > 0
+    ? computeDynamicPrice(planConfig, billingCycle, estimatedDeliveries)
+    : planConfig[billingCycle];
+
+  // Use amount in cache key so different delivery volumes get different prices
+  const cacheKey = `${plan}_${billingCycle}_${unitAmount}`;
+  const cached = getFromPriceCache(cacheKey);
+  if (cached) return cached;
+
   const interval = billingCycle === 'yearly' ? 'year' : 'month';
-  const planName = PLAN_NAMES[plan] || plan;
+  const planName = getPlanName(PLAN_PRICES, plan);
 
   // Search for an existing active price with matching metadata
   const existingPrices = await stripe.prices.search({
     query: `active:'true' AND metadata['traseallo_plan']:'${plan}' AND metadata['traseallo_cycle']:'${billingCycle}'`,
-    limit: 1,
+    limit: 5,
   });
 
-  if (existingPrices.data.length > 0) {
-    const priceId = existingPrices.data[0].id;
-    stripePriceCache[cacheKey] = priceId;
-    console.log(`[Stripe] Found existing price ${priceId} for ${cacheKey}`);
-    return priceId;
+  // Find one whose unit_amount still matches the DB price
+  const match = existingPrices.data.find(p => p.unit_amount === unitAmount);
+  if (match) {
+    setInPriceCache(cacheKey, match.id);
+    console.log(`[Stripe] Found existing price ${match.id} for ${cacheKey}`);
+    return match.id;
   }
 
-  // Create a new Product + Price
-  const product = await stripe.products.create({
-    name: `Traseallo ${planName}`,
-    description: `${planName} — ${billingCycle === 'yearly' ? 'Annual' : 'Monthly'} subscription`,
-    metadata: { traseallo_plan: plan },
+  // If there are stale prices with old amounts, archive them
+  for (const old of existingPrices.data) {
+    if (old.unit_amount !== unitAmount) {
+      try { await stripe.prices.update(old.id, { active: false }); } catch { /* ignore */ }
+      console.log(`[Stripe] Archived stale price ${old.id} (was ${old.unit_amount}, now ${unitAmount})`);
+    }
+  }
+
+  // Find or create a reusable Product for this plan (avoid duplicates)
+  let product;
+  const existingProducts = await stripe.products.search({
+    query: `active:'true' AND metadata['traseallo_plan']:'${plan}'`,
+    limit: 1,
   });
+  if (existingProducts.data.length > 0) {
+    product = existingProducts.data[0];
+  } else {
+    product = await stripe.products.create({
+      name: `Traseallo ${planName}`,
+      description: `${planName} subscription`,
+      metadata: { traseallo_plan: plan },
+    });
+  }
 
   const price = await stripe.prices.create({
     product: product.id,
@@ -111,7 +243,7 @@ async function getOrCreateStripePrice(plan, billingCycle) {
     metadata: { traseallo_plan: plan, traseallo_cycle: billingCycle },
   });
 
-  stripePriceCache[cacheKey] = price.id;
+  setInPriceCache(cacheKey, price.id);
   console.log(`[Stripe] Created new price ${price.id} for ${cacheKey}`);
   return price.id;
 }
@@ -125,7 +257,10 @@ async function getOrCreateStripePrice(plan, billingCycle) {
 router.post('/create-checkout-session', authMiddleware, async (req, res) => {
   try {
     const { plan, billing_cycle = 'monthly' } = req.body;
+    const estimated_deliveries = Math.max(0, parseInt(req.body.estimated_deliveries) || 0);
     const tenantId = req.tenantId;
+
+    const PLAN_PRICES = await getPlanPrices();
 
     if (!plan || !PLAN_PRICES[plan]) {
       return res.status(400).json({ success: false, message: 'Invalid plan. Choose starter, professional, or enterprise.' });
@@ -137,7 +272,7 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
 
     // Check if tenant already has a Stripe subscription → route to upgrade instead
     const [existingSub] = await query(
-      "SELECT stripe_subscription_id, stripe_customer_id, plan FROM subscriptions WHERE tenant_id = ? AND status = 'active' AND stripe_subscription_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+      "SELECT stripe_subscription_id, stripe_customer_id, plan, billing_cycle AS sub_billing_cycle FROM subscriptions WHERE tenant_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
       [tenantId]
     );
 
@@ -150,7 +285,24 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
       });
     }
 
-    const planName = PLAN_NAMES[plan];
+    // BUG 1 FIX: Prevent creating checkout for the same plan user is already on
+    if (existingSub && existingSub.plan === plan && (existingSub.sub_billing_cycle || 'monthly') === billing_cycle) {
+      return res.status(400).json({
+        success: false,
+        message: `You are already on the ${getPlanName(PLAN_PRICES, plan)} plan (${billing_cycle}). No payment needed.`,
+      });
+    }
+
+    if (existingSub?.stripe_subscription_id) {
+      return res.json({
+        success: true,
+        has_subscription: true,
+        current_plan: existingSub.plan,
+        message: 'You already have an active subscription. Use the upgrade endpoint for proration.',
+      });
+    }
+
+    const planName = getPlanName(PLAN_PRICES, plan);
 
     // Get tenant info for metadata
     const [tenant] = await query('SELECT name, email, slug FROM tenants WHERE id = ?', [tenantId]);
@@ -158,8 +310,8 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Tenant not found' });
     }
 
-    // Get or create a persistent Stripe Price
-    const priceId = await getOrCreateStripePrice(plan, billing_cycle);
+    // Get or create a persistent Stripe Price (dynamic if estimated_deliveries > 0)
+    const priceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries);
 
     const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
 
@@ -172,6 +324,7 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
         plan: plan,
         billing_cycle: billing_cycle,
         tenant_name: tenant.name,
+        estimated_deliveries: String(estimated_deliveries || 0),
       },
       customer_email: tenant.email || req.user?.email,
       success_url: `${frontendUrl}/settings?tab=subscription&payment=success&plan=${plan}&session_id={CHECKOUT_SESSION_ID}`,
@@ -200,7 +353,10 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
 router.post('/preview-upgrade', authMiddleware, async (req, res) => {
   try {
     const { plan, billing_cycle = 'monthly' } = req.body;
+    const estimated_deliveries = Math.max(0, parseInt(req.body.estimated_deliveries) || 0);
     const tenantId = req.tenantId;
+
+    const PLAN_PRICES = await getPlanPrices();
 
     if (!plan || !PLAN_PRICES[plan]) {
       return res.status(400).json({ success: false, message: 'Invalid plan.' });
@@ -250,8 +406,8 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
       return res.status(500).json({ success: false, message: 'Subscription has no items.' });
     }
 
-    // Get new price ID
-    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle);
+    // Get new price ID (dynamic if estimated_deliveries > 0)
+    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries);
 
     // Preview the upcoming invoice with the proposed change
     const prorationDate = Math.floor(Date.now() / 1000);
@@ -302,9 +458,9 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
       is_upgrade: isUpgrade,
       is_downgrade: isDowngrade,
       current_plan: sub.plan,
-      current_plan_name: PLAN_NAMES[sub.plan] || sub.plan,
+      current_plan_name: getPlanName(PLAN_PRICES, sub.plan),
       new_plan: plan,
-      new_plan_name: PLAN_NAMES[plan] || plan,
+      new_plan_name: getPlanName(PLAN_PRICES, plan),
       billing_cycle,
       proration: {
         credit: parseFloat(creditAmount.toFixed(2)),      // negative number (unused current plan)
@@ -313,7 +469,7 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
         amount_due_now: parseFloat(amountDueNow.toFixed(2)),
       },
       next_cycle: {
-        amount: PLAN_PRICES[plan][billing_cycle] / 100,
+        amount: computeDynamicPrice(PLAN_PRICES[plan], billing_cycle, estimated_deliveries) / 100,
         date: periodEnd.toISOString(),
         date_formatted: periodFormatted,
       },
@@ -337,7 +493,10 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
 router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
   try {
     const { plan, billing_cycle = 'monthly', proration_date } = req.body;
+    const estimated_deliveries = Math.max(0, parseInt(req.body.estimated_deliveries) || 0);
     const tenantId = req.tenantId;
+
+    const PLAN_PRICES = await getPlanPrices();
 
     if (!plan || !PLAN_PRICES[plan]) {
       return res.status(400).json({ success: false, message: 'Invalid plan.' });
@@ -360,6 +519,23 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
     const currentLevel = PLAN_PRICES[sub.plan]?.level || 0;
     const newLevel = PLAN_PRICES[plan]?.level || 0;
     const isUpgrade = newLevel > currentLevel;
+    const isDowngrade = newLevel < currentLevel;
+    const isSamePlan = plan === sub.plan && billing_cycle === (sub.billing_cycle || 'monthly');
+
+    if (isSamePlan) {
+      return res.status(400).json({ success: false, message: 'You are already on this plan and billing cycle.' });
+    }
+
+    // BUG 4 FIX: Block downgrades — require contacting support
+    if (isDowngrade) {
+      return res.status(400).json({
+        success: false,
+        message: 'Downgrading your plan is not available through self-service. Please contact support@traseallo.com to request a plan change.',
+        downgrade_blocked: true,
+        current_plan: sub.plan,
+        requested_plan: plan,
+      });
+    }
 
     // Retrieve the Stripe subscription
     const stripeSub = await stripe.subscriptions.retrieve(sub.stripe_subscription_id);
@@ -376,8 +552,8 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
       return res.status(500).json({ success: false, message: 'Subscription has no items.' });
     }
 
-    // Get new price ID
-    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle);
+    // Get new price ID (dynamic if estimated_deliveries > 0)
+    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries);
 
     // Build update params
     const updateParams = {
@@ -392,6 +568,7 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
         billing_cycle: billing_cycle,
         previous_plan: sub.plan,
         upgraded_at: new Date().toISOString(),
+        estimated_deliveries: String(estimated_deliveries || 0),
       },
     };
 
@@ -442,8 +619,8 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
     return res.json({
       success: true,
       message: isUpgrade
-        ? `Upgraded to ${PLAN_NAMES[plan]}! Prorated charge applied for the remaining billing period.`
-        : `Plan changed to ${PLAN_NAMES[plan]}. Prorated adjustment applied.`,
+        ? `Upgraded to ${getPlanName(PLAN_PRICES, plan)}! Prorated charge applied for the remaining billing period.`
+        : `Plan changed to ${getPlanName(PLAN_PRICES, plan)}. Prorated adjustment applied.`,
       plan,
       billing_cycle,
       is_upgrade: isUpgrade,
@@ -478,6 +655,7 @@ async function logBillingAudit(tenantId, subscriptionId, details) {
  * Called by both webhook and verify-session endpoints (for first-time checkout)
  */
 async function activatePlan(tenantId, plan, billingCycle, stripeSubscriptionId = null, stripeCustomerId = null) {
+  const PLAN_PRICES = await getPlanPrices();
   const planConfig = PLAN_PRICES[plan];
   if (!planConfig) {
     console.error(`[Stripe] activatePlan: unknown plan "${plan}"`);
@@ -487,9 +665,23 @@ async function activatePlan(tenantId, plan, billingCycle, stripeSubscriptionId =
   const periodDays = billingCycle === 'yearly' ? 365 : 30;
 
   const [existingSub] = await query(
-    'SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
+    'SELECT id, plan, status, stripe_subscription_id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
     [tenantId]
   );
+
+  // BUG 2 FIX: Idempotency guard — if this exact Stripe subscription is already active
+  // with the same plan, skip the update to prevent duplicate audit entries / emails
+  // from the verify-session + webhook race condition.
+  if (
+    existingSub &&
+    stripeSubscriptionId &&
+    existingSub.stripe_subscription_id === stripeSubscriptionId &&
+    existingSub.plan === plan &&
+    existingSub.status === 'active'
+  ) {
+    console.log(`[Stripe] activatePlan: tenant ${tenantId} already active on ${plan} with sub ${stripeSubscriptionId} — skipping duplicate`);
+    return true;
+  }
 
   if (existingSub) {
     await execute(
@@ -561,7 +753,7 @@ async function sendInvoiceEmails(tenantId, plan, billingCycle, planConfig) {
   if (!tenant) return;
   const admins = await query("SELECT email, full_name FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
 
-  const planName = PLAN_NAMES[plan] || plan;
+  const planName = getPlanName(null, plan);
   const priceAED = billingCycle === 'yearly'
     ? (planConfig.yearly / 100).toFixed(2)
     : (planConfig.monthly / 100).toFixed(2);
@@ -612,8 +804,8 @@ async function sendProrationInvoiceEmail(tenantId, previousPlan, newPlan, billin
   if (!tenant) return;
   const admins = await query("SELECT email, full_name FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
 
-  const prevName = PLAN_NAMES[previousPlan] || previousPlan;
-  const newName = PLAN_NAMES[newPlan] || newPlan;
+  const prevName = getPlanName(null, previousPlan);
+  const newName = getPlanName(null, newPlan);
   const cycleLabel = billingCycle === 'yearly' ? 'Annual' : 'Monthly';
   const newPriceAED = (planConfig[billingCycle] / 100).toFixed(2);
   const invoiceNumber = `PRO-${tenantId}-${Date.now().toString(36).toUpperCase()}`;
@@ -669,9 +861,9 @@ async function sendProrationInvoiceEmail(tenantId, previousPlan, newPlan, billin
 async function getInvoiceRecipients(tenantId) {
   const [tenant] = await query('SELECT email FROM tenants WHERE id = ?', [tenantId]);
   const admins = await query("SELECT email FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
-  const companyEmail = config.smtp.from || config.smtp.user;
+  // BUG 13 FIX: Only include tenant email + admin emails — do NOT include the
+  // company/platform SMTP email, as that is the sender not a recipient.
   const recipients = new Set();
-  if (companyEmail) recipients.add(companyEmail);
   if (tenant?.email) recipients.add(tenant.email);
   for (const a of admins) { if (a.email) recipients.add(a.email); }
   return recipients;
@@ -873,6 +1065,7 @@ export async function handleStripeEvent(event) {
         const newPlan = subscription.metadata?.plan;
         const newCycle = subscription.metadata?.billing_cycle;
         if (newPlan && newPlan !== sub.plan) {
+          const PLAN_PRICES = await getPlanPrices();
           const planConfig = PLAN_PRICES[newPlan];
           if (planConfig) {
             const periodEnd = new Date(subscription.current_period_end * 1000);

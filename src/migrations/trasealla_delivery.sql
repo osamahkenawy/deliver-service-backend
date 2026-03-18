@@ -25,9 +25,9 @@ CREATE TABLE IF NOT EXISTS plans (
 );
 
 INSERT INTO plans (name, slug, description, max_drivers, max_users, max_orders_per_month, price_aed, setup_fee_aed, features) VALUES
-('Starter', 'starter', 'Perfect for small companies getting started', 10, 5, 1000, 750.00, 0.00, '["Dedicated Company Portal","Basic Dashboard","General Reporting","Barcode / QR Management","Basic Map Integration","Up to 5 Users","Standard Support (Business Hours)","Hosting & Maintenance"]'),
-('Pro', 'professional', 'For growing companies needing more control', 50, 15, 5000, 1350.00, 0.00, '["Everything in Starter","Up to 15 Users","Advanced Reporting & Analytics","Admin Permissions & Controls","Export Reports (Excel / PDF)","Smart Notifications & Alerts","Priority Support","Enhanced Operations Management"]'),
-('Enterprise', 'enterprise', 'For large companies requiring full control', 999, 999, 999999, 2500.00, 0.00, '["Everything in Pro","Mobile App for Drivers","Live Tracking","Task Management for Drivers","API Integration","Full Branding Customization","Dedicated Account Manager","SLA Priority Support"]');
+('Starter', 'starter', '1,000 base deliveries and unlimited drivers and dashboard members', 999999, 999999, 1000, 125.00, 0.00, '["Create and optimize routes","Unlimited merchants and drivers","Real-time tracking and notifications","1 custom delivery property","5 proof of delivery photos per stop","30 day data history"]'),
+('Growth', 'professional', '2,000 base deliveries and unlimited drivers and dashboard members', 999999, 999999, 2000, 225.00, 0.00, '["Everything in Starter","Branded recipient tracking page","Custom notification sender ID","3 custom delivery properties","Extra proof of delivery photos per stop (10)","1 year data history"]'),
+('Enterprise', 'enterprise', '12,000 base deliveries and unlimited drivers and dashboard members', 999999, 999999, 12000, 415.00, 0.00, '["Everything in Growth","Personalized onboarding","Geofencing-restricted deliveries","10 custom delivery properties","5 year data history","Dedicated account manager"]');
 
 -- ============================================================
 -- 2. TENANTS (businesses using the platform)

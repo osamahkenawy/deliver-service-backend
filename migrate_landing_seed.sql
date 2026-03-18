@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS landing_contacts (
   first_name VARCHAR(100) NOT NULL,
   last_name VARCHAR(100),
   email VARCHAR(255) NOT NULL,
+  phone VARCHAR(50),
   subject VARCHAR(255),
   message TEXT,
   source VARCHAR(50) DEFAULT 'landing_page',

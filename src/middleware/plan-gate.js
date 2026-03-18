@@ -26,7 +26,7 @@ const PLAN_LEVEL = {
 
 const PLAN_FEATURES = {
   trial: {
-    route_optimization: false,
+    route_optimization: true,
     custom_sms_sender: false,
     branded_tracking: false,
     custom_stop_properties: 1,
@@ -34,14 +34,18 @@ const PLAN_FEATURES = {
     data_retention_days: 30,
     customizable_manifests: false,
     notification_quiet_hours: false,
-    api_access: false,
+    actual_time_at_stop: false,
+    proof_of_custody: false,
+    personalized_onboarding: false,
+    geofencing: false,
+    api_access: true,
     bulk_import: true,
-    advanced_reporting: false,
-    driver_app: false,
-    live_tracking: false,
+    advanced_reporting: true,
+    driver_app: true,
+    live_tracking: true,
   },
   starter: {
-    route_optimization: false,
+    route_optimization: true,
     custom_sms_sender: false,
     branded_tracking: false,
     custom_stop_properties: 1,
@@ -49,11 +53,15 @@ const PLAN_FEATURES = {
     data_retention_days: 30,
     customizable_manifests: false,
     notification_quiet_hours: false,
-    api_access: false,
+    actual_time_at_stop: false,
+    proof_of_custody: false,
+    personalized_onboarding: false,
+    geofencing: false,
+    api_access: true,
     bulk_import: true,
-    advanced_reporting: false,
-    driver_app: false,
-    live_tracking: false,
+    advanced_reporting: true,
+    driver_app: true,
+    live_tracking: true,
   },
   professional: {
     route_optimization: true,
@@ -64,6 +72,10 @@ const PLAN_FEATURES = {
     data_retention_days: 365,
     customizable_manifests: true,
     notification_quiet_hours: true,
+    actual_time_at_stop: true,
+    proof_of_custody: true,
+    personalized_onboarding: false,
+    geofencing: false,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -79,6 +91,10 @@ const PLAN_FEATURES = {
     data_retention_days: 1825,
     customizable_manifests: true,
     notification_quiet_hours: true,
+    actual_time_at_stop: true,
+    proof_of_custody: true,
+    personalized_onboarding: true,
+    geofencing: true,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -94,6 +110,10 @@ const PLAN_FEATURES = {
     data_retention_days: 99999,
     customizable_manifests: true,
     notification_quiet_hours: true,
+    actual_time_at_stop: true,
+    proof_of_custody: true,
+    personalized_onboarding: true,
+    geofencing: true,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -200,9 +220,12 @@ export async function loadSubscription(req, _res, next) {
     }
 
     // Resolve limits — prefer plan table values, fallback to subscription values
-    const maxDrivers = row.plan_max_drivers ?? 10;
-    const maxUsers = row.sub_max_users ?? row.plan_max_users ?? 5;
-    const maxOrdersPerMonth = row.plan_max_orders ?? 1000;
+    // BUG 9 FIX: Fallback defaults should be generous (999999) rather than
+    // restrictive (10/5), since a missing plan row likely means the plan table
+    // is misconfigured — restrictive defaults would silently lock out users.
+    const maxDrivers = row.plan_max_drivers ?? row.sub_max_users ?? 999999;
+    const maxUsers = row.sub_max_users ?? row.plan_max_users ?? 999999;
+    const maxOrdersPerMonth = row.plan_max_orders ?? 999999;
 
     req.subscription = {
       subscription_id: row.subscription_id,
@@ -243,7 +266,8 @@ function _defaultSubscription(plan = 'trial') {
     plan_level: PLAN_LEVEL[plan] ?? 0,
     status: 'none',
     features: PLAN_FEATURES[plan] || PLAN_FEATURES.trial,
-    limits: { max_drivers: 10, max_users: 5, max_orders_per_month: 1000 },
+    // BUG 9 FIX: generous fallback limits so a missing plan row doesn't silently block users
+    limits: { max_drivers: 999999, max_users: 999999, max_orders_per_month: 999999 },
     display_name: PLAN_DISPLAY[plan] || plan,
     is_trial: true,
     trial_end: null,
@@ -279,16 +303,38 @@ export function checkTenantActive() {
     // ─── Check subscription-level status first ───
     const subStatus = sub?.status;
 
-    // Trial expired — hard block
+    // BUG 8 FIX: Check grace period BEFORE hard-blocking trial_expired.
+    // If the trial is expired but still within the 7-day grace window, allow
+    // access with a warning header instead of blocking outright.
     if (subStatus === 'trial_expired' || (sub?.trial_expired && sub?.is_trial)) {
-      return res.status(403).json({
-        success: false,
-        upgrade_required: true,
-        trial_expired: true,
-        message: 'Your free trial has expired. Please upgrade to a paid plan to continue using the platform.',
-        current_plan: sub.plan,
-        trial_days_remaining: sub.trial_days_remaining,
-      });
+      if (sub?.trial_days_remaining !== null) {
+        const daysOverdue = Math.abs(sub.trial_days_remaining);
+        if (daysOverdue <= 7) {
+          // Within grace period — allow access with warning header
+          res.set('X-Trial-Warning', `Trial expired ${daysOverdue} day(s) ago. Subscribe within ${7 - daysOverdue} day(s).`);
+          // Fall through to next() at the bottom
+        } else {
+          // Grace period exhausted — hard block
+          return res.status(403).json({
+            success: false,
+            upgrade_required: true,
+            trial_expired: true,
+            message: 'Your trial has expired. Please subscribe to continue using the platform.',
+            current_plan: sub.plan,
+            trial_days_remaining: sub.trial_days_remaining,
+          });
+        }
+      } else {
+        // No trial_days_remaining info — hard block as before
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          trial_expired: true,
+          message: 'Your free trial has expired. Please upgrade to a paid plan to continue using the platform.',
+          current_plan: sub.plan,
+          trial_days_remaining: sub.trial_days_remaining,
+        });
+      }
     }
 
     // Past due — warn but allow limited access (grace period)
@@ -325,22 +371,6 @@ export function checkTenantActive() {
         message: 'Your account has been cancelled. Please contact support.',
         current_plan: sub.plan,
       });
-    }
-
-    // Grace period: trial expired but within 7-day grace (legacy check via tenant.trial_ends_at)
-    if (sub?.trial_expired && sub?.trial_days_remaining !== null) {
-      const daysOverdue = Math.abs(sub.trial_days_remaining);
-      if (daysOverdue > 7) {
-        return res.status(403).json({
-          success: false,
-          upgrade_required: true,
-          trial_expired: true,
-          message: 'Your trial has expired. Please subscribe to continue using the platform.',
-          current_plan: sub.plan,
-        });
-      }
-      // Within grace period — add warning header
-      res.set('X-Trial-Warning', `Trial expired ${daysOverdue} day(s) ago. Subscribe within ${7 - daysOverdue} day(s).`);
     }
 
     next();

@@ -343,11 +343,11 @@ router.get('/branding', async (req, res) => {
       );
     }
     if (!tenantRow) {
-      return res.json({ success: true, data: { name: 'Traseallo Solutions', logo_url: null, logo_url_white: null } });
+      return res.json({ success: true, data: { name: 'Trasealla Solutions', logo_url: null, logo_url_white: null } });
     }
     return res.json({ success: true, data: { name: tenantRow.name, logo_url: tenantRow.logo_url, logo_url_white: tenantRow.logo_url_white } });
   } catch (err) {
-    return res.json({ success: true, data: { name: 'Traseallo Solutions', logo_url: null, logo_url_white: null } });
+    return res.json({ success: true, data: { name: 'Trasealla Solutions', logo_url: null, logo_url_white: null } });
   }
 });
 

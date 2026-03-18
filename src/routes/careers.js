@@ -125,7 +125,7 @@ publicCareersRouter.post('/careers/apply', upload.single('resume'), async (req, 
               <a href="https://www.linkedin.com/company/110608503/" style="color:#f97316;text-decoration:none;">LinkedIn</a>
             </p>
           `,
-          footerName: 'Traseallo Solutions',
+          footerName: 'Trasealla Solutions',
           isSystem: true,
         }),
       });
@@ -154,7 +154,7 @@ publicCareersRouter.post('/careers/apply', upload.single('resume'), async (req, 
             </table>
             <p>Log in to the <a href="https://app.traseallo.com/super-admin/vacancies" style="color:#f97316;text-decoration:none;font-weight:600;">Super Admin panel</a> to review.</p>
           `,
-          footerName: 'Traseallo Solutions',
+          footerName: 'Trasealla Solutions',
           isSystem: true,
         }),
       });

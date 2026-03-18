@@ -426,9 +426,12 @@ router.post('/tenants/:id/activate-plan', verifySuperAdmin, async (req, res) => 
     const maxUsers = planMaxUsers[plan] || 999999;
 
     if (existingSub) {
+      // BUG 10 FIX: Set current_period_start and billing_cycle so the subscription
+      // data is complete and any future period-end checks can work correctly.
       await execute(
         `UPDATE subscriptions 
-         SET plan = ?, status = 'active', max_users = ?, current_period_end = ?, trial_end = NULL
+         SET plan = ?, status = 'active', max_users = ?, billing_cycle = 'yearly',
+             current_period_start = NOW(), current_period_end = ?, trial_end = NULL
          WHERE id = ?`,
         [plan, maxUsers, periodEnd, existingSub.id]
       );
@@ -732,7 +735,7 @@ router.post('/tenants/:id/impersonate', verifySuperAdmin, async (req, res) => {
 // ══════════════════════════════════════════════════════════════
 router.post('/tenants', verifySuperAdmin, async (req, res) => {
   try {
-    const { name, slug, email, phone, city, country, industry, max_users = 10, status = 'active' } = req.body;
+    const { name, slug, email, phone, city, country, industry, max_users = 999999, plan: tenantPlan = 'starter', status = 'active' } = req.body;
 
     if (!name || !email) {
       return res.status(400).json({ error: 'Name and email are required' });
@@ -766,9 +769,13 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
     );
 
     // Create a subscription
+    // BUG 20 FIX: Use requested plan (default starter), features: {} so plan-gate
+    // uses the plan's feature set rather than granting self_hosted-level access.
+    const validTenantPlans = ['starter', 'professional', 'enterprise', 'self_hosted'];
+    const safePlan = validTenantPlans.includes(tenantPlan) ? tenantPlan : 'starter';
     await execute(
-      `INSERT INTO subscriptions (tenant_id, plan, status, max_users, features) VALUES (?, 'starter', 'active', ?, ?)`,
-      [tenantId, max_users, JSON.stringify({ all: true })]
+      `INSERT INTO subscriptions (tenant_id, plan, status, max_users, billing_cycle, current_period_start, current_period_end, features) VALUES (?, ?, 'active', ?, 'yearly', NOW(), DATE_ADD(NOW(), INTERVAL 1 YEAR), ?)`,
+      [tenantId, safePlan, max_users, JSON.stringify({})]
     );
 
     const newTenant = await query('SELECT * FROM tenants WHERE id = ?', [tenantId]);
@@ -779,7 +786,7 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
         const loginUrl = config.frontendUrl + '/login';
         const bodyHtml = `
           <p>Hi <strong>${name} Admin</strong>,</p>
-          <p>Your tenant <strong>${name}</strong> has been created on <strong>Traseallo Solutions</strong>. You can now log in and start managing your delivery operations.</p>
+          <p>Your tenant <strong>${name}</strong> has been created on <strong>Trasealla Solutions</strong>. You can now log in and start managing your delivery operations.</p>
           <table cellpadding="0" cellspacing="0" style="margin:16px 0 20px;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;width:100%;">
             <tr style="background:#f8fafc;">
               <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Tenant</td>
@@ -795,7 +802,7 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
             </tr>
             <tr>
               <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;">Plan</td>
-              <td style="padding:10px 16px;color:#111827;font-size:14px;">Starter (${max_users} users max)</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;">${ { starter: 'Starter', professional: 'Growth', enterprise: 'Enterprise', self_hosted: 'Self-Hosted' }[safePlan] || safePlan }</td>
             </tr>
           </table>
           <p style="color:#ef4444;font-size:13px;">&#9888; Please change your password after your first login for security.</p>
@@ -803,7 +810,7 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
         sendNotificationEmail({
           to: email,
           subject: `Welcome to Traseallo — Your Tenant "${name}" is Ready!`,
-          title: 'Welcome to Traseallo Solutions!',
+          title: 'Welcome to Trasealla Solutions!',
           body: bodyHtml,
           ctaText: 'Login Now',
           ctaUrl: loginUrl,
@@ -965,7 +972,7 @@ router.get('/settings', verifySuperAdmin, async (req, res) => {
 
     // Return settings grouped by category, with defaults
     const defaults = {
-      platform_name: 'Traseallo Solutions',
+      platform_name: 'Trasealla Solutions',
       platform_email: 'info@traseallo.com',
       support_email: 'support@traseallo.com',
       default_currency: 'AED',
