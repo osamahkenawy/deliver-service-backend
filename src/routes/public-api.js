@@ -191,12 +191,10 @@ router.post('/start-trial', async (req, res) => {
     );
 
     // ── 3. Create Trial Subscription ──
-    // BUG 3 FIX: features should be empty (not {all:true}) so plan-gate enforces
-    // starter-level limits during trial. Trial plan inherits starter features.
-    // BUG 19 FIX: max_users 15 for trials (was 5 — too restrictive to evaluate the platform).
+    // Trial subscription: 5 users/drivers max during trial period
     await execute(
       `INSERT INTO subscriptions (tenant_id, plan, status, max_users, trial_start, trial_end, trial_days, features, started_at)
-       VALUES (?, 'trial', 'trialing', 15, ?, ?, ?, ?, NOW())`,
+       VALUES (?, 'trial', 'trialing', 5, ?, ?, ?, ?, NOW())`,
       [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({})]
     );
 

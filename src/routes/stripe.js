@@ -34,8 +34,8 @@ const FALLBACK_PLAN_PRICES = {
   starter: {
     monthly: 12500,   // 125 AED
     yearly: 135000,   // 1350 AED (125 * 12 * 0.9 = 10% discount)
-    max_users: 999999,
-    max_drivers: 999999,
+    max_users: 5,
+    max_drivers: 10,
     max_orders: 1000,
     baseStops: 1000,
     extraRate: 0.007,
@@ -44,9 +44,9 @@ const FALLBACK_PLAN_PRICES = {
   professional: {
     monthly: 22500,   // 225 AED
     yearly: 243000,   // 2430 AED (225 * 12 * 0.9)
-    max_users: 999999,
-    max_drivers: 999999,
-    max_orders: 2000,
+    max_users: 20,
+    max_drivers: 50,
+    max_orders: 3000,
     baseStops: 2000,
     extraRate: 0.01,
     level: 2,
@@ -54,8 +54,8 @@ const FALLBACK_PLAN_PRICES = {
   enterprise: {
     monthly: 41500,   // 415 AED
     yearly: 448200,   // 4482 AED (415 * 12 * 0.9)
-    max_users: 999999,
-    max_drivers: 999999,
+    max_users: 100,
+    max_drivers: 999,
     max_orders: 12000,
     baseStops: 12000,
     extraRate: 0.012,
