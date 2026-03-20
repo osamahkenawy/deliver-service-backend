@@ -171,7 +171,9 @@ function computeDynamicPrice(planConfig, billingCycle, estimatedDeliveries) {
   const extraRate = planConfig.extraRate || 0;
   const extra = Math.max(0, estimatedDeliveries - baseStops);
   const extraCostAed = extra * extraRate;
-  const extraCostFils = Math.round(extraCostAed * 100);
+  // For yearly billing, charge the extra for 12 months (matching frontend computePrice)
+  const multiplier = billingCycle === 'yearly' ? 12 : 1;
+  const extraCostFils = Math.round(extraCostAed * multiplier * 100);
   return baseFils + extraCostFils;
 }
 
@@ -257,13 +259,13 @@ async function getOrCreateStripePrice(plan, billingCycle, estimatedDeliveries = 
 router.post('/create-checkout-session', authMiddleware, async (req, res) => {
   try {
     const { plan, billing_cycle = 'monthly' } = req.body;
-    const estimated_deliveries = Math.max(0, parseInt(req.body.estimated_deliveries) || 0);
+    const estimated_deliveries = Math.min(500000, Math.max(0, parseInt(req.body.estimated_deliveries) || 0));
     const tenantId = req.tenantId;
 
     const PLAN_PRICES = await getPlanPrices();
 
     if (!plan || !PLAN_PRICES[plan]) {
-      return res.status(400).json({ success: false, message: 'Invalid plan. Choose starter, professional, or enterprise.' });
+      return res.status(400).json({ success: false, message: 'Invalid plan. Choose starter, growth, or enterprise.' });
     }
 
     if (!['monthly', 'yearly'].includes(billing_cycle)) {
@@ -344,7 +346,7 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
 router.post('/preview-upgrade', authMiddleware, async (req, res) => {
   try {
     const { plan, billing_cycle = 'monthly' } = req.body;
-    const estimated_deliveries = Math.max(0, parseInt(req.body.estimated_deliveries) || 0);
+    const estimated_deliveries = Math.min(500000, Math.max(0, parseInt(req.body.estimated_deliveries) || 0));
     const tenantId = req.tenantId;
 
     const PLAN_PRICES = await getPlanPrices();
@@ -484,7 +486,7 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
 router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
   try {
     const { plan, billing_cycle = 'monthly', proration_date } = req.body;
-    const estimated_deliveries = Math.max(0, parseInt(req.body.estimated_deliveries) || 0);
+    const estimated_deliveries = Math.min(500000, Math.max(0, parseInt(req.body.estimated_deliveries) || 0));
     const tenantId = req.tenantId;
 
     const PLAN_PRICES = await getPlanPrices();
@@ -645,7 +647,7 @@ async function logBillingAudit(tenantId, subscriptionId, details) {
  * Shared: activate a plan for a tenant after confirmed payment
  * Called by both webhook and verify-session endpoints (for first-time checkout)
  */
-async function activatePlan(tenantId, plan, billingCycle, stripeSubscriptionId = null, stripeCustomerId = null) {
+async function activatePlan(tenantId, plan, billingCycle, stripeSubscriptionId = null, stripeCustomerId = null, stripePeriodEnd = null) {
   const PLAN_PRICES = await getPlanPrices();
   const planConfig = PLAN_PRICES[plan];
   if (!planConfig) {
@@ -653,7 +655,10 @@ async function activatePlan(tenantId, plan, billingCycle, stripeSubscriptionId =
     return false;
   }
 
-  const periodDays = billingCycle === 'yearly' ? 365 : 30;
+  // Use Stripe's actual period end if available, otherwise estimate
+  const periodEndSql = stripePeriodEnd
+    ? `'${new Date(stripePeriodEnd * 1000).toISOString().slice(0, 19).replace('T', ' ')}'`
+    : `DATE_ADD(NOW(), INTERVAL ${billingCycle === 'yearly' ? 365 : 30} DAY)`;
 
   const [existingSub] = await query(
     'SELECT id, plan, status, stripe_subscription_id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1',
@@ -679,23 +684,21 @@ async function activatePlan(tenantId, plan, billingCycle, stripeSubscriptionId =
       `UPDATE subscriptions SET 
         plan = ?, status = 'active', max_users = ?, billing_cycle = ?,
         price_monthly = ?, price_yearly = ?,
-        current_period_start = NOW(), current_period_end = DATE_ADD(NOW(), INTERVAL ? DAY),
+        current_period_start = NOW(), current_period_end = ${periodEndSql},
         stripe_subscription_id = COALESCE(?, stripe_subscription_id),
         stripe_customer_id = COALESCE(?, stripe_customer_id)
       WHERE id = ?`,
       [plan, planConfig.max_users, billingCycle,
        planConfig.monthly / 100, planConfig.yearly / 100,
-       periodDays,
        stripeSubscriptionId, stripeCustomerId,
        existingSub.id]
     );
   } else {
     await execute(
       `INSERT INTO subscriptions (tenant_id, plan, status, max_users, billing_cycle, price_monthly, price_yearly, started_at, current_period_start, current_period_end, stripe_subscription_id, stripe_customer_id)
-       VALUES (?, ?, 'active', ?, ?, ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?)`,
+       VALUES (?, ?, 'active', ?, ?, ?, ?, NOW(), NOW(), ${periodEndSql}, ?, ?)`,
       [tenantId, plan, planConfig.max_users, billingCycle,
        planConfig.monthly / 100, planConfig.yearly / 100,
-       periodDays,
        stripeSubscriptionId, stripeCustomerId]
     );
   }
@@ -972,13 +975,15 @@ router.post('/verify-session', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: 'No plan info in session metadata' });
     }
 
-    // Activate the plan
+    // Activate the plan — pass Stripe's actual period end if available
+    const stripePeriodEnd = session.subscription?.current_period_end || null;
     const activated = await activatePlan(
       tenantId,
       plan,
       billing_cycle || 'monthly',
       session.subscription?.id || session.subscription || null,
       session.customer || null,
+      stripePeriodEnd,
     );
 
     if (!activated) {
@@ -1012,9 +1017,11 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
   try {
     if (webhookSecret && sig) {
       event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
+    } else if (!webhookSecret) {
+      console.warn('[Stripe Webhook] STRIPE_WEBHOOK_SECRET not set — rejecting unsigned webhook');
+      return res.status(400).json({ error: 'Webhook secret not configured' });
     } else {
-      const bodyStr = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
-      event = JSON.parse(bodyStr);
+      return res.status(400).json({ error: 'Missing stripe-signature header' });
     }
   } catch (err) {
     console.error('[Stripe Webhook] Signature verification failed:', err.message);

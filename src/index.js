@@ -121,13 +121,9 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     if (webhookSecret && sig) {
       event = stripeInstance.webhooks.constructEvent(req.body, sig, webhookSecret);
     } else if (!webhookSecret) {
-      // BUG 12 FIX: Log a loud warning when STRIPE_WEBHOOK_SECRET is not configured.
-      // In production this is a security risk — anyone could send fake events.
-      console.warn('[Stripe Webhook] ⚠️  STRIPE_WEBHOOK_SECRET is not set — accepting unverified events. Set this env var in production!');
-      const bodyStr = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
-      event = JSON.parse(bodyStr);
+      console.error('[Stripe Webhook] STRIPE_WEBHOOK_SECRET not set — rejecting unsigned webhook for security');
+      return res.status(400).json({ error: 'Webhook secret not configured' });
     } else {
-      // Secret is set but signature header is missing — reject
       return res.status(400).json({ error: 'Missing stripe-signature header' });
     }
   } catch (err) {
