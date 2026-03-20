@@ -19,6 +19,7 @@ import { query } from '../lib/database.js';
 const PLAN_LEVEL = {
   trial:        0,
   starter:      1,
+  growth:       2,
   professional: 2,
   enterprise:   3,
   self_hosted:  4,
@@ -63,7 +64,7 @@ const PLAN_FEATURES = {
     driver_app: true,
     live_tracking: true,
   },
-  professional: {
+  growth: {
     route_optimization: true,
     custom_sms_sender: true,
     branded_tracking: true,
@@ -122,10 +123,14 @@ const PLAN_FEATURES = {
   },
 };
 
+// Backward compatibility: 'professional' is the old slug for 'growth'
+PLAN_FEATURES.professional = PLAN_FEATURES.growth;
+
 /* Human-readable plan names */
 const PLAN_DISPLAY = {
   trial: 'Trial',
   starter: 'Starter',
+  growth: 'Growth',
   professional: 'Growth',
   enterprise: 'Enterprise',
   self_hosted: 'Self-Hosted',
@@ -177,6 +182,7 @@ export async function loadSubscription(req, _res, next) {
         s.trial_end AS sub_trial_end,
         s.trial_start AS sub_trial_start,
         s.trial_days AS sub_trial_days,
+        s.stripe_subscription_id,
         p.id AS plan_id,
         p.name AS plan_name,
         p.slug AS plan_slug,
@@ -185,7 +191,7 @@ export async function loadSubscription(req, _res, next) {
         p.max_orders_per_month AS plan_max_orders
       FROM tenants t
       LEFT JOIN subscriptions s ON s.tenant_id = t.id AND s.status IN ('active','trialing','trial_expired','past_due','suspended')
-      LEFT JOIN plans p ON p.slug = s.plan AND p.is_active = 1
+      LEFT JOIN plans p ON (p.slug = s.plan OR (s.plan = 'professional' AND p.slug = 'growth')) AND p.is_active = 1
       WHERE t.id = ?
       LIMIT 1
     `, [tenantId]);
@@ -248,6 +254,7 @@ export async function loadSubscription(req, _res, next) {
         max_users: maxUsers,
         max_orders_per_month: maxOrdersPerMonth,
       },
+      has_stripe: !!row.stripe_subscription_id,
       bypass: false,
     };
 
@@ -568,6 +575,7 @@ export async function getPlanUsageHandler(req, res) {
         trial_days_remaining: sub.trial_days_remaining,
         trial_expired: sub.trial_expired,
         current_period_end: sub.current_period_end,
+        has_stripe: sub.has_stripe || false,
         features: sub.features,
         limits: sub.limits,
         usage: {

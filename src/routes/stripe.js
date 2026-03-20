@@ -41,7 +41,7 @@ const FALLBACK_PLAN_PRICES = {
     extraRate: 0.007,
     level: 1,
   },
-  professional: {
+  growth: {
     monthly: 22500,   // 225 AED
     yearly: 229500,   // 2295 AED (225 * 12 * 0.85 = 15% discount)
     max_users: 20,
@@ -65,7 +65,7 @@ const FALLBACK_PLAN_PRICES = {
 
 const FALLBACK_PLAN_NAMES = {
   starter: 'Starter',
-  professional: 'Growth',
+  growth: 'Growth',
   enterprise: 'Enterprise',
 };
 
@@ -1127,6 +1127,40 @@ export async function handleStripeEvent(event) {
       break;
     }
 
+    case 'customer.subscription.trial_will_end': {
+      // Stripe sends this 3 days before a trial subscription ends
+      const subscription = event.data.object;
+      const [sub] = await query(
+        `SELECT s.tenant_id, s.plan, t.name AS tenant_name, t.email AS tenant_email
+         FROM subscriptions s
+         JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.stripe_subscription_id = ? AND s.status IN ('active','trialing')
+         ORDER BY s.id DESC LIMIT 1`,
+        [subscription.id]
+      );
+      if (sub && sub.tenant_email) {
+        try {
+          const trialEnd = subscription.trial_end
+            ? new Date(subscription.trial_end * 1000).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
+            : 'in 3 days';
+          const branding = await getTenantBranding(sub.tenant_id);
+          const html = buildEmailTemplate(branding, `
+            <h2 style="color:#f59e0b;">Your Trial is Ending Soon</h2>
+            <p>Hi <strong>${sub.tenant_name}</strong>,</p>
+            <p>Your free trial will end on <strong>${trialEnd}</strong>. After that, your subscription will be cancelled unless you add a payment method.</p>
+            <p>Subscribe now to keep your data, drivers, and delivery operations running without interruption:</p>
+            <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#f97316;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Choose a Plan</a>
+            <p style="margin-top:20px;color:#6b7280;">Questions? Contact us at support@traseallo.com</p>
+          `);
+          await sendEmail({ to: sub.tenant_email, subject: `Trial Ending Soon — ${sub.tenant_name}`, html });
+          console.log(`[Stripe] Sent trial ending reminder to tenant ${sub.tenant_id}`);
+        } catch (e) {
+          console.error(`[Stripe] Trial ending reminder error:`, e.message);
+        }
+      }
+      break;
+    }
+
     case 'invoice.upcoming': {
       // Stripe sends this ~3 days before a subscription renews
       const invoice = event.data.object;
@@ -1222,6 +1256,41 @@ router.get('/subscription-status', authMiddleware, async (req, res) => {
   } catch (err) {
     console.error('[Stripe] Get subscription status error:', err.message);
     return res.status(500).json({ success: false, message: 'Failed to get subscription status' });
+  }
+});
+
+/**
+ * POST /api/stripe/create-portal-session
+ * Creates a Stripe Customer Portal session so the user can manage billing,
+ * update payment method, view invoices, or cancel subscription.
+ */
+router.post('/create-portal-session', authMiddleware, async (req, res) => {
+  try {
+    const tenantId = req.tenantId;
+
+    const [sub] = await query(
+      "SELECT stripe_customer_id FROM subscriptions WHERE tenant_id = ? AND stripe_customer_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+      [tenantId]
+    );
+
+    if (!sub?.stripe_customer_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'No billing account found. Please subscribe to a plan first.',
+      });
+    }
+
+    const frontendUrl = process.env.FRONTEND_URL || 'https://dispatch.traseallo.com';
+
+    const portalSession = await stripe.billingPortal.sessions.create({
+      customer: sub.stripe_customer_id,
+      return_url: `${frontendUrl}/settings?tab=subscription`,
+    });
+
+    return res.json({ success: true, url: portalSession.url });
+  } catch (err) {
+    console.error('[Stripe] Create portal session error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to open billing portal.' });
   }
 });
 
