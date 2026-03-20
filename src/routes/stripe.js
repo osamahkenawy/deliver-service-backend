@@ -33,7 +33,7 @@ export { stripe };
 const FALLBACK_PLAN_PRICES = {
   starter: {
     monthly: 12500,   // 125 AED
-    yearly: 135000,   // 1350 AED (125 * 12 * 0.9 = 10% discount)
+    yearly: 127500,   // 1275 AED (125 * 12 * 0.85 = 15% discount)
     max_users: 5,
     max_drivers: 10,
     max_orders: 1000,
@@ -43,7 +43,7 @@ const FALLBACK_PLAN_PRICES = {
   },
   professional: {
     monthly: 22500,   // 225 AED
-    yearly: 243000,   // 2430 AED (225 * 12 * 0.9)
+    yearly: 229500,   // 2295 AED (225 * 12 * 0.85 = 15% discount)
     max_users: 20,
     max_drivers: 50,
     max_orders: 3000,
@@ -53,7 +53,7 @@ const FALLBACK_PLAN_PRICES = {
   },
   enterprise: {
     monthly: 41500,   // 415 AED
-    yearly: 448200,   // 4482 AED (415 * 12 * 0.9)
+    yearly: 423300,   // 4233 AED (415 * 12 * 0.85 = 15% discount)
     max_users: 100,
     max_drivers: 999,
     max_orders: 12000,
@@ -87,7 +87,7 @@ async function loadDbPlans() {
       const map = {};
       rows.forEach((r, idx) => {
         const monthlyFils = Math.round(Number(r.price_aed) * 100);
-        const yearlyFils = Math.round(monthlyFils * 12 * 0.9);
+        const yearlyFils = Math.round(monthlyFils * 12 * 0.85);
         map[r.slug] = {
           monthly: monthlyFils,
           yearly: yearlyFils,
@@ -285,20 +285,11 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
       });
     }
 
-    // BUG 1 FIX: Prevent creating checkout for the same plan user is already on
+    // Prevent creating checkout for the same plan user is already on
     if (existingSub && existingSub.plan === plan && (existingSub.sub_billing_cycle || 'monthly') === billing_cycle) {
       return res.status(400).json({
         success: false,
         message: `You are already on the ${getPlanName(PLAN_PRICES, plan)} plan (${billing_cycle}). No payment needed.`,
-      });
-    }
-
-    if (existingSub?.stripe_subscription_id) {
-      return res.json({
-        success: true,
-        has_subscription: true,
-        current_plan: existingSub.plan,
-        message: 'You already have an active subscription. Use the upgrade endpoint for proration.',
       });
     }
 
@@ -1132,6 +1123,57 @@ export async function handleStripeEvent(event) {
           [invoice.customer]
         );
         console.log(`[Stripe] Payment failed for tenant ${sub.tenant_id} — marked as past_due`);
+      }
+      break;
+    }
+
+    case 'invoice.upcoming': {
+      // Stripe sends this ~3 days before a subscription renews
+      const invoice = event.data.object;
+      const [sub] = await query(
+        `SELECT s.tenant_id, s.plan, s.billing_cycle, s.price_monthly, s.price_yearly,
+                s.current_period_end, t.name AS tenant_name, t.email AS tenant_email
+         FROM subscriptions s
+         JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.stripe_customer_id = ? AND s.status = 'active'
+         ORDER BY s.id DESC LIMIT 1`,
+        [invoice.customer]
+      );
+      if (sub && sub.tenant_email) {
+        try {
+          const amount = sub.billing_cycle === 'yearly' ? sub.price_yearly : sub.price_monthly;
+          const periodLabel = sub.billing_cycle === 'yearly' ? 'annual' : 'monthly';
+          const renewDate = sub.current_period_end
+            ? new Date(sub.current_period_end).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
+            : 'soon';
+          const branding = await getTenantBranding(sub.tenant_id);
+          const html = buildEmailTemplate(branding, `
+            <h2 style="color:#2563eb;">Upcoming Subscription Renewal</h2>
+            <p>Hi <strong>${sub.tenant_name}</strong>,</p>
+            <p>This is a friendly reminder that your <strong>${periodLabel}</strong> subscription will renew on <strong>${renewDate}</strong>.</p>
+            <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin:16px 0;">
+              <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
+                <span style="color:#6b7280;">Plan</span>
+                <strong>${sub.plan.charAt(0).toUpperCase() + sub.plan.slice(1)}</strong>
+              </div>
+              <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
+                <span style="color:#6b7280;">Billing Cycle</span>
+                <strong>${sub.billing_cycle === 'yearly' ? 'Annual' : 'Monthly'}</strong>
+              </div>
+              <div style="display:flex;justify-content:space-between;">
+                <span style="color:#6b7280;">Amount</span>
+                <strong style="color:#f97316;">AED ${Number(amount).toFixed(2)}</strong>
+              </div>
+            </div>
+            <p>Your payment method on file will be charged automatically. If you need to update your payment method or change your plan, visit your settings:</p>
+            <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Manage Subscription</a>
+            <p style="margin-top:20px;color:#6b7280;">If you have questions, contact us at support@traseallo.com</p>
+          `);
+          await sendEmail({ to: sub.tenant_email, subject: `Subscription Renewal Reminder — ${sub.tenant_name}`, html });
+          console.log(`[Stripe] Sent renewal reminder to tenant ${sub.tenant_id} (${sub.tenant_name})`);
+        } catch (e) {
+          console.error(`[Stripe] Renewal reminder email error:`, e.message);
+        }
       }
       break;
     }

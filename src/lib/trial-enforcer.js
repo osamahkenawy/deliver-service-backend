@@ -31,6 +31,11 @@ export function startTrialEnforcer() {
     } catch (err) {
       console.error('[TrialEnforcer] Error:', err.message);
     }
+    try {
+      await checkSubscriptionRenewals();
+    } catch (err) {
+      console.error('[RenewalReminder] Error:', err.message);
+    }
   });
 
   console.log('[TrialEnforcer] Cron scheduled — daily at 02:00 AM');
@@ -205,6 +210,72 @@ export async function enforceTrialExpiry() {
     console.error('[TrialEnforcer] Fatal error:', err.message);
     throw err;
   }
+}
+
+/**
+ * Check paid subscriptions approaching renewal and send reminder emails.
+ * Sends reminders at: 7 days before, 3 days before, and 1 day before renewal.
+ * Runs daily alongside trial enforcement.
+ */
+async function checkSubscriptionRenewals() {
+  const results = { reminders: 0, errors: 0 };
+  try {
+    const subs = await query(`
+      SELECT s.id, s.tenant_id, s.plan, s.billing_cycle, s.price_monthly, s.price_yearly,
+             s.current_period_end,
+             DATEDIFF(s.current_period_end, NOW()) AS days_until_renewal,
+             t.name AS tenant_name, t.email AS tenant_email
+      FROM subscriptions s
+      JOIN tenants t ON t.id = s.tenant_id
+      WHERE s.status = 'active'
+        AND s.plan != 'trial'
+        AND s.current_period_end IS NOT NULL
+        AND DATEDIFF(s.current_period_end, NOW()) IN (1, 3, 7)
+    `);
+
+    for (const sub of subs) {
+      if (!sub.tenant_email) continue;
+      try {
+        const amount = sub.billing_cycle === 'yearly' ? sub.price_yearly : sub.price_monthly;
+        const periodLabel = sub.billing_cycle === 'yearly' ? 'annual' : 'monthly';
+        const renewDate = new Date(sub.current_period_end).toLocaleDateString('en-US', {
+          year: 'numeric', month: 'long', day: 'numeric'
+        });
+        const branding = await getTenantBranding(sub.tenant_id);
+        const urgency = sub.days_until_renewal <= 1 ? '#f59e0b' : '#2563eb';
+        const html = buildEmailTemplate(branding, `
+          <h2 style="color:${urgency};">Subscription Renewing ${sub.days_until_renewal === 1 ? 'Tomorrow' : `in ${sub.days_until_renewal} Days`}</h2>
+          <p>Hi <strong>${sub.tenant_name}</strong>,</p>
+          <p>Your <strong>${periodLabel}</strong> subscription will renew on <strong>${renewDate}</strong>.</p>
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin:16px 0;">
+            <div style="margin-bottom:8px;"><span style="color:#6b7280;">Plan:</span> <strong>${sub.plan.charAt(0).toUpperCase() + sub.plan.slice(1)}</strong></div>
+            <div style="margin-bottom:8px;"><span style="color:#6b7280;">Cycle:</span> <strong>${sub.billing_cycle === 'yearly' ? 'Annual (15% off)' : 'Monthly'}</strong></div>
+            <div><span style="color:#6b7280;">Amount:</span> <strong style="color:#f97316;">AED ${Number(amount).toFixed(2)}</strong></div>
+          </div>
+          <p>Your payment method will be charged automatically. To update payment or change plans:</p>
+          <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Manage Subscription</a>
+          <p style="margin-top:20px;color:#6b7280;">Questions? Contact support@traseallo.com</p>
+        `);
+        await sendEmail({
+          to: sub.tenant_email,
+          subject: `Subscription renews ${sub.days_until_renewal === 1 ? 'tomorrow' : `in ${sub.days_until_renewal} days`} — ${sub.tenant_name}`,
+          html
+        });
+        results.reminders++;
+        console.log(`[RenewalReminder] Sent ${sub.days_until_renewal}-day reminder to tenant ${sub.tenant_id} (${sub.tenant_name})`);
+      } catch (e) {
+        console.error(`[RenewalReminder] Error for tenant ${sub.tenant_id}:`, e.message);
+        results.errors++;
+      }
+    }
+
+    if (results.reminders > 0) {
+      console.log(`[RenewalReminder] Sent ${results.reminders} renewal reminders, ${results.errors} errors`);
+    }
+  } catch (err) {
+    console.error('[RenewalReminder] Fatal error:', err.message);
+  }
+  return results;
 }
 
 export function stopTrialEnforcer() {

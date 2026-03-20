@@ -54,6 +54,7 @@ router.get('/pricing', async (_req, res) => {
         name: p.name,
         description: p.description,
         base: Number(p.base),
+        yearlyPrice: Math.round(Number(p.base) * 12 * 0.85),
         baseStops: p.baseStops,
         extraRate: Number(p.extraRate),
         featured: !!p.featured,
