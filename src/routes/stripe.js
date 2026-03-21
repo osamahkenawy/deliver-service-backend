@@ -866,6 +866,61 @@ async function sendProrationInvoiceEmail(tenantId, previousPlan, newPlan, billin
   return broadcastEmail(recipients, subject, html, tenantId);
 }
 
+/**
+ * Send payment receipt email for recurring invoice payments (renewals, prorations).
+ * Triggered by invoice.paid webhook for non-initial invoices.
+ */
+async function sendPaymentReceiptEmail(tenantId, plan, billingCycle, stripeInvoice) {
+  const recipients = await getInvoiceRecipients(tenantId);
+  if (recipients.size === 0) return;
+
+  const [tenant] = await query('SELECT id, name, email FROM tenants WHERE id = ?', [tenantId]);
+  if (!tenant) return;
+  const admins = await query("SELECT full_name FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1 LIMIT 1", [tenantId]);
+
+  const planName = getPlanName(null, plan);
+  const amountAED = (stripeInvoice.amount_paid / 100).toFixed(2);
+  const currency = stripeInvoice.currency?.toUpperCase() || 'AED';
+  const invoiceNumber = stripeInvoice.number || `REC-${tenantId}-${Date.now().toString(36).toUpperCase()}`;
+  const invoiceDate = new Date().toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+  const cycleLabel = billingCycle === 'yearly' ? 'Annual' : 'Monthly';
+
+  const billingReason = {
+    subscription_cycle: 'Subscription Renewal',
+    subscription_update: 'Plan Change (Prorated)',
+    manual: 'Manual Payment',
+  }[stripeInvoice.billing_reason] || 'Payment';
+
+  const branding = await getTenantBranding(tenantId);
+
+  const bodyHtml = `
+    <p style="margin:0 0 20px;font-size:15px;color:#374151;">
+      Hi <strong>${admins[0]?.full_name || tenant.name}</strong>,
+    </p>
+    <p style="margin:0 0 24px;font-size:14px;color:#6b7280;">
+      Your payment has been processed successfully. Here is your receipt.
+    </p>
+    ${buildInvoiceBoxHtml(invoiceNumber, invoiceDate, tenant.name, [
+      { description: `Traseallo ${planName} — ${billingReason}`, cycle: cycleLabel, amount: `${currency} ${amountAED}` },
+    ], `${currency} ${amountAED}`)}
+    <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:18px 22px;margin:0 0 24px;">
+      <p style="margin:0;font-size:14px;font-weight:700;color:#166534;">&#10003; Payment Successful</p>
+      <p style="margin:0;font-size:13px;color:#166534;margin-top:6px;">
+        Your <strong>${planName}</strong> (${cycleLabel}) subscription is active.
+      </p>
+    </div>
+    ${stripeInvoice.hosted_invoice_url ? `
+    <p style="margin:0 0 10px;font-size:13px;color:#6b7280;text-align:center;">
+      <a href="${stripeInvoice.hosted_invoice_url}" style="color:#f97316;text-decoration:none;font-weight:600;">View full invoice on Stripe &rarr;</a>
+    </p>` : ''}
+    ${buildContactLineHtml()}`;
+
+  const html = buildEmailTemplate({ branding, accentColor: '#10b981', title: '&#9989; Payment Receipt', subtitle: `Invoice ${invoiceNumber}`, bodyHtml, footerName: branding.name, isSystem: branding.isSystem });
+  const subject = `Payment Receipt — ${planName} (${cycleLabel}) — ${tenant.name}`;
+
+  return broadcastEmail(recipients, subject, html, tenantId);
+}
+
 // ─── Email Helpers ───────────────────────────────────────────
 
 /**
@@ -1191,7 +1246,7 @@ export async function handleStripeEvent(event) {
       // Log all paid invoices (including proration invoices) for audit trail
       const invoice = event.data.object;
       const [sub] = await query(
-        'SELECT id, tenant_id FROM subscriptions WHERE stripe_customer_id = ?',
+        'SELECT id, tenant_id, plan, billing_cycle FROM subscriptions WHERE stripe_customer_id = ?',
         [invoice.customer]
       );
       if (sub && invoice.amount_paid > 0) {
@@ -1203,6 +1258,13 @@ export async function handleStripeEvent(event) {
             currency: invoice.currency?.toUpperCase() || 'AED',
           });
         } catch (e) { /* ignore duplicate */ }
+
+        // Send payment receipt email for recurring invoices (not the initial checkout — that's handled by activatePlan)
+        if (invoice.billing_reason !== 'subscription_create') {
+          sendPaymentReceiptEmail(sub.tenant_id, sub.plan, sub.billing_cycle, invoice).catch(err => {
+            console.error('[Stripe] Failed to send payment receipt email:', err.message);
+          });
+        }
       }
       break;
     }

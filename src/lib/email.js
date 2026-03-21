@@ -348,6 +348,15 @@ export async function sendEmail({ to, subject, html, text, tenantId, fromName, a
   const displayName = fromName || await getFromName(tenantId);
   const fromAddress = config.smtp.from || config.smtp.user;
 
+  // Auto-attach the Traseallo CID logo when the HTML references it
+  const allAttachments = Array.isArray(attachments) ? [...attachments] : [];
+  if (html && html.includes('cid:traseallo-logo')) {
+    const hasCidAlready = allAttachments.some(a => a.cid === 'traseallo-logo');
+    if (!hasCidAlready) {
+      allAttachments.push(getLogoCidAttachment().attachment);
+    }
+  }
+
   try {
     const info = await transport.sendMail({
       from: `"${displayName}" <${fromAddress}>`,
@@ -355,7 +364,7 @@ export async function sendEmail({ to, subject, html, text, tenantId, fromName, a
       subject,
       html,
       text: text || html.replace(/<[^>]*>/g, ''),
-      attachments: Array.isArray(attachments) ? attachments : undefined,
+      attachments: allAttachments.length > 0 ? allAttachments : undefined,
     });
     console.log(`✅ Email sent to ${to} (messageId: ${info.messageId})`);
     return { success: true, messageId: info.messageId };
