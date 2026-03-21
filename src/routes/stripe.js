@@ -575,19 +575,38 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
 
     // Activate new plan in our database (keep current_period_end from Stripe)
     const planConfig = PLAN_PRICES[plan];
-    const periodEnd = new Date(updatedSub.current_period_end * 1000);
+    const periodEndTs = updatedSub.current_period_end;
+    const periodEnd = periodEndTs ? new Date(periodEndTs * 1000) : null;
+    const periodEndValid = periodEnd && !isNaN(periodEnd.getTime());
+    const periodEndSql = periodEndValid
+      ? periodEnd.toISOString().slice(0, 19).replace('T', ' ')
+      : null;
 
-    await execute(
-      `UPDATE subscriptions SET 
-        plan = ?, status = 'active', max_users = ?, billing_cycle = ?,
-        price_monthly = ?, price_yearly = ?,
-        current_period_end = ?
-      WHERE id = ?`,
-      [plan, planConfig.max_users, billing_cycle,
-       planConfig.monthly / 100, planConfig.yearly / 100,
-       periodEnd,
-       sub.id]
-    );
+    if (periodEndSql) {
+      await execute(
+        `UPDATE subscriptions SET 
+          plan = ?, status = 'active', max_users = ?, billing_cycle = ?,
+          price_monthly = ?, price_yearly = ?,
+          current_period_end = ?
+        WHERE id = ?`,
+        [plan, planConfig.max_users, billing_cycle,
+         planConfig.monthly / 100, planConfig.yearly / 100,
+         periodEndSql,
+         sub.id]
+      );
+    } else {
+      await execute(
+        `UPDATE subscriptions SET 
+          plan = ?, status = 'active', max_users = ?, billing_cycle = ?,
+          price_monthly = ?, price_yearly = ?,
+          current_period_end = DATE_ADD(NOW(), INTERVAL ? DAY)
+        WHERE id = ?`,
+        [plan, planConfig.max_users, billing_cycle,
+         planConfig.monthly / 100, planConfig.yearly / 100,
+         billing_cycle === 'yearly' ? 365 : 30,
+         sub.id]
+      );
+    }
 
     console.log(`[Stripe] Tenant ${tenantId} ${isUpgrade ? 'upgraded' : 'changed'} from ${sub.plan} to ${plan} (${billing_cycle}) with proration`);
 
@@ -617,7 +636,7 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
       plan,
       billing_cycle,
       is_upgrade: isUpgrade,
-      current_period_end: periodEnd.toISOString(),
+      current_period_end: periodEndValid ? periodEnd.toISOString() : new Date(Date.now() + (billing_cycle === 'yearly' ? 365 : 30) * 86400000).toISOString(),
     });
   } catch (err) {
     console.error('[Stripe] Upgrade subscription error:', err.message);
