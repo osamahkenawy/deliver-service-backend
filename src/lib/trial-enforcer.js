@@ -298,7 +298,7 @@ async function enforceCancelledSubscriptions() {
       SELECT s.id, s.tenant_id, s.stripe_subscription_id, t.name, t.email
       FROM subscriptions s
       JOIN tenants t ON t.id = s.tenant_id
-      WHERE s.cancel_at_period_end = 1
+      WHERE (s.cancel_at_period_end = 1 OR s.cancel_at IS NOT NULL)
         AND s.cancel_at IS NOT NULL
         AND s.cancel_at < NOW()
         AND s.status = 'active'

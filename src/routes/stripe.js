@@ -1079,8 +1079,9 @@ export async function handleStripeEvent(event) {
         [subscription.id]
       );
       if (sub) {
-        // ── Handle cancel_at_period_end (user scheduled cancellation via Stripe Portal) ──
-        if (subscription.cancel_at_period_end) {
+        // ── Handle cancellation scheduling (cancel_at_period_end OR cancel_at) ──
+        const isCancelling = subscription.cancel_at_period_end || subscription.cancel_at;
+        if (isCancelling) {
           const cancelAt = subscription.cancel_at ? new Date(subscription.cancel_at * 1000) : null;
           await execute(
             `UPDATE subscriptions SET cancel_at_period_end = 1, cancel_at = ? WHERE stripe_subscription_id = ?`,
@@ -1107,9 +1108,9 @@ export async function handleStripeEvent(event) {
             }
           } catch (e) { console.error('[Stripe] Cancellation pending email error:', e.message); }
         } else {
-          // Reactivated or normal update — clear cancellation flags
+          // Reactivated or normal update — clear cancellation flags if previously set
           await execute(
-            `UPDATE subscriptions SET cancel_at_period_end = 0, cancel_at = NULL WHERE stripe_subscription_id = ?`,
+            `UPDATE subscriptions SET cancel_at_period_end = 0, cancel_at = NULL WHERE stripe_subscription_id = ? AND (cancel_at_period_end = 1 OR cancel_at IS NOT NULL)`,
             [subscription.id]
           );
 
