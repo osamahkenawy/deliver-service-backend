@@ -1072,29 +1072,65 @@ export async function handleStripeEvent(event) {
     }
 
     case 'customer.subscription.updated': {
-      // Handles proration subscription updates from Stripe
+      // Handles proration subscription updates and cancellation scheduling from Stripe
       const subscription = event.data.object;
       const [sub] = await query(
         'SELECT tenant_id, plan FROM subscriptions WHERE stripe_subscription_id = ?',
         [subscription.id]
       );
       if (sub) {
-        const newPlan = subscription.metadata?.plan;
-        const newCycle = subscription.metadata?.billing_cycle;
-        if (newPlan && newPlan !== sub.plan) {
-          const PLAN_PRICES = await getPlanPrices();
-          const planConfig = PLAN_PRICES[newPlan];
-          if (planConfig) {
-            const periodEnd = new Date(subscription.current_period_end * 1000);
-            await execute(
-              `UPDATE subscriptions SET plan = ?, max_users = ?, billing_cycle = ?,
-                price_monthly = ?, price_yearly = ?, current_period_end = ?, status = 'active'
-               WHERE stripe_subscription_id = ?`,
-              [newPlan, planConfig.max_users, newCycle || 'monthly',
-               planConfig.monthly / 100, planConfig.yearly / 100,
-               periodEnd, subscription.id]
-            );
-            console.log(`[Stripe Webhook] Subscription updated for tenant ${sub.tenant_id}: ${sub.plan} → ${newPlan}`);
+        // ── Handle cancel_at_period_end (user scheduled cancellation via Stripe Portal) ──
+        if (subscription.cancel_at_period_end) {
+          const cancelAt = subscription.cancel_at ? new Date(subscription.cancel_at * 1000) : null;
+          await execute(
+            `UPDATE subscriptions SET cancel_at_period_end = 1, cancel_at = ? WHERE stripe_subscription_id = ?`,
+            [cancelAt, subscription.id]
+          );
+          console.log(`[Stripe Webhook] Cancellation scheduled for tenant ${sub.tenant_id} at ${cancelAt}`);
+          // Send cancellation pending email
+          try {
+            const [tenant] = await query('SELECT name, email FROM tenants WHERE id = ?', [sub.tenant_id]);
+            if (tenant?.email) {
+              const cancelDate = cancelAt
+                ? cancelAt.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
+                : 'the end of your billing period';
+              const branding = await getTenantBranding(sub.tenant_id);
+              const html = buildEmailTemplate(branding, `
+                <h2 style="color:#f59e0b;">Subscription Cancellation Scheduled</h2>
+                <p>Hi <strong>${tenant.name}</strong>,</p>
+                <p>Your subscription is scheduled to cancel on <strong>${cancelDate}</strong>. You'll continue to have full access until then.</p>
+                <p>Changed your mind? You can reactivate anytime before the cancellation date:</p>
+                <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Reactivate Subscription</a>
+                <p style="margin-top:20px;color:#6b7280;">Your data will be preserved even after cancellation. Questions? Contact support@traseallo.com</p>
+              `);
+              await sendEmail({ to: tenant.email, subject: `Subscription Cancellation Scheduled — ${tenant.name}`, html });
+            }
+          } catch (e) { console.error('[Stripe] Cancellation pending email error:', e.message); }
+        } else {
+          // Reactivated or normal update — clear cancellation flags
+          await execute(
+            `UPDATE subscriptions SET cancel_at_period_end = 0, cancel_at = NULL WHERE stripe_subscription_id = ?`,
+            [subscription.id]
+          );
+
+          // Handle plan change (proration)
+          const newPlan = subscription.metadata?.plan;
+          const newCycle = subscription.metadata?.billing_cycle;
+          if (newPlan && newPlan !== sub.plan) {
+            const PLAN_PRICES = await getPlanPrices();
+            const planConfig = PLAN_PRICES[newPlan];
+            if (planConfig) {
+              const periodEnd = new Date(subscription.current_period_end * 1000);
+              await execute(
+                `UPDATE subscriptions SET plan = ?, max_users = ?, billing_cycle = ?,
+                  price_monthly = ?, price_yearly = ?, current_period_end = ?, status = 'active'
+                 WHERE stripe_subscription_id = ?`,
+                [newPlan, planConfig.max_users, newCycle || 'monthly',
+                 planConfig.monthly / 100, planConfig.yearly / 100,
+                 periodEnd, subscription.id]
+              );
+              console.log(`[Stripe Webhook] Subscription updated for tenant ${sub.tenant_id}: ${sub.plan} → ${newPlan}`);
+            }
           }
         }
       }
@@ -1108,10 +1144,43 @@ export async function handleStripeEvent(event) {
         [subscription.id]
       );
       if (sub) {
+        // 1. Mark subscription as cancelled
         await execute(
-          "UPDATE subscriptions SET status = 'cancelled', cancelled_at = NOW() WHERE stripe_subscription_id = ?",
+          "UPDATE subscriptions SET status = 'cancelled', cancelled_at = NOW(), cancel_at_period_end = 0, cancel_at = NULL WHERE stripe_subscription_id = ?",
           [subscription.id]
         );
+        // 2. Check if tenant has any other active subscription
+        const [otherActive] = await query(
+          "SELECT id FROM subscriptions WHERE tenant_id = ? AND status = 'active' AND stripe_subscription_id != ?",
+          [sub.tenant_id, subscription.id]
+        );
+        if (!otherActive) {
+          // 3. Update tenant status to cancelled
+          await execute("UPDATE tenants SET status = 'cancelled' WHERE id = ?", [sub.tenant_id]);
+          // 4. Deactivate all non-admin users
+          await execute(
+            "UPDATE users SET is_active = 0 WHERE tenant_id = ? AND role != 'admin'",
+            [sub.tenant_id]
+          );
+          console.log(`[Stripe] Tenant ${sub.tenant_id} cancelled — users deactivated`);
+        }
+        // 5. Send cancellation confirmation email
+        try {
+          const [tenant] = await query('SELECT name, email FROM tenants WHERE id = ?', [sub.tenant_id]);
+          if (tenant?.email) {
+            const branding = await getTenantBranding(sub.tenant_id);
+            const html = buildEmailTemplate(branding, `
+              <h2 style="color:#dc2626;">Subscription Cancelled</h2>
+              <p>Hi <strong>${tenant.name}</strong>,</p>
+              <p>Your subscription has been cancelled. Your account access has been restricted.</p>
+              <p><strong>Your data is safe</strong> — we never delete tenant data. You can resubscribe at any time to restore full access.</p>
+              <p>Ready to come back? Resubscribe in one click:</p>
+              <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Resubscribe Now</a>
+              <p style="margin-top:20px;color:#6b7280;">Questions? Contact support@traseallo.com</p>
+            `);
+            await sendEmail({ to: tenant.email, subject: `Subscription Cancelled — ${tenant.name}`, html });
+          }
+        } catch (e) { console.error('[Stripe] Cancellation email error:', e.message); }
         console.log(`[Stripe] Subscription cancelled for tenant ${sub.tenant_id}`);
       }
       break;
@@ -1275,6 +1344,8 @@ router.get('/subscription-status', authMiddleware, async (req, res) => {
         max_users: sub.max_users,
         billing_cycle: sub.billing_cycle,
         current_period_end: sub.current_period_end,
+        cancel_at_period_end: !!sub.cancel_at_period_end,
+        cancel_at: sub.cancel_at || null,
         has_stripe: !!sub.stripe_subscription_id,
         stripe_subscription_id: sub.stripe_subscription_id || null,
       }

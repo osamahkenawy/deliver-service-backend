@@ -36,6 +36,11 @@ export function startTrialEnforcer() {
     } catch (err) {
       console.error('[RenewalReminder] Error:', err.message);
     }
+    try {
+      await enforceCancelledSubscriptions();
+    } catch (err) {
+      console.error('[CancellationEnforcer] Error:', err.message);
+    }
   });
 
   console.log('[TrialEnforcer] Cron scheduled — daily at 02:00 AM');
@@ -274,6 +279,72 @@ async function checkSubscriptionRenewals() {
     }
   } catch (err) {
     console.error('[RenewalReminder] Fatal error:', err.message);
+  }
+  return results;
+}
+
+/**
+ * Safety net for cancelled paid subscriptions.
+ * Catches cases where Stripe webhook (customer.subscription.deleted) was missed.
+ * 1. Subscriptions with cancel_at_period_end=1 and cancel_at in the past → mark cancelled
+ * 2. Cancelled subscriptions where tenant is still active → fix tenant status
+ */
+async function enforceCancelledSubscriptions() {
+  const results = { cancelled: 0, tenantFixed: 0, deactivated: 0, errors: 0 };
+
+  try {
+    // Phase 1: Subscriptions past their cancel_at date that weren't processed
+    const pastCancel = await query(`
+      SELECT s.id, s.tenant_id, s.stripe_subscription_id, t.name, t.email
+      FROM subscriptions s
+      JOIN tenants t ON t.id = s.tenant_id
+      WHERE s.cancel_at_period_end = 1
+        AND s.cancel_at IS NOT NULL
+        AND s.cancel_at < NOW()
+        AND s.status = 'active'
+    `);
+
+    for (const row of pastCancel) {
+      try {
+        await execute(
+          "UPDATE subscriptions SET status = 'cancelled', cancelled_at = NOW(), cancel_at_period_end = 0 WHERE id = ?",
+          [row.id]
+        );
+        results.cancelled++;
+        console.log(`[CancellationEnforcer] Force-cancelled subscription ${row.id} for tenant ${row.tenant_id} (missed webhook)`);
+      } catch (e) {
+        console.error(`[CancellationEnforcer] Error cancelling sub ${row.id}:`, e.message);
+        results.errors++;
+      }
+    }
+
+    // Phase 2: Tenants still 'active' but all subscriptions are cancelled
+    const orphanedTenants = await query(`
+      SELECT t.id, t.name, t.email
+      FROM tenants t
+      WHERE t.status = 'active'
+        AND t.id IN (SELECT tenant_id FROM subscriptions WHERE status = 'cancelled')
+        AND t.id NOT IN (SELECT tenant_id FROM subscriptions WHERE status IN ('active', 'trialing', 'past_due'))
+    `);
+
+    for (const tenant of orphanedTenants) {
+      try {
+        await execute("UPDATE tenants SET status = 'cancelled' WHERE id = ?", [tenant.id]);
+        await execute("UPDATE users SET is_active = 0 WHERE tenant_id = ? AND role != 'admin'", [tenant.id]);
+        results.tenantFixed++;
+        results.deactivated++;
+        console.log(`[CancellationEnforcer] Fixed orphaned tenant ${tenant.id} (${tenant.name}) — set to cancelled`);
+      } catch (e) {
+        console.error(`[CancellationEnforcer] Error fixing tenant ${tenant.id}:`, e.message);
+        results.errors++;
+      }
+    }
+
+    if (results.cancelled > 0 || results.tenantFixed > 0) {
+      console.log(`[CancellationEnforcer] Complete — cancelled: ${results.cancelled}, tenants fixed: ${results.tenantFixed}, errors: ${results.errors}`);
+    }
+  } catch (err) {
+    console.error('[CancellationEnforcer] Fatal error:', err.message);
   }
   return results;
 }
