@@ -89,6 +89,243 @@ router.get('/session', verifySuperAdmin, (req, res) => {
   res.json({ user: { ...req.superAdmin, type: 'super_admin' } });
 });
 
+// Global search across tenants, users, tickets
+router.get('/search', verifySuperAdmin, async (req, res) => {
+  try {
+    const { q } = req.query;
+    if (!q || q.length < 2) return res.json({ tenants: [], users: [], tickets: [] });
+
+    const term = `%${q}%`;
+
+    const [tenants, users, tickets] = await Promise.all([
+      query(
+        `SELECT id, name, email, status, industry FROM tenants WHERE name LIKE ? OR email LIKE ? LIMIT 5`,
+        [term, term]
+      ),
+      query(
+        `SELECT id, full_name, email, username, role, tenant_id FROM users WHERE full_name LIKE ? OR email LIKE ? OR username LIKE ? LIMIT 5`,
+        [term, term, term]
+      ),
+      query(
+        `SELECT id, subject, status, priority, tenant_name FROM support_tickets WHERE subject LIKE ? OR tenant_name LIKE ? LIMIT 5`,
+        [term, term]
+      ).catch(() => [])
+    ]);
+
+    res.json({ tenants: tenants || [], users: users || [], tickets: tickets || [] });
+  } catch (error) {
+    console.error('Search error:', error);
+    res.json({ tenants: [], users: [], tickets: [] });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════
+//  DASHBOARD — aggregated data for the executive dashboard
+// ═══════════════════════════════════════════════════════════
+router.get('/dashboard', verifySuperAdmin, async (req, res) => {
+  try {
+    // ── KPI stats ──
+    const tenantStats = await query(`
+      SELECT 
+        COUNT(*) as total_tenants,
+        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active_tenants,
+        SUM(CASE WHEN status = 'trial' THEN 1 ELSE 0 END) as trial_tenants,
+        SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspended_tenants
+      FROM tenants
+    `);
+    const userStats = await query(`SELECT COUNT(*) as total_users FROM users WHERE is_active = 1`);
+    const orderStats = await query(`
+      SELECT COUNT(*) as total_orders, COALESCE(SUM(total_amount), 0) as total_revenue
+      FROM orders
+    `);
+
+    // MRR
+    let mrr = 0;
+    try {
+      const mrrResult = await query(`
+        SELECT COALESCE(SUM(
+          CASE WHEN p.billing_cycle = 'yearly' THEN p.price / 12
+               ELSE COALESCE(p.price, 0) END
+        ), 0) as mrr
+        FROM subscriptions s
+        LEFT JOIN plans p ON s.plan = p.id OR s.plan = p.slug
+        WHERE s.status = 'active'
+      `);
+      mrr = mrrResult[0]?.mrr || 0;
+    } catch (_) {}
+
+    // Previous-period comparison (30 days ago vs 60 days ago)
+    let prevTenants = 0, prevUsers = 0, prevOrders = 0, prevMrr = 0;
+    try {
+      const pt = await query(`SELECT COUNT(*) as c FROM tenants WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)`);
+      const curT = tenantStats[0]?.total_tenants || 0;
+      prevTenants = pt[0]?.c || 0;
+      const pu = await query(`SELECT COUNT(*) as c FROM users WHERE is_active = 1 AND created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)`);
+      prevUsers = pu[0]?.c || 0;
+      const po = await query(`SELECT COUNT(*) as c FROM orders WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)`);
+      prevOrders = po[0]?.c || 0;
+    } catch (_) {}
+
+    const calcGrowth = (current, prev) => {
+      if (!prev || prev === 0) return current > 0 ? 100 : 0;
+      return Number(((current - prev) / prev * 100).toFixed(1));
+    };
+
+    const kpi = {
+      total_tenants: tenantStats[0]?.total_tenants || 0,
+      active_tenants: tenantStats[0]?.active_tenants || 0,
+      trial_tenants: tenantStats[0]?.trial_tenants || 0,
+      suspended_tenants: tenantStats[0]?.suspended_tenants || 0,
+      total_users: userStats[0]?.total_users || 0,
+      total_orders: orderStats[0]?.total_orders || 0,
+      mrr: Number(mrr) || 0,
+      tenant_growth: calcGrowth(tenantStats[0]?.total_tenants || 0, prevTenants),
+      user_growth: calcGrowth(userStats[0]?.total_users || 0, prevUsers),
+      order_growth: calcGrowth(orderStats[0]?.total_orders || 0, prevOrders),
+    };
+
+    // ── Revenue by month (last 6 months) ──
+    let revenueByMonth = [];
+    try {
+      revenueByMonth = await query(`
+        SELECT DATE_FORMAT(created_at, '%Y-%m') as month,
+               COALESCE(SUM(total_amount), 0) as revenue,
+               COUNT(*) as orders
+        FROM orders
+        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 6 MONTH)
+        GROUP BY DATE_FORMAT(created_at, '%Y-%m')
+        ORDER BY month ASC
+      `);
+    } catch (_) {}
+
+    // ── Tenant growth by month (new signups per month, last 6 months) ──
+    let tenantGrowthByMonth = [];
+    try {
+      tenantGrowthByMonth = await query(`
+        SELECT DATE_FORMAT(created_at, '%Y-%m') as month,
+               COUNT(*) as new_tenants
+        FROM tenants
+        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 6 MONTH)
+        GROUP BY DATE_FORMAT(created_at, '%Y-%m')
+        ORDER BY month ASC
+      `);
+    } catch (_) {}
+
+    // ── Plan distribution ──
+    let planDistribution = [];
+    try {
+      planDistribution = await query(`
+        SELECT COALESCE(s.plan, 'none') as plan_name, COUNT(*) as count
+        FROM tenants t
+        LEFT JOIN subscriptions s ON s.tenant_id = t.id AND s.status = 'active'
+        GROUP BY s.plan
+        ORDER BY count DESC
+      `);
+    } catch (_) {}
+
+    // ── Recent activity (last 20 entries from audit_logs) ──
+    let recentActivity = [];
+    try {
+      recentActivity = await query(`
+        SELECT al.id, al.action, al.details, al.created_at,
+               u.full_name as user_name, t.name as tenant_name
+        FROM audit_logs al
+        LEFT JOIN users u ON al.user_id = u.id
+        LEFT JOIN tenants t ON al.tenant_id = t.id
+        ORDER BY al.created_at DESC
+        LIMIT 15
+      `);
+    } catch (_) {}
+
+    // Fill with recent tenant signups if no audit logs
+    if (!recentActivity || recentActivity.length === 0) {
+      try {
+        const recent = await query(`
+          SELECT id, name, email, status, created_at FROM tenants ORDER BY created_at DESC LIMIT 10
+        `);
+        recentActivity = (recent || []).map(t => ({
+          id: t.id,
+          action: 'tenant_signup',
+          details: `${t.name} signed up`,
+          created_at: t.created_at,
+          user_name: t.name,
+          tenant_name: t.name
+        }));
+      } catch (_) {}
+    }
+
+    // ── Alerts ──
+    let alerts = [];
+    try {
+      // Expiring trials (within 7 days)
+      const expiringTrials = await query(`
+        SELECT id, name, trial_end FROM tenants
+        WHERE status = 'trial' AND trial_end IS NOT NULL
+          AND trial_end BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 7 DAY)
+        ORDER BY trial_end ASC LIMIT 5
+      `);
+      (expiringTrials || []).forEach(t => {
+        alerts.push({ type: 'warning', title: 'Trial Expiring', message: `${t.name} trial ends ${t.trial_end}`, link: `/super-admin/tenants/${t.id}` });
+      });
+
+      // Pending tickets
+      const pendingTickets = await query(`
+        SELECT COUNT(*) as c FROM support_tickets WHERE status IN ('open', 'pending')
+      `).catch(() => [{ c: 0 }]);
+      const ticketCount = pendingTickets[0]?.c || 0;
+      if (ticketCount > 0) {
+        alerts.push({ type: 'info', title: 'Pending Tickets', message: `${ticketCount} ticket${ticketCount > 1 ? 's' : ''} awaiting response`, link: '/super-admin/tickets' });
+      }
+
+      // Suspended tenants
+      const suspended = tenantStats[0]?.suspended_tenants || 0;
+      if (suspended > 0) {
+        alerts.push({ type: 'danger', title: 'Suspended Tenants', message: `${suspended} tenant${suspended > 1 ? 's' : ''} currently suspended`, link: '/super-admin/tenants?status=suspended' });
+      }
+    } catch (_) {}
+
+    // ── Top performing tenants ──
+    let topTenants = [];
+    try {
+      topTenants = await query(`
+        SELECT t.id, t.name, t.status,
+          COUNT(o.id) as order_count,
+          COALESCE(SUM(o.total_amount), 0) as revenue,
+          (SELECT COUNT(*) FROM users WHERE tenant_id = t.id AND is_active = 1) as users
+        FROM tenants t
+        LEFT JOIN orders o ON o.tenant_id = t.id
+        GROUP BY t.id
+        ORDER BY order_count DESC
+        LIMIT 5
+      `);
+    } catch (_) {}
+
+    // ── Recent tenants (for card grid) ──
+    const recentTenants = await query(`
+      SELECT t.id, t.name, t.email, t.industry, t.status, t.created_at,
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count,
+        (SELECT plan FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as plan
+      FROM tenants t
+      ORDER BY t.created_at DESC
+      LIMIT 6
+    `);
+
+    res.json({
+      kpi,
+      revenueByMonth: revenueByMonth || [],
+      tenantGrowthByMonth: tenantGrowthByMonth || [],
+      planDistribution: planDistribution || [],
+      recentActivity: recentActivity || [],
+      alerts: alerts || [],
+      topTenants: topTenants || [],
+      recentTenants: recentTenants || []
+    });
+  } catch (error) {
+    console.error('Dashboard error:', error);
+    res.status(500).json({ error: 'Failed to fetch dashboard data' });
+  }
+});
+
 // Get platform statistics
 router.get('/stats', verifySuperAdmin, async (req, res) => {
   try {
@@ -108,6 +345,35 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
       SELECT COUNT(*) as total_orders FROM orders
     `);
 
+    // Monthly recurring revenue from active subscriptions
+    let mrr = 0;
+    try {
+      const mrrResult = await query(`
+        SELECT COALESCE(SUM(
+          CASE WHEN p.billing_cycle = 'yearly' THEN p.price / 12
+               ELSE COALESCE(p.price, 0)
+          END
+        ), 0) as mrr
+        FROM subscriptions s
+        LEFT JOIN plans p ON s.plan = p.id OR s.plan = p.slug
+        WHERE s.status = 'active'
+      `);
+      mrr = mrrResult[0]?.mrr || 0;
+    } catch (_) {}
+
+    // Trial conversion rate: tenants that were trial and converted to active
+    let trialConversion = 0;
+    try {
+      const totalTrialEver = await query(`
+        SELECT COUNT(*) as c FROM tenants WHERE status IN ('active', 'trial') OR trial_end IS NOT NULL
+      `);
+      const converted = await query(`
+        SELECT COUNT(*) as c FROM tenants WHERE status = 'active' AND trial_end IS NOT NULL
+      `);
+      const totalTrial = totalTrialEver[0]?.c || 0;
+      trialConversion = totalTrial > 0 ? ((converted[0]?.c || 0) / totalTrial * 100) : 0;
+    } catch (_) {}
+
     const recentTenants = await query(`
       SELECT id, name, email, industry, status, created_at 
       FROM tenants 
@@ -119,7 +385,9 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
       stats: {
         ...(tenantStats[0] || {}),
         total_users: userStats[0]?.total_users || 0,
-        total_orders: orderStats[0]?.total_orders || 0
+        total_orders: orderStats[0]?.total_orders || 0,
+        mrr: Number(mrr) || 0,
+        trial_conversion: Number(trialConversion.toFixed(1)) || 0
       },
       recentTenants: recentTenants || []
     });
@@ -591,6 +859,23 @@ router.post('/tenants/:id/modules', verifySuperAdmin, async (req, res) => {
     const { modules } = req.body;
     const tenantId = req.params.id;
 
+    if (!Array.isArray(modules)) {
+      return res.status(400).json({ error: 'modules must be an array' });
+    }
+
+    // Validate module IDs against known modules
+    const VALID_MODULE_IDS = [
+      'dashboard', 'orders', 'dispatch', 'drivers', 'clients', 'live-map',
+      'shipment-tracking', 'bulk-import', 'returns', 'wallet', 'invoices',
+      'cod', 'reports', 'performance', 'zones', 'pricing', 'notifications',
+      'settings', 'integrations', 'barcode', 'driver-scan', 'driver-dashboard',
+      'my-deliveries'
+    ];
+    const invalidModules = modules.filter(m => !VALID_MODULE_IDS.includes(m));
+    if (invalidModules.length > 0) {
+      return res.status(400).json({ error: `Invalid module IDs: ${invalidModules.join(', ')}` });
+    }
+
     // Get current settings and merge allowed_modules into it
     const tenant = await query('SELECT settings FROM tenants WHERE id = ?', [tenantId]);
     let currentSettings = tenant?.[0]?.settings || {};
@@ -724,6 +1009,28 @@ router.post('/tenants/:id/impersonate', verifySuperAdmin, async (req, res) => {
         tenant_id: admin.tenant_id
       }
     });
+
+    // Audit log the impersonation
+    try {
+      await execute(
+        `INSERT INTO sa_audit_logs (admin_id, admin_name, action, entity_type, entity_id, details, ip_address, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.superAdmin?.id || null,
+          req.superAdmin?.full_name || 'Unknown',
+          'impersonate_tenant',
+          'tenant',
+          req.params.id,
+          JSON.stringify({
+            tenant_id: admin.tenant_id,
+            impersonated_user: admin.username,
+            impersonated_user_id: admin.id,
+            reason: req.body?.reason || 'No reason provided'
+          }),
+          req.ip || req.connection?.remoteAddress,
+          (req.headers['user-agent'] || '').substring(0, 500)
+        ]
+      );
+    } catch (_) { /* audit table may not exist */ }
   } catch (error) {
     console.error('Impersonate error:', error);
     res.status(500).json({ error: 'Failed to impersonate' });
