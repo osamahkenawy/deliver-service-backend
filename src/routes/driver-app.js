@@ -2347,11 +2347,17 @@ router.post('/logout', async (req, res) => {
 router.post('/support/ticket', async (req, res) => {
   try {
     const driver = await getDriver(req);
-    const { subject, description, category, priority, order_id } = req.body;
+    const { subject, description, priority, order_id } = req.body;
+    // Accept both 'category' and 'type' (mobile app sends 'type')
+    const category = req.body.category || req.body.type;
     if (!subject) return res.status(400).json({ success: false, message: 'Subject is required' });
 
-    const validCategories = ['bug', 'feature_request', 'billing', 'account', 'technical', 'other'];
+    const validCategories = ['bug', 'feature_request', 'billing', 'account', 'technical', 'other',
+                             'order_issue', 'app_bug', 'payment', 'navigation'];
     const validPriorities = ['low', 'medium', 'high', 'critical'];
+
+    const finalCategory = validCategories.includes(category) ? category : 'other';
+    const finalPriority = validPriorities.includes(priority) ? priority : 'medium';
 
     const result = await execute(
       `INSERT INTO support_tickets (tenant_id, tenant_name, user_id, user_name, subject, description, category, priority)
@@ -2362,8 +2368,8 @@ router.post('/support/ticket', async (req, res) => {
         driver ? driver.full_name : req.user.username,
         subject,
         description || `${subject}${order_id ? ` (Order #${order_id})` : ''}`,
-        validCategories.includes(category) ? category : 'other',
-        validPriorities.includes(priority) ? priority : 'medium',
+        finalCategory,
+        finalPriority,
       ]
     );
 
@@ -2373,8 +2379,8 @@ router.post('/support/ticket', async (req, res) => {
       ticket: {
         id: result.insertId,
         subject,
-        category: validCategories.includes(category) ? category : 'other',
-        priority: validPriorities.includes(priority) ? priority : 'medium',
+        category: finalCategory,
+        priority: finalPriority,
         status: 'open',
       },
     });
@@ -2476,6 +2482,89 @@ router.get('/support/tickets', async (req, res) => {
   } catch (err) {
     console.error('[DriverApp] list tickets error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch tickets' });
+  }
+});
+
+/**
+ * GET /api/driver-app/support/tickets/:id
+ * Get single ticket detail with replies
+ */
+router.get('/support/tickets/:id', async (req, res) => {
+  try {
+    const ticketId = Number(req.params.id);
+    const [ticket] = await query(
+      `SELECT st.id, st.subject, st.description, st.category, st.priority, st.status,
+              st.resolution, st.resolved_at, st.created_at, st.updated_at
+       FROM support_tickets st
+       WHERE st.id = ? AND st.user_id = ? AND st.tenant_id = ?`,
+      [ticketId, req.user.id, req.tenantId]
+    );
+    if (!ticket) return res.status(404).json({ success: false, message: 'Ticket not found' });
+
+    const replies = await query(
+      `SELECT id, sender_type, sender_name, message, created_at
+       FROM ticket_replies
+       WHERE ticket_id = ?
+       ORDER BY created_at ASC`,
+      [ticketId]
+    );
+
+    return res.json({
+      success: true,
+      ticket: { ...ticket, replies },
+    });
+  } catch (err) {
+    console.error('[DriverApp] ticket detail error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch ticket' });
+  }
+});
+
+/**
+ * POST /api/driver-app/support/tickets/:id/reply
+ * Driver replies to a ticket
+ */
+router.post('/support/tickets/:id/reply', async (req, res) => {
+  try {
+    const ticketId = Number(req.params.id);
+    const { message } = req.body;
+    if (!message?.trim()) return res.status(400).json({ success: false, message: 'Message is required' });
+
+    // Verify ticket belongs to this driver
+    const [ticket] = await query(
+      'SELECT id, status FROM support_tickets WHERE id = ? AND user_id = ? AND tenant_id = ?',
+      [ticketId, req.user.id, req.tenantId]
+    );
+    if (!ticket) return res.status(404).json({ success: false, message: 'Ticket not found' });
+    if (ticket.status === 'closed') return res.status(400).json({ success: false, message: 'Cannot reply to a closed ticket' });
+
+    const driver = await getDriver(req);
+    const senderName = driver ? driver.full_name : req.user.username;
+
+    const result = await execute(
+      `INSERT INTO ticket_replies (ticket_id, sender_type, sender_id, sender_name, message)
+       VALUES (?, 'tenant', ?, ?, ?)`,
+      [ticketId, req.user.id, senderName, message.trim()]
+    );
+
+    // Reopen ticket if it was resolved/waiting
+    if (['resolved', 'waiting'].includes(ticket.status)) {
+      await execute('UPDATE support_tickets SET status = "open" WHERE id = ?', [ticketId]);
+    }
+
+    return res.json({
+      success: true,
+      message: 'Reply sent',
+      reply: {
+        id: result.insertId,
+        sender_type: 'tenant',
+        sender_name: senderName,
+        message: message.trim(),
+        created_at: new Date().toISOString(),
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] ticket reply error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to send reply' });
   }
 });
 

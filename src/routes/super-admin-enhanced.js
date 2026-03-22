@@ -267,6 +267,13 @@ async function ensureTables() {
 // Initialize tables on load
 ensureTables().catch(err => console.error('Enhanced tables init error:', err));
 
+// Extend category ENUM to include mobile app values (safe — ignores if already present)
+(async () => {
+  try {
+    await execute(`ALTER TABLE support_tickets MODIFY COLUMN category ENUM('bug','feature_request','billing','account','technical','other','order_issue','app_bug','payment','navigation') DEFAULT 'other'`);
+  } catch (_) { /* ignore if already extended or column doesn't exist yet */ }
+})();
+
 // ──────────────────────────────────────────────────────────────
 //  HELPER: Log audit action
 // ──────────────────────────────────────────────────────────────

@@ -78,6 +78,7 @@ import { apiKeyAuth } from './middleware/api-key-auth.js';
 import apiV1Routes from './routes/api-v1.js';
 import publicApiRoutes from './routes/public-api.js';
 import { publicCareersRouter, adminCareersRouter } from './routes/careers.js';
+import { legalAdminRouter, legalPublicRouter } from './routes/legal-pages.js';
 import driverAppRoutes from './routes/driver-app.js';
 import stripeRoutes, { stripe as stripeInstance, handleStripeEvent } from './routes/stripe.js';
 
@@ -189,6 +190,7 @@ const publicApiLimiter = rateLimit({
 });
 app.use('/api/public', publicApiLimiter, publicApiRoutes);
 app.use('/api/public', publicApiLimiter, publicCareersRouter);
+app.use('/api/public', publicApiLimiter, legalPublicRouter);
 
 // ── MODULE E — External API v1 (API-key auth, before tenant middleware) ──
 const apiV1Limiter = rateLimit({
@@ -246,6 +248,7 @@ const superAdminLimiter = rateLimit({
 app.use('/api/super-admin', superAdminLimiter, superAdminRoutes);
 app.use('/api/super-admin', superAdminLimiter, superAdminEnhancedRoutes);
 app.use('/api/super-admin', superAdminLimiter, adminCareersRouter);
+app.use('/api/super-admin', superAdminLimiter, legalAdminRouter);
 
 // Serve uploaded files (public — before tenant middleware)
 app.use('/uploads', express.static(uploadsDir));
