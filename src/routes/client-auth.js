@@ -251,22 +251,42 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Email and password required' });
     }
 
-    // Resolve tenant
-    const tenant = await resolveTenant(tenant_slug);
-    if (!tenant) {
-      return res.status(400).json({ success: false, message: 'Platform not found' });
+    let client, tenant;
+
+    if (tenant_slug) {
+      // Specific tenant login
+      tenant = await resolveTenant(tenant_slug);
+      if (!tenant) {
+        return res.status(400).json({ success: false, message: 'Platform not found' });
+      }
+      [client] = await query(
+        `SELECT c.*, u.id as user_id, u.username, u.is_active as user_active
+         FROM clients c
+         LEFT JOIN users u ON c.user_id = u.id
+         WHERE c.tenant_id = ? AND (c.email = ? OR c.phone = ?) AND c.password_hash IS NOT NULL`,
+        [tenant.id, email, email]
+      );
+    } else {
+      // No tenant specified — search across all active tenants by email/phone
+      [client] = await query(
+        `SELECT c.*, u.id as user_id, u.username, u.is_active as user_active
+         FROM clients c
+         LEFT JOIN users u ON c.user_id = u.id
+         JOIN tenants t ON c.tenant_id = t.id AND t.status NOT IN ('cancelled','suspended')
+         WHERE (c.email = ? OR c.phone = ?) AND c.password_hash IS NOT NULL
+         ORDER BY c.last_login_at DESC
+         LIMIT 1`,
+        [email, email]
+      );
+      if (client) {
+        [tenant] = await query(
+          "SELECT id, name, slug, logo_url, logo_url_white, industry, status FROM tenants WHERE id = ?",
+          [client.tenant_id]
+        );
+      }
     }
 
-    // Find client by email or phone
-    const [client] = await query(
-      `SELECT c.*, u.id as user_id, u.username, u.is_active as user_active
-       FROM clients c
-       LEFT JOIN users u ON c.user_id = u.id
-       WHERE c.tenant_id = ? AND (c.email = ? OR c.phone = ?) AND c.password_hash IS NOT NULL`,
-      [tenant.id, email, email]
-    );
-
-    if (!client) {
+    if (!client || !tenant) {
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
 

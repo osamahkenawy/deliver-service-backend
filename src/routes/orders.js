@@ -483,9 +483,66 @@ router.get('/:id', async (req, res) => {
       );
     } catch (_) { /* packages table may not exist yet */ }
 
-    return res.json({ success: true, data: { ...order, items, packages, status_logs: statusLogs } });
+    // Include delivery photos
+    let photos = [];
+    try {
+      photos = await query(
+        'SELECT id, photo_url, photo_type, caption, stop_id, driver_id, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ? ORDER BY uploaded_at ASC',
+        [req.params.id]
+      );
+    } catch (_) { /* delivery_photos table may not exist yet */ }
+
+    return res.json({ success: true, data: { ...order, items, packages, photos, status_logs: statusLogs } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch order' });
+  }
+});
+
+// GET /api/orders/:id/photos — get all delivery photos for an order (admin)
+router.get('/:id/photos', async (req, res) => {
+  try {
+    const [order] = await query(
+      'SELECT id FROM orders WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const photos = await query(
+      `SELECT dp.*, d.full_name as driver_name
+       FROM delivery_photos dp
+       LEFT JOIN drivers d ON dp.driver_id = d.id
+       WHERE dp.order_id = ? AND dp.tenant_id = ?
+       ORDER BY dp.stop_id ASC, dp.uploaded_at ASC`,
+      [order.id, req.tenantId]
+    );
+
+    return res.json({ success: true, data: photos });
+  } catch (err) {
+    console.error('[Orders] get photos error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load photos' });
+  }
+});
+
+// DELETE /api/orders/:id/photos/:photoId — delete a photo (admin)
+router.delete('/:id/photos/:photoId', async (req, res) => {
+  try {
+    const [photo] = await query(
+      'SELECT id, photo_url FROM delivery_photos WHERE id = ? AND order_id = ? AND tenant_id = ?',
+      [req.params.photoId, req.params.id, req.tenantId]
+    );
+    if (!photo) return res.status(404).json({ success: false, message: 'Photo not found' });
+
+    await execute('DELETE FROM delivery_photos WHERE id = ?', [photo.id]);
+
+    // Clean up file from disk
+    const filePath = path.resolve('uploads', '..', photo.photo_url);
+    const fs = await import('fs');
+    fs.default.unlink(filePath, () => {});
+
+    return res.json({ success: true, message: 'Photo deleted' });
+  } catch (err) {
+    console.error('[Orders] delete photo error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete photo' });
   }
 });
 
@@ -1527,6 +1584,12 @@ router.post('/:id/rate-driver', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Rating must be between 1 and 5' });
     }
 
+    // Validate optional comment (max 500 chars, strip HTML)
+    let comment = null;
+    if (req.body.comment != null && String(req.body.comment).trim()) {
+      comment = String(req.body.comment).trim().replace(/<[^>]*>/g, '').slice(0, 500);
+    }
+
     const [order] = await query(
       'SELECT id, driver_id, status, driver_rating FROM orders WHERE id = ? AND tenant_id = ?',
       [req.params.id, req.tenantId]
@@ -1542,10 +1605,10 @@ router.post('/:id/rate-driver', async (req, res) => {
       return res.status(400).json({ success: false, message: 'No driver assigned to this order' });
     }
 
-    // Save rating on the order
+    // Save rating + optional comment on the order
     await execute(
-      'UPDATE orders SET driver_rating = ?, driver_rated_at = NOW() WHERE id = ?',
-      [rating, order.id]
+      'UPDATE orders SET driver_rating = ?, review_comment = ?, driver_rated_at = NOW() WHERE id = ?',
+      [rating, comment, order.id]
     );
 
     // Recalculate driver's average rating

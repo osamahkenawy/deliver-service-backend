@@ -390,10 +390,11 @@ router.put('/profile', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { vehicle_type, vehicle_plate, vehicle_model, vehicle_color, phone, email } = req.body;
+    const { full_name, vehicle_type, vehicle_plate, vehicle_model, vehicle_color, phone, email } = req.body;
 
     const updates = [];
     const params = [];
+    if (full_name)     { updates.push('full_name = ?');     params.push(full_name); }
     if (vehicle_type)  { updates.push('vehicle_type = ?');  params.push(vehicle_type); }
     if (vehicle_plate) { updates.push('vehicle_plate = ?'); params.push(vehicle_plate); }
     if (vehicle_model) { updates.push('vehicle_model = ?'); params.push(vehicle_model); }
@@ -424,11 +425,18 @@ router.post('/profile/avatar', avatarUpload.single('file'), async (req, res) => 
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const url = `/uploads/drivers/${req.file.filename}`;
-    await execute('UPDATE drivers SET photo_url = ?, avatar_url = ? WHERE id = ? AND tenant_id = ?',
-      [url, url, driver.id, req.tenantId]);
+    // Update both columns if photo_url exists, fall back to avatar_url only
+    try {
+      await execute('UPDATE drivers SET photo_url = ?, avatar_url = ? WHERE id = ? AND tenant_id = ?',
+        [url, url, driver.id, req.tenantId]);
+    } catch (_colErr) {
+      await execute('UPDATE drivers SET avatar_url = ? WHERE id = ? AND tenant_id = ?',
+        [url, driver.id, req.tenantId]);
+    }
 
     return res.json({ success: true, url, message: 'Avatar updated' });
   } catch (err) {
+    console.error('[DriverApp] avatar upload error:', err);
     return res.status(500).json({ success: false, message: 'Avatar upload failed' });
   }
 });
@@ -457,6 +465,80 @@ router.post('/change-password', async (req, res) => {
   } catch (err) {
     console.error('[DriverApp] change-password error:', err);
     return res.status(500).json({ success: false, message: 'Failed to change password' });
+  }
+});
+
+/**
+ * GET /api/driver-app/ratings
+ * Full ratings data for the driver's Ratings screen
+ */
+router.get('/ratings', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    // Star distribution (GROUP BY)
+    const distRows = await query(
+      `SELECT driver_rating AS stars, COUNT(*) AS count
+       FROM orders
+       WHERE driver_id = ? AND tenant_id = ? AND driver_rating IS NOT NULL
+       GROUP BY driver_rating`,
+      [driver.id, req.tenantId]
+    );
+    const distribution = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+    let totalRatings = 0;
+    for (const row of distRows) {
+      distribution[row.stars] = row.count;
+      totalRatings += row.count;
+    }
+
+    // Performance stats (delivered count + on-time rate)
+    const [perf] = await query(
+      `SELECT
+         COUNT(*) AS total_orders,
+         SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) AS delivered,
+         SUM(CASE WHEN status = 'delivered' AND TIMESTAMPDIFF(HOUR, created_at, delivered_at) <= 8 THEN 1 ELSE 0 END) AS on_time
+       FROM orders
+       WHERE driver_id = ? AND tenant_id = ?`,
+      [driver.id, req.tenantId]
+    );
+    const delivered = parseInt(perf?.delivered) || 0;
+    const onTime = parseInt(perf?.on_time) || 0;
+    const onTimeRate = delivered > 0 ? Math.round((onTime / delivered) * 100 * 10) / 10 : 0;
+
+    // Positive rating percentage (4-5 stars out of total ratings)
+    const positiveCount = (distribution[5] || 0) + (distribution[4] || 0);
+    const positiveRate = totalRatings > 0 ? Math.round((positiveCount / totalRatings) * 100 * 10) / 10 : 0;
+
+    // Recent reviews (latest 50 rated orders)
+    const reviews = await query(
+      `SELECT o.id, o.order_number, o.driver_rating AS rating, o.review_comment AS comment,
+              o.recipient_name AS customer_name, o.driver_rated_at AS created_at
+       FROM orders o
+       WHERE o.driver_id = ? AND o.tenant_id = ? AND o.driver_rating IS NOT NULL
+       ORDER BY o.driver_rated_at DESC
+       LIMIT 50`,
+      [driver.id, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      data: {
+        rating: parseFloat(driver.rating) || 0,
+        total_ratings: totalRatings,
+        distribution,
+        stats: {
+          total_orders: parseInt(perf?.total_orders) || 0,
+          delivered,
+          on_time_rate: onTimeRate,
+          positive_rate: positiveRate,
+        },
+        reviews,
+      },
+    });
+  } catch (err) {
+    console.error('[DriverApp] ratings error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load ratings' });
   }
 });
 
@@ -1499,7 +1581,7 @@ router.post('/scan/verify-delivery', async (req, res) => {
 
 /**
  * POST /api/driver-app/orders/:orderId/proof-photo
- * Upload proof of delivery photo
+ * Upload proof of delivery photo (multi-photo, plan-limited)
  */
 router.post('/orders/:orderId/proof-photo', proofUpload.single('file'), async (req, res) => {
   try {
@@ -1513,11 +1595,40 @@ router.post('/orders/:orderId/proof-photo', proofUpload.single('file'), async (r
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
+    // Plan-based photo limit
+    const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
+    const [countRow] = await query(
+      'SELECT COUNT(*) as cnt FROM delivery_photos WHERE order_id = ? AND stop_id IS NULL',
+      [order.id]
+    );
+    if (countRow.cnt >= photoLimit) {
+      // Clean up uploaded file
+      fs.unlink(req.file.path, () => {});
+      return res.status(403).json({ success: false, message: `Photo limit reached (${photoLimit} per order on your plan)`, limit: photoLimit, current: countRow.cnt });
+    }
+
     const url = `/uploads/proofs/${req.file.filename}`;
+    const { photo_type, caption, lat, lng } = req.body;
+
+    // Insert into delivery_photos
+    await execute(
+      `INSERT INTO delivery_photos (tenant_id, order_id, stop_id, driver_id, photo_url, photo_type, caption, lat, lng)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, order.id, driver.id, url, photo_type || 'proof_of_delivery', caption || null, lat || null, lng || null]
+    );
+
+    // Also update legacy single-photo column with latest
     await execute('UPDATE orders SET proof_of_delivery_url = ? WHERE id = ?', [url, order.id]);
 
-    return res.json({ success: true, url, message: 'Proof photo uploaded' });
+    // Return all photos for this order
+    const photos = await query(
+      'SELECT id, photo_url, photo_type, caption, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ? AND stop_id IS NULL ORDER BY uploaded_at ASC',
+      [order.id]
+    );
+
+    return res.json({ success: true, url, photos, limit: photoLimit, count: photos.length, message: 'Proof photo uploaded' });
   } catch (err) {
+    console.error('[DriverApp] proof-photo upload error:', err);
     return res.status(500).json({ success: false, message: 'Photo upload failed' });
   }
 });
@@ -1549,7 +1660,7 @@ router.post('/orders/:orderId/signature', signatureUpload.single('file'), async 
 
 /**
  * POST /api/driver-app/stops/:stopId/proof-photo
- * Upload proof photo for a specific stop
+ * Upload proof photo for a specific stop (multi-photo, plan-limited)
  */
 router.post('/stops/:stopId/proof-photo', stopProofUpload.single('file'), async (req, res) => {
   try {
@@ -1558,17 +1669,43 @@ router.post('/stops/:stopId/proof-photo', stopProofUpload.single('file'), async 
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const [stop] = await query(
-      `SELECT os.id FROM order_stops os JOIN orders o ON o.id = os.order_id
+      `SELECT os.id, os.order_id FROM order_stops os JOIN orders o ON o.id = os.order_id
        WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
       [req.params.stopId, req.tenantId, driver.id]
     );
     if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
 
+    // Plan-based photo limit per stop
+    const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
+    const [countRow] = await query(
+      'SELECT COUNT(*) as cnt FROM delivery_photos WHERE stop_id = ?',
+      [stop.id]
+    );
+    if (countRow.cnt >= photoLimit) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(403).json({ success: false, message: `Photo limit reached (${photoLimit} per stop on your plan)`, limit: photoLimit, current: countRow.cnt });
+    }
+
     const url = `/uploads/stop-proofs/${req.file.filename}`;
+    const { photo_type, caption, lat, lng } = req.body;
+
+    await execute(
+      `INSERT INTO delivery_photos (tenant_id, order_id, stop_id, driver_id, photo_url, photo_type, caption, lat, lng)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, stop.order_id, stop.id, driver.id, url, photo_type || 'proof_of_delivery', caption || null, lat || null, lng || null]
+    );
+
+    // Also update legacy single-photo column with latest
     await execute('UPDATE order_stops SET proof_photo_url = ? WHERE id = ?', [url, stop.id]);
 
-    return res.json({ success: true, url, message: 'Stop proof photo uploaded' });
+    const photos = await query(
+      'SELECT id, photo_url, photo_type, caption, lat, lng, uploaded_at FROM delivery_photos WHERE stop_id = ? ORDER BY uploaded_at ASC',
+      [stop.id]
+    );
+
+    return res.json({ success: true, url, photos, limit: photoLimit, count: photos.length, message: 'Stop proof photo uploaded' });
   } catch (err) {
+    console.error('[DriverApp] stop proof-photo upload error:', err);
     return res.status(500).json({ success: false, message: 'Photo upload failed' });
   }
 });
@@ -1596,6 +1733,92 @@ router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (r
     return res.json({ success: true, url, message: 'Stop signature uploaded' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Signature upload failed' });
+  }
+});
+
+
+/**
+ * GET /api/driver-app/orders/:orderId/photos
+ * Get all photos for an order
+ */
+router.get('/orders/:orderId/photos', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      'SELECT id FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?',
+      [req.params.orderId, req.tenantId, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    const photos = await query(
+      'SELECT id, photo_url, photo_type, caption, stop_id, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ? ORDER BY uploaded_at ASC',
+      [order.id]
+    );
+    const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
+
+    return res.json({ success: true, data: photos, limit: photoLimit, count: photos.length });
+  } catch (err) {
+    console.error('[DriverApp] get photos error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load photos' });
+  }
+});
+
+/**
+ * GET /api/driver-app/stops/:stopId/photos
+ * Get all photos for a specific stop
+ */
+router.get('/stops/:stopId/photos', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [stop] = await query(
+      `SELECT os.id FROM order_stops os JOIN orders o ON o.id = os.order_id
+       WHERE os.id = ? AND o.tenant_id = ? AND o.driver_id = ?`,
+      [req.params.stopId, req.tenantId, driver.id]
+    );
+    if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    const photos = await query(
+      'SELECT id, photo_url, photo_type, caption, lat, lng, uploaded_at FROM delivery_photos WHERE stop_id = ? ORDER BY uploaded_at ASC',
+      [stop.id]
+    );
+    const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
+
+    return res.json({ success: true, data: photos, limit: photoLimit, count: photos.length });
+  } catch (err) {
+    console.error('[DriverApp] get stop photos error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load photos' });
+  }
+});
+
+/**
+ * DELETE /api/driver-app/photos/:photoId
+ * Delete a specific photo (driver can only delete own photos)
+ */
+router.delete('/photos/:photoId', async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [photo] = await query(
+      'SELECT id, photo_url FROM delivery_photos WHERE id = ? AND driver_id = ? AND tenant_id = ?',
+      [req.params.photoId, driver.id, req.tenantId]
+    );
+    if (!photo) return res.status(404).json({ success: false, message: 'Photo not found' });
+
+    await execute('DELETE FROM delivery_photos WHERE id = ?', [photo.id]);
+
+    // Clean up file
+    const filePath = path.join(UPLOADS_DIR, '..', photo.photo_url);
+    fs.unlink(filePath, () => {});
+
+    return res.json({ success: true, message: 'Photo deleted' });
+  } catch (err) {
+    console.error('[DriverApp] delete photo error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete photo' });
   }
 });
 
@@ -2233,6 +2456,9 @@ router.get('/settings', async (req, res) => {
     let settings = tenant.settings || {};
     if (typeof settings === 'string') try { settings = JSON.parse(settings); } catch { settings = {}; }
 
+    // Get plan-based photo limit
+    const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
+
     return res.json({
       success: true,
       data: {
@@ -2245,6 +2471,9 @@ router.get('/settings', async (req, res) => {
           navigation_provider: settings.navigation_provider || 'google_maps',
           language: settings.driver_app_language || 'en',
           currency: settings.currency || 'AED',
+          photo_capture_limit: photoLimit,
+          max_photo_size_mb: 10,
+          allowed_photo_types: ['jpg', 'jpeg', 'png', 'webp'],
         },
       },
     });

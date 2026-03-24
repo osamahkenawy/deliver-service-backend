@@ -265,6 +265,12 @@ async function runMultiTenantMigrations() {
     console.log('Added driver_rating columns to orders');
   } catch (e) { /* columns already exist */ }
 
+  // Add review_comment column to orders for text reviews
+  try {
+    await execute(`ALTER TABLE orders ADD COLUMN review_comment TEXT NULL COMMENT 'Optional text review from client'`);
+    console.log('Added review_comment column to orders');
+  } catch (e) { /* column already exists */ }
+
   // Create notification_templates table if missing
   try {
     await execute(`
@@ -492,6 +498,9 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE orders ADD COLUMN pregenerated_token_id INT DEFAULT NULL`); } catch (e) {}
 
   // ── MODULE R: Order Pickup Workflow ──
+  // Add photo_url column to drivers table (migration)
+  try { await execute(`ALTER TABLE drivers ADD COLUMN photo_url VARCHAR(500) DEFAULT NULL AFTER avatar_url`); } catch (e) {}
+
   // Add pickup columns to orders table
   try { await execute(`ALTER TABLE orders ADD COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}
   try { await execute(`ALTER TABLE orders MODIFY COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}

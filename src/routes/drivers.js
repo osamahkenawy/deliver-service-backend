@@ -96,7 +96,11 @@ router.get('/live-locations', async (req, res) => {
        WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'`,
       [req.tenantId]
     );
-    return res.json({ success: true, data: drivers });
+    const [offlineRow] = await query(
+      'SELECT COUNT(*) as cnt FROM drivers WHERE tenant_id = ? AND is_active = TRUE AND status = ?',
+      [req.tenantId, 'offline']
+    );
+    return res.json({ success: true, data: drivers, offline_count: offlineRow?.cnt || 0 });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch live locations' });
   }
@@ -120,7 +124,11 @@ router.get('/locations/live', async (req, res) => {
        WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'`,
       [req.tenantId]
     );
-    return res.json({ success: true, data: drivers });
+    const [offlineRow2] = await query(
+      'SELECT COUNT(*) as cnt FROM drivers WHERE tenant_id = ? AND is_active = TRUE AND status = ?',
+      [req.tenantId, 'offline']
+    );
+    return res.json({ success: true, data: drivers, offline_count: offlineRow2?.cnt || 0 });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch live locations' });
   }
@@ -571,7 +579,8 @@ router.get('/:id/ratings', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
 
     const ratings = await query(
-      `SELECT o.id as order_id, o.order_number, o.driver_rating as rating, o.driver_rated_at as rated_at,
+      `SELECT o.id as order_id, o.order_number, o.driver_rating as rating,
+              o.review_comment as comment, o.driver_rated_at as rated_at,
               o.recipient_name, o.delivered_at
        FROM orders o
        WHERE o.driver_id = ? AND o.driver_rating IS NOT NULL AND o.tenant_id = ?
@@ -579,10 +588,17 @@ router.get('/:id/ratings', async (req, res) => {
       [req.params.id, req.tenantId]
     );
 
+    // Star distribution
+    const distribution = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+    for (const r of ratings) {
+      distribution[r.rating] = (distribution[r.rating] || 0) + 1;
+    }
+
     return res.json({
       success: true,
-      driver: { id: driver.id, full_name: driver.full_name, rating: driver.rating },
+      driver: { id: driver.id, full_name: driver.full_name, rating: parseFloat(driver.rating) || 0 },
       total_ratings: ratings.length,
+      distribution,
       ratings,
     });
   } catch (err) {

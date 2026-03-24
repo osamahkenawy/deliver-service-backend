@@ -19,8 +19,8 @@ function getTransporter() {
 
   const { host, port, user, pass, secure, tls } = config.smtp;
 
-  if (!user || !pass) {
-    console.warn('⚠️  Email not configured — no EMAIL_USER / EMAIL_PASS in .env');
+  if (!host) {
+    console.warn('⚠️  Email not configured — no EMAIL_HOST in .env');
     return null;
   }
 
@@ -28,11 +28,15 @@ function getTransporter() {
     host,
     port,
     secure,                         // true for 465, false for 587
-    auth: { user, pass },
     connectionTimeout: 15000,
     greetingTimeout: 15000,
     socketTimeout: 30000,
   };
+
+  // Only add auth if credentials are provided
+  if (user && pass) {
+    opts.auth = { user, pass };
+  }
 
   // For secure (port 465) — just allow self-signed certs in dev
   if (secure) {
