@@ -605,7 +605,19 @@ router.post('/', async (req, res) => {
     const _discount     = discount     === '' || discount     == null ? 0   : parseFloat(discount)     || 0;
     const _weight_kg    = weight_kg    === '' || weight_kg    == null ? null : parseFloat(weight_kg)   || null;
 
-    // Validate numeric ranges to prevent DB overflow (DECIMAL column limits)
+    // Validate numeric ranges — no negatives and no DB overflow
+    if (_cod_amount < 0) {
+      return res.status(400).json({ success: false, message: 'COD amount cannot be negative' });
+    }
+    if (_delivery_fee < 0) {
+      return res.status(400).json({ success: false, message: 'Delivery fee cannot be negative' });
+    }
+    if (_discount < 0) {
+      return res.status(400).json({ success: false, message: 'Discount cannot be negative' });
+    }
+    if (_weight_kg !== null && _weight_kg < 0) {
+      return res.status(400).json({ success: false, message: 'Weight cannot be negative' });
+    }
     if (_weight_kg !== null && _weight_kg > 99999) {
       return res.status(400).json({ success: false, message: 'Weight must be less than 100,000 kg' });
     }

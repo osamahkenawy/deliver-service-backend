@@ -264,6 +264,15 @@ router.post('/', async (req, res) => {
     if (!full_name || !phone) {
       return res.status(400).json({ success: false, message: 'Name and phone required' });
     }
+    // Phone format: digits, spaces, dashes, parens, plus sign, 7-20 chars
+    const phoneClean = phone.replace(/[\s\-()]/g, '');
+    if (!/^\+?\d{7,20}$/.test(phoneClean)) {
+      return res.status(400).json({ success: false, message: 'Invalid phone number format' });
+    }
+    // Email format (if provided)
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ success: false, message: 'Invalid email format' });
+    }
     const VALID_STATUSES = ['available', 'busy', 'on_break', 'offline'];
     const safeStatus = VALID_STATUSES.includes(status) ? status : 'offline';
     // Duplicate check

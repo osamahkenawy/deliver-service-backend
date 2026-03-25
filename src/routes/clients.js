@@ -134,6 +134,32 @@ router.post('/', async (req, res) => {
     if (!full_name || !phone) {
       return res.status(400).json({ success: false, message: 'Name and phone required' });
     }
+    // Phone format validation
+    const phoneClean = phone.replace(/[\s\-()]/g, '');
+    if (!/^\+?\d{7,20}$/.test(phoneClean)) {
+      return res.status(400).json({ success: false, message: 'Invalid phone number format' });
+    }
+    // Email format (if provided)
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ success: false, message: 'Invalid email format' });
+    }
+    // Credit limit bounds
+    if (credit_limit !== undefined && credit_limit !== null && Number(credit_limit) < 0) {
+      return res.status(400).json({ success: false, message: 'Credit limit cannot be negative' });
+    }
+    // Coordinate bounds
+    if (latitude !== undefined && latitude !== null && latitude !== '') {
+      const lat = parseFloat(latitude);
+      if (isNaN(lat) || lat < -90 || lat > 90) {
+        return res.status(400).json({ success: false, message: 'Latitude must be between -90 and 90' });
+      }
+    }
+    if (longitude !== undefined && longitude !== null && longitude !== '') {
+      const lng = parseFloat(longitude);
+      if (isNaN(lng) || lng < -180 || lng > 180) {
+        return res.status(400).json({ success: false, message: 'Longitude must be between -180 and 180' });
+      }
+    }
     // Duplicate check
     const [existing] = await query(
       'SELECT id FROM clients WHERE tenant_id = ? AND phone = ?', [req.tenantId, phone]
@@ -186,6 +212,35 @@ router.put('/:id', async (req, res) => {
       notes = existing.notes,
       is_active = existing.is_active,
     } = req.body;
+
+    // Validate phone format if changed
+    if (req.body.phone) {
+      const pClean = phone.replace(/[\s\-()]/g, '');
+      if (!/^\+?\d{7,20}$/.test(pClean)) {
+        return res.status(400).json({ success: false, message: 'Invalid phone number format' });
+      }
+    }
+    // Validate email format if changed
+    if (req.body.email && email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ success: false, message: 'Invalid email format' });
+    }
+    // Credit limit bounds
+    if (req.body.credit_limit !== undefined && Number(credit_limit) < 0) {
+      return res.status(400).json({ success: false, message: 'Credit limit cannot be negative' });
+    }
+    // Coordinate bounds
+    if (req.body.latitude !== undefined && latitude !== null && latitude !== '') {
+      const lat = parseFloat(latitude);
+      if (isNaN(lat) || lat < -90 || lat > 90) {
+        return res.status(400).json({ success: false, message: 'Latitude must be between -90 and 90' });
+      }
+    }
+    if (req.body.longitude !== undefined && longitude !== null && longitude !== '') {
+      const lng = parseFloat(longitude);
+      if (isNaN(lng) || lng < -180 || lng > 180) {
+        return res.status(400).json({ success: false, message: 'Longitude must be between -180 and 180' });
+      }
+    }
 
     await execute(
       `UPDATE clients SET full_name=?, company_name=?, email=?, phone=?, phone_alt=?, type=?,

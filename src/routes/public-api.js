@@ -411,6 +411,12 @@ router.post('/signup', async (req, res) => {
     if (!password) {
       return res.status(400).json({ success: false, field: 'password', message: 'Password is required.' });
     }
+    if (password.length < 8) {
+      return res.status(400).json({ success: false, field: 'password', message: 'Password must be at least 8 characters long.' });
+    }
+    if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password)) {
+      return res.status(400).json({ success: false, field: 'password', message: 'Password must contain at least one uppercase letter, one lowercase letter, and one number.' });
+    }
 
     // ── Email format validation ──
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -438,8 +444,8 @@ router.post('/signup', async (req, res) => {
       return res.status(409).json({ success: false, field: 'company_email', message: 'This company email is already in use.' });
     }
 
-    // 3. Admin email
-    const existingAdminEmail = await query('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [trimmedAdminEmail]);
+    // 3. Admin email (check both email and username columns)
+    const existingAdminEmail = await query('SELECT id FROM users WHERE LOWER(email) = ? OR LOWER(username) = ? LIMIT 1', [trimmedAdminEmail, trimmedAdminEmail]);
     if (existingAdminEmail?.length) {
       return res.status(409).json({ success: false, field: 'admin_email', message: 'This admin email is already in use.' });
     }
@@ -487,7 +493,22 @@ router.post('/signup', async (req, res) => {
       [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({ all: true })]
     );
 
-    // ── 4. Log trial request ──
+    // ── 4. Seed default roles for the new tenant ──
+    try {
+      const adminModules = JSON.stringify(['dashboard','orders','dispatch','drivers','clients','live-map','shipment-tracking','bulk-import','returns','wallet','invoices','cod','reports','performance','zones','pricing','notifications','settings','integrations']);
+      const dispatcherModules = JSON.stringify(['dashboard','orders','dispatch','drivers','clients','live-map','shipment-tracking','bulk-import','returns','wallet','invoices','cod','reports','performance']);
+      const driverModules = JSON.stringify(['driver-dashboard','my-deliveries','driver-scan','barcode']);
+      await execute(
+        `INSERT INTO roles (tenant_id, name, name_ar, slug, modules, is_system) VALUES
+         (?, 'Admin', 'مدير', 'admin', ?, 1),
+         (?, 'Dispatcher', 'مُرسِل', 'dispatcher', ?, 1),
+         (?, 'Driver', 'سائق', 'driver', ?, 1),
+         (?, 'Client', 'عميل', 'client', '[]', 1)`,
+        [tenantId, adminModules, tenantId, dispatcherModules, tenantId, driverModules, tenantId]
+      );
+    } catch (roleErr) { console.error('[Signup] Failed to seed default roles:', roleErr.message); }
+
+    // ── 5. Log trial request ──
     try {
       await execute(
         `INSERT INTO trial_requests (first_name, last_name, email, company_name, phone, plan_slug,
@@ -495,9 +516,9 @@ router.post('/signup', async (req, res) => {
          VALUES (?, NULL, ?, ?, ?, 'trial', 0, ?, ?, 'signup_page', 'pending_verification')`,
         [admin_full_name.trim(), trimmedAdminEmail, trimmedCompanyName, admin_phone?.trim() || null, ip, ua]
       );
-    } catch { /* trial_requests may not exist — ignore */ }
+    } catch (trialErr) { console.error('[Signup] Failed to log trial request:', trialErr.message); }
 
-    // ── 5. Send Verification Email ──
+    // ── 6. Send Verification Email ──
     const frontendUrl = process.env.FRONTEND_URL || config.frontendUrl || 'http://localhost:5173';
     const verificationUrl = `${frontendUrl}/verify-email?token=${verificationToken}`;
     const loginUrl = `${frontendUrl}/login`;
@@ -512,7 +533,7 @@ router.post('/signup', async (req, res) => {
 
     // NOTE: Welcome email is sent AFTER email verification (in /verify-email handler)
 
-    // ── 6. Notify platform team ──
+    // ── 7. Notify platform team ──
     sendEmail({
       to: 'info@traseallo.com',
       subject: `🆕 New Signup — ${trimmedCompanyName}`,

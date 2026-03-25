@@ -47,7 +47,13 @@ router.post('/', async (req, res) => {
     if (lat === null || lng === null || isNaN(lat) || isNaN(lng)) {
       return res.status(400).json({ success: false, message: 'Zone center coordinates are required. Set a location on the map.' });
     }
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({ success: false, message: 'Invalid coordinates. Latitude must be -90 to 90, longitude -180 to 180.' });
+    }
     const rad = radius ? parseFloat(radius) : 5000;
+    if (rad < 0) {
+      return res.status(400).json({ success: false, message: 'Radius cannot be negative' });
+    }
     const result = await execute(
       `INSERT INTO zones (tenant_id, name, emirate, city, base_delivery_fee, extra_km_fee,
         max_weight_kg, estimated_minutes, polygon, radius, center_lat, center_lng, color, notes, is_active)

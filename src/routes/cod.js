@@ -148,6 +148,10 @@ router.post('/settle', async (req, res) => {
     if (!driver_id) {
       return res.status(400).json({ success: false, message: 'driver_id is required' });
     }
+    // Reject negative settlement amounts
+    if (amount !== undefined && amount !== null && Number(amount) < 0) {
+      return res.status(400).json({ success: false, message: 'Settlement amount cannot be negative' });
+    }
 
     // Get all unsettled COD orders for the driver
     // cod_collected: 0 = not collected, 1 = collected by driver, 2 = settled with admin

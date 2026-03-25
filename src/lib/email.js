@@ -42,11 +42,10 @@ function getTransporter() {
   if (secure) {
     opts.tls = { rejectUnauthorized: false };
   }
-  // STARTTLS (port 587) — Office 365, Outlook, etc.
+  // STARTTLS (port 587) — Office 365, Namecheap, etc.
   else if (tls) {
     opts.requireTLS = true;
     opts.tls = {
-      ciphers: 'SSLv3',
       rejectUnauthorized: false,
     };
   }

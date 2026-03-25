@@ -82,6 +82,17 @@ router.post('/users', async (req, res) => {
     if (!full_name || !username || !email || !password) {
       return res.status(400).json({ success: false, message: 'Name, username, email and password required' });
     }
+    // Email format validation
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ success: false, message: 'Invalid email format' });
+    }
+    // Password strength: min 8 chars, must have uppercase, lowercase, digit
+    if (password.length < 8) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 8 characters' });
+    }
+    if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/\d/.test(password)) {
+      return res.status(400).json({ success: false, message: 'Password must contain uppercase, lowercase, and a number' });
+    }
 
     // ── D.2 Max Users Restriction (plan-gate aware) ─────────────
     {
