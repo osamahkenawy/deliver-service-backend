@@ -131,8 +131,12 @@ export async function apiKeyAuth(req, res, next) {
       permissions: {},
     };
 
-    // Fire-and-forget: update last_used_at
-    execute('UPDATE api_keys SET last_used_at = NOW() WHERE id = ?', [keyRow.id]).catch(() => {});
+    // Fire-and-forget: update last_used_at, request_count, last_used_ip
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || null;
+    execute(
+      'UPDATE api_keys SET last_used_at = NOW(), request_count = COALESCE(request_count, 0) + 1, last_used_ip = ? WHERE id = ?',
+      [clientIp, keyRow.id]
+    ).catch(() => {});
 
     next();
   } catch (err) {
