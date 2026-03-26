@@ -80,6 +80,7 @@ import publicApiRoutes from './routes/public-api.js';
 import { publicCareersRouter, adminCareersRouter } from './routes/careers.js';
 import { legalAdminRouter, legalPublicRouter } from './routes/legal-pages.js';
 import driverAppRoutes from './routes/driver-app.js';
+import routingRoutes from './routes/routing.js';
 import stripeRoutes, { stripe as stripeInstance, handleStripeEvent } from './routes/stripe.js';
 
 const app = express();
@@ -299,6 +300,7 @@ app.use('/api/orders', requireRole('admin', 'dispatcher', 'driver'), ordersRoute
 app.use('/api/zones', requireRole('admin'), zonesRoutes);
 app.use('/api/pricing', requireRole('admin'), pricingRoutes);
 app.use('/api/dispatch', requireRole('admin', 'dispatcher'), dispatchRoutes);
+app.use('/api/routing', requireRole('admin', 'dispatcher', 'driver'), routingRoutes);
 app.use('/api/pickup', requireRole('admin', 'dispatcher', 'driver'), pickupRoutes);
 app.use('/api/notifications', requireRole('admin', 'dispatcher', 'driver'), notificationsRoutes);
 app.use('/api/user-notifications', requireRole('admin', 'dispatcher', 'driver'), userNotificationsRoutes);

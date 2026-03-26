@@ -3,6 +3,7 @@ import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { notifyDriverAssigned } from '../lib/notify.js';
 import { createInvoiceFromOrder } from './invoices.js';
+import { getRoadDistance, getDistanceMatrix, getRoute } from '../lib/routing.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -260,20 +261,58 @@ router.post('/auto-assign', async (req, res) => {
       return res.status(409).json({ success: false, message: 'No available drivers at this time' });
     }
 
-    const orderLat = parseFloat(order.recipient_lat);
-    const orderLng = parseFloat(order.recipient_lng);
-    const hasCoords = !isNaN(orderLat) && !isNaN(orderLng);
+    // Use pickup coords for distance (driver goes to pickup first), fallback to recipient
+    const pickupLat = parseFloat(order.sender_lat || order.pickup_lat) || parseFloat(order.recipient_lat);
+    const pickupLng = parseFloat(order.sender_lng || order.pickup_lng) || parseFloat(order.recipient_lng);
+    const hasCoords = !isNaN(pickupLat) && !isNaN(pickupLng);
 
-    // Score each driver: primary = active_orders (lower = better), secondary = distance if GPS available
-    const scored = drivers.map(d => {
-      let distKm = 999;
-      if (hasCoords && d.last_lat && d.last_lng) {
-        distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), orderLat, orderLng);
-      } else if (order.zone_id && d.zone_id === order.zone_id) {
-        distKm = 0; // same zone — prefer this driver
+    // Score each driver using road distance from OSRM
+    const driversWithGPS = drivers.filter(d => d.last_lat && d.last_lng);
+    let scored;
+
+    if (hasCoords && driversWithGPS.length > 0) {
+      // Use OSRM distance matrix for accurate road-distance scoring
+      try {
+        const origins = driversWithGPS.map(d => ({ lat: parseFloat(d.last_lat), lng: parseFloat(d.last_lng) }));
+        const destinations = [{ lat: pickupLat, lng: pickupLng }];
+        const matrix = await getDistanceMatrix(origins, destinations);
+
+        scored = driversWithGPS.map((d, i) => {
+          const roadKm = matrix.distances_km[i]?.[0] ?? 999;
+          const etaMin = matrix.durations_min[i]?.[0] ?? 999;
+          return { ...d, distKm: roadKm, etaMin, score: d.active_orders * 10 + roadKm };
+        });
+      } catch (osrmErr) {
+        console.warn('[Dispatch] OSRM matrix failed, fallback haversine:', osrmErr.message);
+        scored = drivers.map(d => {
+          let distKm = 999;
+          if (hasCoords && d.last_lat && d.last_lng) {
+            distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), pickupLat, pickupLng);
+          } else if (order.zone_id && d.zone_id === order.zone_id) {
+            distKm = 0;
+          }
+          return { ...d, distKm, etaMin: null, score: d.active_orders * 10 + distKm };
+        });
       }
-      return { ...d, distKm, score: d.active_orders * 10 + distKm };
-    });
+    } else {
+      // No GPS or no order coords — use haversine/zone fallback
+      scored = drivers.map(d => {
+        let distKm = 999;
+        if (hasCoords && d.last_lat && d.last_lng) {
+          distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), pickupLat, pickupLng);
+        } else if (order.zone_id && d.zone_id === order.zone_id) {
+          distKm = 0;
+        }
+        return { ...d, distKm, etaMin: null, score: d.active_orders * 10 + distKm };
+      });
+      // Add drivers without GPS that weren't scored via matrix
+      const matrixIds = new Set(scored.map(s => s.id));
+      const noGPS = drivers.filter(d => !matrixIds.has(d.id));
+      noGPS.forEach(d => {
+        const distKm = (order.zone_id && d.zone_id === order.zone_id) ? 0 : 999;
+        scored.push({ ...d, distKm, etaMin: null, score: d.active_orders * 10 + distKm });
+      });
+    }
 
     scored.sort((a, b) => a.score - b.score);
     const best = scored[0];
@@ -290,7 +329,7 @@ router.post('/auto-assign', async (req, res) => {
     );
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
-      [order_id, 'assigned', req.user.id, `Auto-assigned to ${best.full_name} (${best.distKm < 999 ? best.distKm.toFixed(1) + ' km away' : 'same zone'})`]
+      [order_id, 'assigned', req.user.id, `Auto-assigned to ${best.full_name} (${best.distKm < 999 ? best.distKm.toFixed(1) + ' km / ' + (best.etaMin ? best.etaMin.toFixed(0) + ' min' : '?') + ' away' : 'same zone'})`]
     );
     await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [best.id]);
 
@@ -301,6 +340,21 @@ router.post('/auto-assign', async (req, res) => {
       [order_id, req.tenantId]
     ).catch(() => {});
 
+    // Compute and store pickup→delivery route
+    try {
+      const pLat = parseFloat(order.sender_lat || order.pickup_lat);
+      const pLng = parseFloat(order.sender_lng || order.pickup_lng);
+      const dLat = parseFloat(order.recipient_lat);
+      const dLng = parseFloat(order.recipient_lng);
+      if (!isNaN(pLat) && !isNaN(pLng) && !isNaN(dLat) && !isNaN(dLng)) {
+        const routeData = await getRoute(pLat, pLng, dLat, dLng);
+        await execute(
+          'UPDATE orders SET route_distance_km = ?, route_duration_min = ?, route_polyline = ? WHERE id = ?',
+          [routeData.distance_km, routeData.duration_min, JSON.stringify(routeData.polyline), order_id]
+        );
+      }
+    } catch { /* route storage is best-effort */ }
+
     // Notify driver (email + push + in-app + SMS to recipient)
     notifyDriverAssigned({
       order, driver: best, tenantId: req.tenantId,
@@ -309,7 +363,7 @@ router.post('/auto-assign', async (req, res) => {
     return res.json({
       success: true,
       message: `Auto-assigned to ${best.full_name}`,
-      data: { driver_id: best.id, driver_name: best.full_name, distance_km: best.distKm < 999 ? best.distKm.toFixed(2) : null }
+      data: { driver_id: best.id, driver_name: best.full_name, distance_km: best.distKm < 999 ? best.distKm.toFixed(2) : null, eta_min: best.etaMin || null }
     });
   } catch (err) {
     console.error(err);
@@ -340,6 +394,33 @@ router.post('/auto-assign-all', async (req, res) => {
     );
     if (!drivers.length) return res.status(409).json({ success: false, message: 'No available drivers' });
 
+    // Pre-compute OSRM distance matrix: all drivers → all order pickup/recipient locations
+    const driversWithGPS = drivers.filter(d => d.last_lat && d.last_lng);
+    const orderCoords = unassigned.map(o => {
+      const lat = parseFloat(o.sender_lat || o.pickup_lat) || parseFloat(o.recipient_lat);
+      const lng = parseFloat(o.sender_lng || o.pickup_lng) || parseFloat(o.recipient_lng);
+      return { lat, lng, valid: !isNaN(lat) && !isNaN(lng) };
+    });
+
+    // Build distance lookup: distMatrix[driverIdx][orderIdx] = km
+    let distMatrix = null;
+    if (driversWithGPS.length > 0 && orderCoords.some(c => c.valid)) {
+      try {
+        const validOrders = orderCoords.filter(c => c.valid);
+        const origins = driversWithGPS.map(d => ({ lat: parseFloat(d.last_lat), lng: parseFloat(d.last_lng) }));
+        const destinations = validOrders.map(c => ({ lat: c.lat, lng: c.lng }));
+        const matrix = await getDistanceMatrix(origins, destinations);
+        distMatrix = { matrix, driverMap: driversWithGPS, orderIndices: [] };
+        // Map original order indices to matrix column indices
+        let colIdx = 0;
+        orderCoords.forEach((c, i) => {
+          distMatrix.orderIndices[i] = c.valid ? colIdx++ : -1;
+        });
+      } catch (err) {
+        console.warn('[Dispatch] Batch OSRM matrix failed, fallback haversine:', err.message);
+      }
+    }
+
     // Track active orders per driver in-memory during batch
     const driverLoad = {};
     drivers.forEach(d => { driverLoad[d.id] = 0; });
@@ -347,19 +428,28 @@ router.post('/auto-assign-all', async (req, res) => {
     let assigned = 0;
     const results = [];
 
-    for (const order of unassigned) {
-      const oLat = parseFloat(order.recipient_lat);
-      const oLng = parseFloat(order.recipient_lng);
-      const hasCoords = !isNaN(oLat) && !isNaN(oLng);
+    for (let oi = 0; oi < unassigned.length; oi++) {
+      const order = unassigned[oi];
+      const oCoord = orderCoords[oi];
 
       const available = drivers.filter(d => driverLoad[d.id] < 5); // max 5 per driver in batch
       if (!available.length) break;
 
       const scored = available.map(d => {
         let distKm = 999;
-        if (hasCoords && d.last_lat && d.last_lng) {
-          distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), oLat, oLng);
-        } else if (order.zone_id && d.zone_id === order.zone_id) {
+        // Try OSRM matrix first
+        if (distMatrix && oCoord.valid) {
+          const driverIdx = distMatrix.driverMap.findIndex(dm => dm.id === d.id);
+          const orderCol = distMatrix.orderIndices[oi];
+          if (driverIdx >= 0 && orderCol >= 0) {
+            const rd = distMatrix.matrix.distances_km[driverIdx]?.[orderCol];
+            if (rd != null) distKm = rd;
+          }
+        }
+        // Fallback to haversine
+        if (distKm === 999 && oCoord.valid && d.last_lat && d.last_lng) {
+          distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), oCoord.lat, oCoord.lng);
+        } else if (distKm === 999 && order.zone_id && d.zone_id === order.zone_id) {
           distKm = 0;
         }
         return { ...d, distKm, score: driverLoad[d.id] * 10 + distKm };

@@ -14,6 +14,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { optimizeStops, getRouteMulti } from '../lib/routing.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -722,6 +723,162 @@ router.get('/driver/route/summary', async (req, res) => {
   } catch (err) {
     console.error('Driver route summary error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch route summary' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   9. POST /api/multi-stop/orders/:orderId/stops/optimize
+      Auto-optimize stop order using OSRM TSP solver.
+      Requires driver's current GPS position.
+      Body: { driver_lat, driver_lng }
+   ═══════════════════════════════════════════════════════════════ */
+router.post('/orders/:orderId/stops/optimize', async (req, res) => {
+  try {
+    const { driver_lat, driver_lng } = req.body;
+    if (!driver_lat || !driver_lng) {
+      return res.status(400).json({ success: false, message: 'driver_lat and driver_lng required' });
+    }
+
+    const pendingStops = await query(
+      `SELECT * FROM order_stops
+       WHERE order_id = ? AND tenant_id = ? AND status IN ('pending','arrived')
+         AND lat IS NOT NULL AND lng IS NOT NULL
+       ORDER BY sequence_number ASC`,
+      [req.params.orderId, req.tenantId]
+    );
+    if (pendingStops.length < 2) {
+      return res.json({ success: true, message: 'Not enough stops to optimize', optimized: false });
+    }
+
+    const driverPos = { lat: parseFloat(driver_lat), lng: parseFloat(driver_lng) };
+    const stops = pendingStops.map(s => ({
+      id: s.id,
+      lat: parseFloat(s.lat),
+      lng: parseFloat(s.lng),
+    }));
+
+    const result = await optimizeStops(driverPos, stops);
+
+    // Update sequence_number according to optimized order
+    for (let i = 0; i < result.optimized_order.length; i++) {
+      await execute(
+        'UPDATE order_stops SET sequence_number = ? WHERE id = ? AND order_id = ?',
+        [i + 1, result.optimized_order[i].id, req.params.orderId]
+      );
+    }
+
+    const updatedStops = await query(
+      'SELECT * FROM order_stops WHERE order_id = ? AND tenant_id = ? ORDER BY sequence_number ASC',
+      [req.params.orderId, req.tenantId]
+    );
+
+    return res.json({
+      success: true,
+      optimized: true,
+      data: {
+        stops: updatedStops,
+        total_distance_km: result.total_distance_km,
+        total_duration_min: result.total_duration_min,
+        polyline: result.polyline,
+      }
+    });
+  } catch (err) {
+    console.error('Optimize stops error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to optimize stops' });
+  }
+});
+
+
+/* ═══════════════════════════════════════════════════════════════
+   10. POST /api/multi-stop/driver/optimize-all
+       Auto-optimize ALL pending stops across all active orders.
+       Flattens all stops into one TSP, then re-sequences them.
+       Body: { driver_lat, driver_lng }
+   ═══════════════════════════════════════════════════════════════ */
+router.post('/driver/optimize-all', async (req, res) => {
+  try {
+    const { driver_lat, driver_lng } = req.body;
+    if (!driver_lat || !driver_lng) {
+      return res.status(400).json({ success: false, message: 'driver_lat and driver_lng required' });
+    }
+
+    const [driver] = await query(
+      'SELECT id FROM drivers WHERE user_id = ? AND tenant_id = ?',
+      [req.user.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    // Gather all pending stops with GPS across all active orders
+    const stops = await query(
+      `SELECT s.id, s.order_id, s.lat, s.lng, s.sequence_number, s.contact_name, s.address
+       FROM order_stops s
+       JOIN orders o ON s.order_id = o.id
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND o.status IN ('assigned','picked_up','in_transit')
+         AND s.status IN ('pending','arrived')
+         AND s.lat IS NOT NULL AND s.lng IS NOT NULL`,
+      [driver.id, req.tenantId]
+    );
+
+    // Also include single-stop orders as "virtual stops"
+    const singleOrders = await query(
+      `SELECT o.id as order_id, o.recipient_lat as lat, o.recipient_lng as lng,
+              o.recipient_name as contact_name, o.recipient_address as address
+       FROM orders o
+       WHERE o.driver_id = ? AND o.tenant_id = ?
+         AND (o.is_multi_stop = 0 OR o.is_multi_stop IS NULL)
+         AND o.status IN ('assigned','picked_up','in_transit')
+         AND o.recipient_lat IS NOT NULL AND o.recipient_lng IS NOT NULL`,
+      [driver.id, req.tenantId]
+    );
+
+    const allStops = [
+      ...stops.map(s => ({ ...s, type: 'multi', lat: parseFloat(s.lat), lng: parseFloat(s.lng) })),
+      ...singleOrders.map(s => ({ ...s, type: 'single', id: `order-${s.order_id}`, lat: parseFloat(s.lat), lng: parseFloat(s.lng) })),
+    ];
+
+    if (allStops.length < 2) {
+      return res.json({ success: true, message: 'Not enough stops to optimize', optimized: false });
+    }
+
+    const driverPos = { lat: parseFloat(driver_lat), lng: parseFloat(driver_lng) };
+    const result = await optimizeStops(driverPos, allStops);
+
+    // Re-sequence the multi-stop entries based on optimized order
+    let seq = 1;
+    for (const stop of result.optimized_order) {
+      if (stop.type === 'multi') {
+        await execute(
+          'UPDATE order_stops SET sequence_number = ? WHERE id = ?',
+          [seq, stop.id]
+        );
+      }
+      seq++;
+    }
+
+    return res.json({
+      success: true,
+      optimized: true,
+      data: {
+        optimized_route: result.optimized_order.map((s, i) => ({
+          index: i + 1,
+          id: s.id,
+          order_id: s.order_id,
+          type: s.type,
+          contact_name: s.contact_name,
+          address: s.address,
+          lat: s.lat,
+          lng: s.lng,
+        })),
+        total_distance_km: result.total_distance_km,
+        total_duration_min: result.total_duration_min,
+        polyline: result.polyline,
+      }
+    });
+  } catch (err) {
+    console.error('Optimize all stops error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to optimize route' });
   }
 });
 

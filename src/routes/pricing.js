@@ -2,6 +2,7 @@ import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { logAudit } from '../lib/audit.js';
+import { getRoadDistance } from '../lib/routing.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -103,7 +104,8 @@ router.delete('/surge/:id', async (req, res) => {
 // POST /api/pricing/calculate — estimate delivery price
 router.post('/calculate', async (req, res) => {
   try {
-    const { zone_id, order_type, weight_kg, cod_amount, client_type, distance_km, order_subtotal } = req.body;
+    const { zone_id, order_type, weight_kg, cod_amount, client_type, distance_km,
+            order_subtotal, pickup_lat, pickup_lng, delivery_lat, delivery_lng } = req.body;
     const rules = await query(
       `SELECT * FROM pricing_rules WHERE tenant_id = ? AND is_active = TRUE
        AND (zone_id = ? OR zone_id IS NULL)
@@ -118,8 +120,19 @@ router.post('/calculate', async (req, res) => {
     let fee = parseFloat(rule.base_price) || 0;
     const breakdown = { base: fee };
 
-    // Distance-based pricing
-    const dist = parseFloat(distance_km) || 0;
+    // Distance-based pricing: use provided distance_km, or compute via OSRM
+    let dist = parseFloat(distance_km) || 0;
+    let etaMin = null;
+    if (dist === 0 && pickup_lat && pickup_lng && delivery_lat && delivery_lng) {
+      try {
+        const rd = await getRoadDistance(
+          parseFloat(pickup_lat), parseFloat(pickup_lng),
+          parseFloat(delivery_lat), parseFloat(delivery_lng)
+        );
+        dist = rd.distance_km;
+        etaMin = rd.duration_min;
+      } catch { /* fallback: dist stays 0 */ }
+    }
     const pkm = parseFloat(rule.price_per_km) || 0;
     if (dist > 0 && pkm > 0) {
       const distFee = Math.round(dist * pkm * 100) / 100;
@@ -216,6 +229,7 @@ router.post('/calculate', async (req, res) => {
         free_delivery: freeDelivery,
         rule_name: rule.name,
         rule_id: rule.id,
+        eta_min: etaMin,
       }
     });
   } catch (err) {
@@ -228,23 +242,37 @@ router.post('/calculate', async (req, res) => {
 // DISTANCE CALCULATION HELPER  (before /:id)
 // ═══════════════════════════════════════════════════════════════
 
-// POST /api/pricing/distance — calculate distance between two points (Haversine)
+// POST /api/pricing/distance — calculate road distance between two points (OSRM)
 router.post('/distance', async (req, res) => {
   try {
     const { pickup_lat, pickup_lng, delivery_lat, delivery_lng } = req.body;
     if (!pickup_lat || !pickup_lng || !delivery_lat || !delivery_lng) {
       return res.status(400).json({ success: false, message: 'pickup and delivery lat/lng required' });
     }
-    const R = 6371; // Earth radius in km
+    // Haversine straight-line (always available)
+    const R = 6371;
     const dLat = (delivery_lat - pickup_lat) * Math.PI / 180;
     const dLng = (delivery_lng - pickup_lng) * Math.PI / 180;
     const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
               Math.cos(pickup_lat * Math.PI / 180) * Math.cos(delivery_lat * Math.PI / 180) *
               Math.sin(dLng/2) * Math.sin(dLng/2);
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-    const distance_km = Math.round(R * c * 100) / 100;
-    const road_distance_km = Math.round(distance_km * 1.3 * 100) / 100;
-    return res.json({ success: true, data: { straight_line_km: distance_km, estimated_road_km: road_distance_km } });
+    const straight_line_km = Math.round(R * c * 100) / 100;
+
+    // Try OSRM for real road distance & ETA
+    let road_distance_km = Math.round(straight_line_km * 1.3 * 100) / 100;
+    let eta_min = null;
+    try {
+      const rd = await getRoadDistance(
+        parseFloat(pickup_lat), parseFloat(pickup_lng),
+        parseFloat(delivery_lat), parseFloat(delivery_lng)
+      );
+      road_distance_km = rd.distance_km;
+      eta_min = rd.duration_min;
+    } catch {
+      // OSRM unavailable — keep the 1.3x haversine estimate
+    }
+    return res.json({ success: true, data: { straight_line_km, road_distance_km: road_distance_km, eta_min } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to calculate distance' });
   }
