@@ -7,6 +7,15 @@ import { sendNotificationEmail } from '../lib/email.js';
 
 const router = express.Router();
 
+// Default modules every tenant gets when none are explicitly configured
+const DEFAULT_MODULE_IDS = [
+  'dashboard', 'orders', 'dispatch', 'drivers', 'clients', 'live-map',
+  'shipment-tracking', 'bulk-import', 'returns', 'wallet', 'invoices',
+  'cod', 'reports', 'performance', 'zones', 'pricing', 'notifications',
+  'settings', 'integrations', 'barcode', 'driver-scan', 'driver-dashboard',
+  'my-deliveries'
+];
+
 // Middleware to verify super admin token
 const verifySuperAdmin = async (req, res, next) => {
   try {
@@ -437,10 +446,11 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
       if (typeof settings === 'string') {
         try { settings = JSON.parse(settings); } catch (e) { settings = {}; }
       }
-      const allowedModules = settings.allowed_modules || [];
+      // If no modules explicitly set, default to all modules enabled
+      const allowedModules = settings.allowed_modules || DEFAULT_MODULE_IDS;
       return {
         ...t,
-        allowed_modules: allowedModules.length > 0 ? allowedModules : null,
+        allowed_modules: allowedModules,
         module_count: allowedModules.length,
         user_count: (t.user_count || 0) + (t.driver_count || 0),
         settings,
@@ -491,9 +501,11 @@ router.get('/tenants/:id', verifySuperAdmin, async (req, res) => {
     if (typeof tSettings === 'string') {
       try { tSettings = JSON.parse(tSettings); } catch (e) { tSettings = {}; }
     }
+    // If no modules explicitly set, default to all modules enabled
+    const tAllowedModules = tSettings.allowed_modules || DEFAULT_MODULE_IDS;
 
     res.json({
-      tenant: { ...tenants[0], allowed_modules: tSettings.allowed_modules || null, settings: tSettings, max_users: subscription?.[0]?.max_users || 10, plan: subscription?.[0]?.plan || 'trial' },
+      tenant: { ...tenants[0], allowed_modules: tAllowedModules, settings: tSettings, max_users: subscription?.[0]?.max_users || 10, plan: subscription?.[0]?.plan || 'trial' },
       users: users || [],
       subscription: subscription?.[0] || null
     });

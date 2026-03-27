@@ -368,8 +368,8 @@ router.post('/register-tenant', async (req, res) => {
     const hashed = await bcrypt.hash(password, 12);
 
     const tenantResult = await execute(
-      `INSERT INTO tenants (name, slug, industry, status, trial_ends_at) VALUES (?, ?, ?, 'trial', DATE_ADD(NOW(), INTERVAL 14 DAY))`,
-      [tenant_name, slug, tenant_type || 'delivery']
+      `INSERT INTO tenants (name, slug, email, industry, status, trial_ends_at) VALUES (?, ?, ?, ?, 'trial', DATE_ADD(NOW(), INTERVAL 14 DAY))`,
+      [tenant_name, slug, email, tenant_type || 'delivery']
     );
     const tenantId = tenantResult.insertId;
 
@@ -406,14 +406,17 @@ router.post('/forgot-password', async (req, res) => {
     // Always respond with success to prevent email enumeration
     // Also check drivers.email so drivers whose users.email is an internal address
     // can still receive a password reset via their real email.
+    // Also check tenants.email so tenant owner can reset using the company contact email.
     const users = await query(
       `SELECT u.id, u.full_name, u.email, u.tenant_id,
               COALESCE(dr.email, u.email) AS contact_email
        FROM users u
        LEFT JOIN drivers dr ON dr.user_id = u.id
-       WHERE (u.email = ? OR dr.email = ?) AND u.is_active = 1
+       LEFT JOIN tenants t ON t.id = u.tenant_id
+       WHERE (u.email = ? OR dr.email = ? OR (t.email = ? AND u.is_owner = 1))
+             AND u.is_active = 1
        LIMIT 1`,
-      [email, email]
+      [email, email, email]
     );
 
     if (users.length) {
