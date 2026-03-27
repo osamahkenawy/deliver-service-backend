@@ -569,21 +569,32 @@ router.put('/tenants/:id', verifySuperAdmin, async (req, res) => {
 router.post('/tenants/:id/toggle-status', verifySuperAdmin, async (req, res) => {
   try {
     const { status } = req.body;
-
-    await execute('UPDATE tenants SET status = ? WHERE id = ?', [status, req.params.id]);
-
-    if (status === 'suspended') {
-      // Deactivate all users when suspending
-      await execute('UPDATE users SET is_active = 0 WHERE tenant_id = ?', [req.params.id]);
-    } else if (status === 'active') {
-      // Reactivate all users when activating
-      await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [req.params.id]);
+    const tenantId = req.params.id;
+    if (!['active', 'suspended'].includes(status)) {
+      return res.status(400).json({ success: false, error: 'Status must be active or suspended' });
     }
 
+    // Verify tenant exists
+    const [tenant] = await query('SELECT id, status FROM tenants WHERE id = ?', [tenantId]);
+    if (!tenant) return res.status(404).json({ success: false, error: 'Tenant not found' });
+
+    await execute('UPDATE tenants SET status = ? WHERE id = ?', [status, tenantId]);
+
+    if (status === 'suspended') {
+      await execute('UPDATE users SET is_active = 0 WHERE tenant_id = ?', [tenantId]);
+      // Also suspend their subscription
+      await execute("UPDATE subscriptions SET status = 'suspended' WHERE tenant_id = ? AND status IN ('active','trialing')", [tenantId]);
+    } else if (status === 'active') {
+      await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [tenantId]);
+      // Reactivate their subscription
+      await execute("UPDATE subscriptions SET status = 'active' WHERE tenant_id = ? AND status = 'suspended'", [tenantId]);
+    }
+
+    console.log(`[SuperAdmin] Tenant ${tenantId} status → ${status}`);
     res.json({ success: true, message: `Tenant ${status === 'active' ? 'activated' : 'suspended'}` });
   } catch (error) {
     console.error('Toggle tenant status error:', error);
-    res.status(500).json({ error: 'Failed to update tenant status' });
+    res.status(500).json({ success: false, error: 'Failed to update tenant status' });
   }
 });
 
