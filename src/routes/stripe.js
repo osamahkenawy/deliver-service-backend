@@ -570,10 +570,51 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
       updateParams.proration_date = proration_date;
     }
 
-    // Execute the subscription update
+    // Execute the subscription update — expand latest_invoice to verify payment
+    updateParams.expand = ['latest_invoice.payment_intent'];
     const updatedSub = await stripe.subscriptions.update(sub.stripe_subscription_id, updateParams);
 
-    // Activate new plan in our database (keep current_period_end from Stripe)
+    // ── CRITICAL: Verify the prorated invoice was actually paid ──
+    const latestInvoice = updatedSub.latest_invoice;
+    if (latestInvoice && typeof latestInvoice === 'object' && latestInvoice.amount_due > 0) {
+      const invoiceStatus = latestInvoice.status;
+      const piStatus = latestInvoice.payment_intent?.status;
+
+      if (invoiceStatus !== 'paid') {
+        // 3D Secure or additional authentication required
+        if (piStatus === 'requires_action' || piStatus === 'requires_confirmation') {
+          return res.status(402).json({
+            success: false,
+            message: 'Payment requires additional authentication. Please complete the verification.',
+            requires_action: true,
+            payment_intent_client_secret: latestInvoice.payment_intent.client_secret,
+            invoice_id: latestInvoice.id,
+          });
+        }
+
+        // Payment method failed (declined, insufficient funds, etc.)
+        // Revert the subscription back to the previous price
+        try {
+          const revertPriceId = await getOrCreateStripePrice(sub.plan, sub.billing_cycle || 'monthly', 0);
+          await stripe.subscriptions.update(sub.stripe_subscription_id, {
+            items: [{ id: currentItem.id, price: revertPriceId }],
+            proration_behavior: 'none',
+            metadata: { ...stripeSub.metadata, plan: sub.plan, billing_cycle: sub.billing_cycle || 'monthly' },
+          });
+        } catch (revertErr) {
+          console.error('[Stripe] Failed to revert subscription after payment failure:', revertErr.message);
+        }
+
+        console.error(`[Stripe] Upgrade payment failed for tenant ${tenantId}: invoice=${invoiceStatus}, pi=${piStatus}`);
+        return res.status(402).json({
+          success: false,
+          message: 'Payment failed. Your card was declined or could not be charged. Please update your payment method and try again.',
+          payment_failed: true,
+        });
+      }
+    }
+
+    // Payment confirmed — activate new plan in our database
     const planConfig = PLAN_PRICES[plan];
     const periodEndTs = updatedSub.current_period_end;
     const periodEnd = periodEndTs ? new Date(periodEndTs * 1000) : null;

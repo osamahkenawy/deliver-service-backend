@@ -34,6 +34,7 @@ import fs from 'fs';
 import bcrypt from 'bcryptjs';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware, generateToken } from '../middleware/auth.js';
+import { loadSubscription } from '../middleware/plan-gate.js';
 
 const router = express.Router();
 
@@ -297,6 +298,9 @@ router.post('/reset-password', async (req, res) => {
 
 // ── All routes below require authentication ──────────────────
 router.use(authMiddleware);
+
+// ── Load subscription/plan features (photo limits, etc.) ─────
+router.use(loadSubscription);
 
 // ── Subscription enforcement for driver app (Scenario 9) ─────
 router.use(async (req, res, next) => {
