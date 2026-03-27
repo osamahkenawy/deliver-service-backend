@@ -641,9 +641,9 @@ function _findRequiredPlan(featureName) {
 }
 
 function _suggestUpgrade(currentPlan) {
-  const order = ['trial', 'starter', 'professional', 'enterprise'];
+  const order = ['trial', 'starter', 'growth', 'enterprise'];
   const idx = order.indexOf(currentPlan);
-  return order[Math.min(idx + 1, order.length - 1)] || 'professional';
+  return order[Math.min(idx + 1, order.length - 1)] || 'growth';
 }
 
 function _humanize(str) {
