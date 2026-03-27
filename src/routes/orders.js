@@ -598,7 +598,7 @@ router.post('/', async (req, res) => {
       client_id, zone_id, order_type = 'standard', category = 'parcel',
       sender_name, sender_phone, sender_address, sender_lat, sender_lng,
       recipient_name, recipient_phone, recipient_email, recipient_address, recipient_area,
-      recipient_emirate = 'Dubai', recipient_lat, recipient_lng,
+      recipient_emirate: rawRecipientEmirate, recipient_lat, recipient_lng,
       address_type, building_name, floor_number, flat_number,
       weight_kg, dimensions, description, special_instructions, scheduled_at,
       payment_method = 'cod', cod_amount = 0, delivery_fee = 0,
@@ -621,10 +621,12 @@ router.post('/', async (req, res) => {
     const VALID_ORDER_TYPES = ['standard', 'express', 'same_day', 'scheduled', 'return'];
     const VALID_CATEGORIES  = ['parcel', 'document', 'food', 'grocery', 'medicine', 'electronics', 'fragile', 'other'];
     const VALID_PAY_METHODS = ['cod', 'prepaid', 'credit', 'wallet'];
+    const VALID_EMIRATES    = ['Dubai','Abu Dhabi','Sharjah','Ajman','Umm Al Quwain','Ras Al Khaimah','Fujairah'];
 
     const _order_type = (!order_type || !VALID_ORDER_TYPES.includes(order_type)) ? 'standard' : order_type;
     const _category   = (!category   || !VALID_CATEGORIES.includes(category))    ? 'parcel'   : category;
     const _payment_method = (!payment_method || !VALID_PAY_METHODS.includes(payment_method)) ? 'cod' : payment_method;
+    const recipient_emirate = (rawRecipientEmirate && VALID_EMIRATES.includes(rawRecipientEmirate)) ? rawRecipientEmirate : 'Dubai';
 
     // Coerce numeric fields — empty strings from forms must become numbers/null
     const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0   : parseFloat(cod_amount)   || 0;

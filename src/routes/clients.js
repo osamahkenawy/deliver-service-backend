@@ -5,6 +5,8 @@ import { authMiddleware } from '../middleware/auth.js';
 const router = express.Router();
 router.use(authMiddleware);
 
+const VALID_EMIRATES = ['Dubai','Abu Dhabi','Sharjah','Ajman','Umm Al Quwain','Ras Al Khaimah','Fujairah'];
+
 // GET /api/clients
 router.get('/', async (req, res) => {
   try {
@@ -129,8 +131,9 @@ router.post('/', async (req, res) => {
     const {
       full_name, company_name, email, phone, phone_alt, type = 'individual',
       client_category = 'other', address_line1, address_line2, area, city,
-      emirate = 'Dubai', zone_id, latitude, longitude, credit_limit, notes
+      emirate: rawEmirate, zone_id, latitude, longitude, credit_limit, notes
     } = req.body;
+    const emirate = (rawEmirate && VALID_EMIRATES.includes(rawEmirate)) ? rawEmirate : 'Dubai';
     if (!full_name || !phone) {
       return res.status(400).json({ success: false, message: 'Name and phone required' });
     }
@@ -249,7 +252,8 @@ router.put('/:id', async (req, res) => {
        WHERE id = ? AND tenant_id = ?`,
       [full_name, company_name || null, email || null, phone, phone_alt || null,
        type || 'individual', client_category || 'other', address_line1 || null,
-       address_line2 || null, area || null, city || null, emirate || 'Dubai',
+       address_line2 || null, area || null, city || null,
+       (emirate && VALID_EMIRATES.includes(emirate)) ? emirate : (existing.emirate || 'Dubai'),
        zone_id || null, latitude || null, longitude || null, credit_limit || 0,
        notes || null, is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
     );
