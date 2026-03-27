@@ -101,6 +101,20 @@ router.post('/orders/:orderId/stops', async (req, res) => {
       return res.status(400).json({ success: false, message: 'stops array is required' });
     }
 
+    // Plan gate: check multi-stop feature
+    if (req.subscription && !req.subscription.bypass) {
+      const multiAllowed = req.subscription.features?.multi_stop;
+      if (!multiAllowed) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          feature: 'multi_stop',
+          current_plan: req.subscription.plan,
+          message: 'Multi-stop orders require the Growth plan or higher.',
+        });
+      }
+    }
+
     const [order] = await query(
       'SELECT id, tenant_id FROM orders WHERE id = ? AND tenant_id = ?',
       [req.params.orderId, req.tenantId]

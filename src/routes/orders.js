@@ -567,6 +567,33 @@ router.post('/', async (req, res) => {
       }
     }
 
+    // D.2b — Check multi-stop limit per plan
+    const { packages } = req.body;
+    if (packages && Array.isArray(packages) && packages.length > 1) {
+      const maxStops = req.subscription?.features?.max_stops_per_order || 1;
+      const multiAllowed = req.subscription?.features?.multi_stop;
+      if (!req.subscription?.bypass && !multiAllowed) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          feature: 'multi_stop',
+          current_plan: req.subscription?.plan,
+          message: 'Multi-stop orders require the Growth plan or higher. Upgrade to unlock this feature.',
+        });
+      }
+      // Count unique stops (distinct recipient addresses)
+      const uniqueStops = new Set(packages.map(p => `${p.recipient_name}|${p.recipient_address}`)).size;
+      if (!req.subscription?.bypass && uniqueStops > maxStops) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          feature: 'max_stops_per_order',
+          current_plan: req.subscription?.plan,
+          message: `Your plan allows up to ${maxStops} stops per order. Upgrade for more stops.`,
+        });
+      }
+    }
+
     const {
       client_id, zone_id, order_type = 'standard', category = 'parcel',
       sender_name, sender_phone, sender_address, sender_lat, sender_lng,

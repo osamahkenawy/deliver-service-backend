@@ -10,6 +10,7 @@ import { config } from './config.js';
 import { initDatabase, execute, query } from './lib/database.js';
 import { startScheduledReports } from './lib/scheduled-reports.js';
 import { startTrialEnforcer } from './lib/trial-enforcer.js';
+import { startDataRetention } from './lib/data-retention.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -357,6 +358,8 @@ async function start() {
       startScheduledReports().catch(err => console.error('Scheduler init warning:', err.message));
       // D.4 — Start daily trial expiry enforcement cron
       startTrialEnforcer();
+      // D.5 — Start daily data retention enforcement cron
+      startDataRetention();
     });
   } catch (error) {
     console.error('Failed to start server:', error);

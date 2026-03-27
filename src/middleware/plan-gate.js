@@ -28,6 +28,8 @@ const PLAN_LEVEL = {
 const PLAN_FEATURES = {
   trial: {
     route_optimization: true,
+    multi_stop: false,
+    max_stops_per_order: 1,
     custom_sms_sender: false,
     branded_tracking: false,
     custom_stop_properties: 1,
@@ -47,6 +49,8 @@ const PLAN_FEATURES = {
   },
   starter: {
     route_optimization: true,
+    multi_stop: false,
+    max_stops_per_order: 1,
     custom_sms_sender: false,
     branded_tracking: false,
     custom_stop_properties: 1,
@@ -66,6 +70,8 @@ const PLAN_FEATURES = {
   },
   growth: {
     route_optimization: true,
+    multi_stop: true,
+    max_stops_per_order: 50,
     custom_sms_sender: true,
     branded_tracking: true,
     custom_stop_properties: 3,
@@ -85,6 +91,8 @@ const PLAN_FEATURES = {
   },
   enterprise: {
     route_optimization: true,
+    multi_stop: true,
+    max_stops_per_order: 200,
     custom_sms_sender: true,
     branded_tracking: true,
     custom_stop_properties: 10,
@@ -104,6 +112,8 @@ const PLAN_FEATURES = {
   },
   self_hosted: {
     route_optimization: true,
+    multi_stop: true,
+    max_stops_per_order: 999,
     custom_sms_sender: true,
     branded_tracking: true,
     custom_stop_properties: 999,
