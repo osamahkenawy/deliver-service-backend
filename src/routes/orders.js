@@ -887,7 +887,8 @@ router.post('/', async (req, res) => {
 const VALID_TRANSITIONS = {
   pending:    ['confirmed', 'cancelled'],
   confirmed:  ['assigned', 'picked_up', 'cancelled'],
-  assigned:   ['picked_up', 'cancelled', 'confirmed'],
+  assigned:   ['accepted', 'picked_up', 'cancelled', 'confirmed'],
+  accepted:   ['picked_up', 'cancelled', 'assigned'],
   picked_up:  ['in_transit', 'failed', 'returned'],
   in_transit: ['delivered', 'failed', 'returned'],
   delivered:  [],
@@ -900,7 +901,7 @@ const VALID_TRANSITIONS = {
 router.patch('/:id/status', async (req, res) => {
   try {
     const { status, note, lat, lng } = req.body;
-    const validStatuses = ['pending','confirmed','assigned','picked_up','in_transit','delivered','failed','returned','cancelled'];
+    const validStatuses = ['pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled'];
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
@@ -931,6 +932,7 @@ router.patch('/:id/status', async (req, res) => {
     }
 
     const timestamps = {};
+    if (status === 'accepted')   timestamps.accepted_at   = new Date();
     if (status === 'picked_up')  timestamps.picked_up_at  = new Date();
     if (status === 'in_transit') timestamps.in_transit_at = new Date();
     if (status === 'delivered')  timestamps.delivered_at  = new Date();
@@ -1247,8 +1249,8 @@ router.patch('/:id/assign-driver', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
 
     await execute(
-      'UPDATE orders SET driver_id = ?, status = IF(status = \'pending\', \'confirmed\', status) WHERE id = ? AND tenant_id = ?',
-      [driver_id, req.params.id, req.tenantId]
+      "UPDATE orders SET driver_id = ?, pickup_driver_id = COALESCE(pickup_driver_id, ?), status = CASE WHEN status IN ('pending','confirmed') THEN 'assigned' ELSE status END WHERE id = ? AND tenant_id = ?",
+      [driver_id, driver_id, req.params.id, req.tenantId]
     );
 
     // Mark driver as busy (now has an active order)

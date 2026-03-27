@@ -126,6 +126,16 @@ const PLAN_FEATURES = {
 // Backward compatibility: 'professional' is the old slug for 'growth'
 PLAN_FEATURES.professional = PLAN_FEATURES.growth;
 
+/* ── Plan-specific limits (used when DB plans table has no row) ── */
+const PLAN_LIMITS = {
+  trial:        { max_orders_per_month: 25,    max_users: 3,   max_drivers: 3   },
+  starter:      { max_orders_per_month: 1000,  max_users: 5,   max_drivers: 10  },
+  growth:       { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
+  professional: { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
+  enterprise:   { max_orders_per_month: 12000, max_users: 100, max_drivers: 999 },
+  self_hosted:  { max_orders_per_month: 999999, max_users: 999999, max_drivers: 999999 },
+};
+
 /* Human-readable plan names */
 const PLAN_DISPLAY = {
   trial: 'Trial',
@@ -227,13 +237,12 @@ export async function loadSubscription(req, _res, next) {
       isTrialExpired = trialDaysRemaining < 0;
     }
 
-    // Resolve limits — prefer plan table values, fallback to subscription values
-    // BUG 9 FIX: Fallback defaults should be generous (999999) rather than
-    // restrictive (10/5), since a missing plan row likely means the plan table
-    // is misconfigured — restrictive defaults would silently lock out users.
-    const maxDrivers = row.plan_max_drivers ?? row.sub_max_users ?? 999999;
-    const maxUsers = row.sub_max_users ?? row.plan_max_users ?? 999999;
-    const maxOrdersPerMonth = row.plan_max_orders ?? 999999;
+    // Resolve limits — prefer DB plan table → PLAN_LIMITS fallback
+    // (subscription.max_users may have stale 999999 from old defaults, so plan table wins)
+    const planDefaults = PLAN_LIMITS[planSlug] || PLAN_LIMITS.starter;
+    const maxDrivers = row.plan_max_drivers ?? planDefaults.max_drivers;
+    const maxUsers = row.plan_max_users ?? planDefaults.max_users;
+    const maxOrdersPerMonth = row.plan_max_orders ?? planDefaults.max_orders_per_month;
 
     req.subscription = {
       subscription_id: row.subscription_id,
@@ -272,13 +281,17 @@ export async function loadSubscription(req, _res, next) {
 }
 
 function _defaultSubscription(plan = 'trial') {
+  const defaults = PLAN_LIMITS[plan] || PLAN_LIMITS.trial;
   return {
     plan,
     plan_level: PLAN_LEVEL[plan] ?? 0,
     status: 'none',
     features: PLAN_FEATURES[plan] || PLAN_FEATURES.trial,
-    // BUG 9 FIX: generous fallback limits so a missing plan row doesn't silently block users
-    limits: { max_drivers: 999999, max_users: 999999, max_orders_per_month: 999999 },
+    limits: {
+      max_drivers: defaults.max_drivers,
+      max_users: defaults.max_users,
+      max_orders_per_month: defaults.max_orders_per_month,
+    },
     display_name: PLAN_DISPLAY[plan] || plan,
     is_trial: true,
     trial_end: null,
@@ -627,4 +640,4 @@ function _humanize(str) {
   return str.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
 
-export { PLAN_LEVEL, PLAN_FEATURES, PLAN_DISPLAY };
+export { PLAN_LEVEL, PLAN_FEATURES, PLAN_DISPLAY, PLAN_LIMITS };

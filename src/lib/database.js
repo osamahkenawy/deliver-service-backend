@@ -502,8 +502,8 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE drivers ADD COLUMN photo_url VARCHAR(500) DEFAULT NULL AFTER avatar_url`); } catch (e) {}
 
   // Add pickup columns to orders table
-  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}
-  try { await execute(`ALTER TABLE orders MODIFY COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','en_route_to_pickup','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders MODIFY COLUMN pickup_status ENUM('none','pending_pickup','pickup_scheduled','en_route_to_pickup','driver_arrived','picked_up','pickup_failed') DEFAULT 'none'`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN pickup_scheduled_at DATETIME DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN pickup_scheduled_end DATETIME DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN pickup_driver_id INT DEFAULT NULL`); } catch (e) {}

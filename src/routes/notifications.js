@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/plan-gate.js';
 import { sendSMS, interpolate } from '../lib/sms.js';
 import { sendEmail, sendNotificationEmail } from '../lib/email.js';
 import { getVapidPublicKey, saveSubscription, removeSubscription, sendPushToUser, sendPushToTenant } from '../lib/push.js';

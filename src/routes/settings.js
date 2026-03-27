@@ -1,6 +1,7 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/plan-gate.js';
 import { sendNotificationEmail } from '../lib/email.js';
 import { config } from '../config.js';
 
@@ -36,6 +37,23 @@ router.get('/', async (req, res) => {
 router.put('/', async (req, res) => {
   try {
     const { settings = {}, tenant = {} } = req.body;
+
+    // ── Plan gate: block custom SMS sender settings for plans below Growth ──
+    const smsSenderKeys = ['sms_sender_id', 'twilio_sid', 'twilio_token', 'twilio_phone'];
+    const hasSmsSettings = smsSenderKeys.some(k => settings[k] !== undefined && settings[k] !== '');
+    if (hasSmsSettings && req.subscription && !req.subscription.bypass) {
+      const allowed = req.subscription.features?.custom_sms_sender;
+      if (!allowed) {
+        return res.status(403).json({
+          success: false,
+          upgrade_required: true,
+          feature: 'custom_sms_sender',
+          current_plan: req.subscription.plan,
+          required_plan: 'growth',
+          message: 'Custom SMS sender requires the Growth plan or higher.',
+        });
+      }
+    }
 
     // Update tenant fields
     const allowedTenantFields = ['name', 'logo_url', 'logo_url_white', 'phone', 'email', 'address', 'building_name', 'floor', 'office_number', 'area', 'company_lat', 'company_lng', 'city', 'emirate', 'country', 'timezone'];

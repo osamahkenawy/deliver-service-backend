@@ -1,6 +1,7 @@
 import express from 'express';
 import { query } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { PLAN_FEATURES } from '../middleware/plan-gate.js';
 import { refreshSchedule, stopSchedule, generateReportData, buildReportHTML, executeSchedule } from '../lib/scheduled-reports.js';
 import { sendEmail, getTenantBranding } from '../lib/email.js';
 import { getFinancialConfig } from '../lib/financial.js';
@@ -13,9 +14,16 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // Shared date filter builder
 function buildDateFilter(req) {
   const { period = '30', date_from, date_to } = req.query;
-  const days = Math.min(Math.max(parseInt(period) || 30, 1), 365);
+  // Enforce data retention limit based on plan
+  const planSlug = req.subscription?.plan || 'trial';
+  const maxRetentionDays = req.subscription?.features?.data_retention_days
+    || PLAN_FEATURES[planSlug]?.data_retention_days || 30;
+  const days = Math.min(Math.max(parseInt(period) || 30, 1), maxRetentionDays);
   if (date_from && date_to && DATE_RE.test(date_from) && DATE_RE.test(date_to)) {
-    return { dateFilter: 'DATE(created_at) BETWEEN ? AND ?', dateFilterJoin: 'DATE(o.created_at) BETWEEN ? AND ?', dateParams: [date_from, date_to] };
+    // Clamp date_from to not exceed retention limit
+    const earliest = new Date(Date.now() - maxRetentionDays * 86400000).toISOString().slice(0, 10);
+    const clampedFrom = date_from < earliest ? earliest : date_from;
+    return { dateFilter: 'DATE(created_at) BETWEEN ? AND ?', dateFilterJoin: 'DATE(o.created_at) BETWEEN ? AND ?', dateParams: [clampedFrom, date_to] };
   }
   return { dateFilter: 'created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)', dateFilterJoin: 'o.created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)', dateParams: [days] };
 }
@@ -27,8 +35,11 @@ router.get('/', authMiddleware, async (req, res) => {
     const tenantId = req.tenantId;
 
     // ── Validate & build date filter safely ──────────────────────────────────
-    // days: clamp to 1-365 so no raw interpolation is possible
-    const days = Math.min(Math.max(parseInt(period) || 30, 1), 365);
+    // Enforce data retention limit based on plan
+    const planSlug = req.subscription?.plan || 'trial';
+    const maxRetentionDays = req.subscription?.features?.data_retention_days
+      || PLAN_FEATURES[planSlug]?.data_retention_days || 30;
+    const days = Math.min(Math.max(parseInt(period) || 30, 1), maxRetentionDays);
 
     let dateFilter;        // SQL fragment for orders.created_at
     let dateFilterJoin;    // SQL fragment for o.created_at (JOIN queries)

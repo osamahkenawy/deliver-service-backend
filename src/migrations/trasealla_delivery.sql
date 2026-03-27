@@ -229,7 +229,7 @@ CREATE TABLE IF NOT EXISTS orders (
   total_amount DECIMAL(10,2) DEFAULT 0.00,
 
   -- Status
-  status ENUM('pending','confirmed','assigned','picked_up','in_transit','delivered','failed','returned','cancelled') DEFAULT 'pending',
+  status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled') DEFAULT 'pending',
   cancellation_reason TEXT,
   failure_reason TEXT,
 
@@ -267,7 +267,7 @@ CREATE TABLE IF NOT EXISTS order_items (
 CREATE TABLE IF NOT EXISTS order_status_logs (
   id INT AUTO_INCREMENT PRIMARY KEY,
   order_id INT NOT NULL,
-  status ENUM('pending','confirmed','assigned','picked_up','in_transit','delivered','failed','returned','cancelled') NOT NULL,
+  status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled') NOT NULL,
   changed_by INT COMMENT 'user_id who made the change',
   note TEXT,
   lat DECIMAL(10,7),

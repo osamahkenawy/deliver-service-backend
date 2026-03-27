@@ -192,10 +192,10 @@ router.post('/start-trial', async (req, res) => {
     );
 
     // ── 3. Create Trial Subscription ──
-    // Trial subscription: 5 users/drivers max during trial period
+    // Trial subscription: 3 users max during trial period (matches PLAN_LIMITS.trial)
     await execute(
       `INSERT INTO subscriptions (tenant_id, plan, status, max_users, trial_start, trial_end, trial_days, features, started_at)
-       VALUES (?, 'trial', 'trialing', 5, ?, ?, ?, ?, NOW())`,
+       VALUES (?, 'trial', 'trialing', 3, ?, ?, ?, ?, NOW())`,
       [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({})]
     );
 
@@ -489,8 +489,8 @@ router.post('/signup', async (req, res) => {
     // ── 3. Create Trial Subscription ──
     await execute(
       `INSERT INTO subscriptions (tenant_id, plan, status, max_users, trial_start, trial_end, trial_days, features, started_at)
-       VALUES (?, 'trial', 'trialing', 5, ?, ?, ?, ?, NOW())`,
-      [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({ all: true })]
+       VALUES (?, 'trial', 'trialing', 3, ?, ?, ?, ?, NOW())`,
+      [tenantId, fmt(now), fmt(trialEnd), TRIAL_DAYS, JSON.stringify({})]
     );
 
     // ── 4. Seed default roles for the new tenant ──

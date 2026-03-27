@@ -340,7 +340,7 @@ router.get('/profile', async (req, res) => {
          SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
          SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
-         SUM(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 ELSE 0 END) as active,
+         SUM(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 ELSE 0 END) as active,
          COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END), 0) as total_earned,
          COALESCE(SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN delivery_fee ELSE 0 END), 0) as earned_today
        FROM orders WHERE driver_id = ? AND tenant_id = ?`,
@@ -559,14 +559,14 @@ router.get('/dashboard', async (req, res) => {
     // Today's stats
     const [today] = await query(
       `SELECT
-         COUNT(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 END) as active_orders,
+         COUNT(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 END) as active_orders,
          COUNT(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN 1 END) as delivered_today,
          COUNT(CASE WHEN status = 'failed' AND DATE(failed_at) = CURDATE() THEN 1 END) as failed_today,
          COUNT(CASE WHEN status = 'returned' AND DATE(returned_at) = CURDATE() THEN 1 END) as returned_today,
          COUNT(CASE WHEN DATE(created_at) = CURDATE() AND status NOT IN ('cancelled') THEN 1 END) as assigned_today,
          COALESCE(SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN delivery_fee ELSE 0 END), 0) as earned_today,
          COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN cod_amount ELSE 0 END), 0) as cod_collected_today,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as cod_pending
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','accepted','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as cod_pending
        FROM orders WHERE driver_id = ? AND tenant_id = ?`,
       [driver.id, req.tenantId]
     );
@@ -575,7 +575,7 @@ router.get('/dashboard', async (req, res) => {
     const [pickups] = await query(
       `SELECT COUNT(*) as pending_pickups
        FROM orders WHERE tenant_id = ? AND pickup_driver_id = ?
-         AND pickup_status IN ('pending_pickup','pickup_scheduled')
+         AND pickup_status IN ('pending_pickup','pickup_scheduled','en_route_to_pickup')
          AND status NOT IN ('cancelled','delivered','returned')`,
       [req.tenantId, driver.id]
     );
@@ -643,14 +643,14 @@ router.post('/orders/:id/accept', async (req, res) => {
     }
 
     await execute(
-      `UPDATE orders SET accepted_at = NOW() WHERE id = ?`,
+      `UPDATE orders SET status = 'accepted', accepted_at = NOW() WHERE id = ?`,
       [order.id]
     );
     // Log status
     await execute(
-      `INSERT INTO order_status_logs (order_id, tenant_id, status, changed_by, notes)
-       VALUES (?, ?, 'assigned', ?, 'Driver accepted order')`,
-      [order.id, req.tenantId, req.user.id]
+      `INSERT INTO order_status_logs (order_id, status, changed_by, note)
+       VALUES (?, 'accepted', ?, 'Driver accepted order')`,
+      [order.id, req.user.id]
     );
 
     return res.json({ success: true, message: 'Order accepted', order_id: order.id });
@@ -677,20 +677,20 @@ router.post('/orders/:id/reject', async (req, res) => {
       [req.params.id, driver.id, req.tenantId]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found or not assigned to you' });
-    if (order.status !== 'assigned') {
+    if (!['assigned', 'accepted'].includes(order.status)) {
       return res.status(400).json({ success: false, message: `Cannot reject order in '${order.status}' status` });
     }
 
     // Un-assign driver, set back to pending
     await execute(
-      `UPDATE orders SET driver_id = NULL, status = 'pending', dispatch_status = 'pending' WHERE id = ?`,
+      `UPDATE orders SET driver_id = NULL, status = 'pending' WHERE id = ?`,
       [order.id]
     );
     // Log rejection
     await execute(
-      `INSERT INTO order_status_logs (order_id, tenant_id, status, changed_by, notes)
-       VALUES (?, ?, 'pending', ?, ?)`,
-      [order.id, req.tenantId, req.user.id, `Driver rejected: ${reason}`]
+      `INSERT INTO order_status_logs (order_id, status, changed_by, note)
+       VALUES (?, 'pending', ?, ?)`,
+      [order.id, req.user.id, `Driver rejected: ${reason}`]
     );
 
     return res.json({ success: true, message: 'Order rejected and returned to dispatch pool', order_id: order.id });
@@ -717,7 +717,7 @@ router.get('/orders', async (req, res) => {
 
     if (status) {
       if (status === 'active') {
-        where += " AND o.status IN ('assigned','picked_up','in_transit')";
+        where += " AND o.status IN ('assigned','accepted','picked_up','in_transit')";
       } else if (status === 'completed') {
         where += " AND o.status IN ('delivered','returned')";
       } else {
@@ -751,8 +751,9 @@ router.get('/orders', async (req, res) => {
          CASE o.status
            WHEN 'in_transit' THEN 1
            WHEN 'picked_up' THEN 2
-           WHEN 'assigned' THEN 3
-           ELSE 4
+           WHEN 'accepted' THEN 3
+           WHEN 'assigned' THEN 4
+           ELSE 5
          END,
          o.created_at DESC
        LIMIT ? OFFSET ?`,
@@ -845,7 +846,7 @@ router.get('/route', async (req, res) => {
        FROM orders o
        LEFT JOIN tenants t ON t.id = o.tenant_id
        WHERE o.tenant_id = ? AND o.pickup_driver_id = ?
-         AND o.pickup_status IN ('pending_pickup','pickup_scheduled')
+         AND o.pickup_status IN ('pending_pickup','pickup_scheduled','en_route_to_pickup')
          AND o.status NOT IN ('cancelled','delivered','returned')
        ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
       [req.tenantId, driver.id]
@@ -889,10 +890,10 @@ router.get('/route', async (req, res) => {
     // Summary
     const [summary] = await query(
       `SELECT
-         COUNT(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 END) as total_active_orders,
+         COUNT(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 END) as total_active_orders,
          SUM(CASE WHEN status IN ('picked_up','in_transit') THEN total_stops - completed_stops ELSE 0 END) as remaining_stops,
          SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN 1 ELSE 0 END) as completed_today,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as pending_cod
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','accepted','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as pending_cod
        FROM orders WHERE driver_id = ? AND tenant_id = ?`,
       [driver.id, req.tenantId]
     );
@@ -942,7 +943,7 @@ router.get('/pickups', async (req, res) => {
        LEFT JOIN zones z ON o.zone_id = z.id
        WHERE o.tenant_id = ?
          AND o.pickup_driver_id = ?
-         AND o.pickup_status IN ('pending_pickup', 'pickup_scheduled')
+         AND o.pickup_status IN ('pending_pickup', 'pickup_scheduled', 'en_route_to_pickup', 'driver_arrived')
          AND o.status NOT IN ('cancelled', 'delivered', 'returned')
        ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
       [req.tenantId, driver.id]
@@ -972,7 +973,7 @@ router.post('/pickups/:orderId/en-route', async (req, res) => {
     if (!order) return res.status(404).json({ success: false, message: 'Order not found or not assigned to you' });
 
     await execute(
-      "UPDATE orders SET pickup_status = 'pickup_scheduled' WHERE id = ? AND tenant_id = ?",
+      "UPDATE orders SET pickup_status = 'en_route_to_pickup' WHERE id = ? AND tenant_id = ?",
       [order.id, req.tenantId]
     );
 
@@ -1056,8 +1057,8 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
       `UPDATE orders SET
          pickup_status = 'picked_up', pickup_confirmed_at = ?,
          pickup_notes = COALESCE(?, pickup_notes),
-         status = CASE WHEN status IN ('pending','confirmed','assigned') THEN 'picked_up' ELSE status END,
-         picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned') THEN ? ELSE picked_up_at END
+         status = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN 'picked_up' ELSE status END,
+         picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN ? ELSE picked_up_at END
        WHERE id = ? AND tenant_id = ?`,
       [now, notes || null, now, order.id, req.tenantId]
     );
@@ -1160,8 +1161,8 @@ router.post('/orders/:orderId/start-delivery', async (req, res) => {
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!['assigned', 'picked_up'].includes(order.status)) {
-      return res.status(400).json({ success: false, message: `Cannot start delivery from status '${order.status}'` });
+    if (!['picked_up'].includes(order.status)) {
+      return res.status(400).json({ success: false, message: `Cannot start delivery from status '${order.status}'. Pickup must be completed first.` });
     }
 
     await execute(
@@ -1844,7 +1845,7 @@ router.get('/cod/pending', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND o.payment_method = 'cod'
-         AND o.status IN ('in_transit','picked_up','assigned','delivered')
+         AND o.status IN ('in_transit','picked_up','assigned','accepted','delivered')
          AND (o.cod_collected = 0 OR o.cod_collected IS NULL OR o.cod_collected < 2)
        ORDER BY o.created_at DESC`,
       [driver.id, req.tenantId]
@@ -1914,7 +1915,7 @@ router.get('/cod/summary', async (req, res) => {
       `SELECT
          COUNT(*) as total_cod_orders,
          COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as collected,
-         COALESCE(SUM(CASE WHEN status IN ('in_transit','picked_up','assigned') THEN cod_amount ELSE 0 END), 0) as pending,
+         COALESCE(SUM(CASE WHEN status IN ('in_transit','picked_up','assigned','accepted') THEN cod_amount ELSE 0 END), 0) as pending,
          COALESCE(SUM(CASE WHEN cod_collected >= 2 THEN cod_amount ELSE 0 END), 0) as settled,
          COALESCE(SUM(cod_amount), 0) as total_cod_amount
        FROM orders
@@ -1967,8 +1968,8 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!['picked_up', 'in_transit', 'assigned'].includes(order.status)) {
-      return res.status(400).json({ success: false, message: `Cannot deliver from status '${order.status}'` });
+    if (!['picked_up', 'in_transit'].includes(order.status)) {
+      return res.status(400).json({ success: false, message: `Cannot deliver from status '${order.status}'. Pickup must be completed first.` });
     }
 
     // If COD, mark as collected
@@ -2120,7 +2121,7 @@ router.get('/progress', async (req, res) => {
          SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
          SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
-         SUM(CASE WHEN status IN ('assigned','picked_up','in_transit') THEN 1 ELSE 0 END) as remaining,
+         SUM(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 ELSE 0 END) as remaining,
          SUM(total_stops) as total_stops_all,
          SUM(completed_stops) as completed_stops_all,
          COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END), 0) as earned,
@@ -2515,7 +2516,7 @@ router.post('/go-offline', async (req, res) => {
 
     // Check for active orders
     const [active] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up')",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up')",
       [driver.id]
     );
     if (active.cnt > 0) {
