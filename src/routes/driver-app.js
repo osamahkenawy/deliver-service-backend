@@ -2034,6 +2034,9 @@ router.post('/orders/:orderId/fail', async (req, res) => {
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    if (!['assigned', 'accepted', 'picked_up', 'in_transit'].includes(order.status)) {
+      return res.status(400).json({ success: false, message: `Cannot fail order in '${order.status}' status` });
+    }
 
     await execute(
       "UPDATE orders SET status = 'failed', failed_at = NOW(), failure_reason = ? WHERE id = ? AND tenant_id = ?",
@@ -2078,6 +2081,9 @@ router.post('/orders/:orderId/return', async (req, res) => {
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    if (!['picked_up', 'in_transit'].includes(order.status)) {
+      return res.status(400).json({ success: false, message: `Cannot return order in '${order.status}' status. Pickup must be completed first.` });
+    }
 
     await execute(
       "UPDATE orders SET status = 'returned', returned_at = NOW(), failure_reason = ? WHERE id = ? AND tenant_id = ?",
