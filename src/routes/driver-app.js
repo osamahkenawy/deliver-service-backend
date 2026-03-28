@@ -578,10 +578,10 @@ router.get('/dashboard', async (req, res) => {
     // Pending pickup count
     const [pickups] = await query(
       `SELECT COUNT(*) as pending_pickups
-       FROM orders WHERE tenant_id = ? AND pickup_driver_id = ?
-         AND pickup_status IN ('pending_pickup','pickup_scheduled','en_route_to_pickup')
+       FROM orders WHERE tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)
+         AND pickup_status IN ('none','pending_pickup','pickup_scheduled','en_route_to_pickup')
          AND status NOT IN ('cancelled','delivered','returned')`,
-      [req.tenantId, driver.id]
+      [req.tenantId, driver.id, driver.id]
     );
 
     // Next pending stop (for "Navigate to next" button)
@@ -849,11 +849,11 @@ router.get('/route', async (req, res) => {
               'pickup' as stop_type
        FROM orders o
        LEFT JOIN tenants t ON t.id = o.tenant_id
-       WHERE o.tenant_id = ? AND o.pickup_driver_id = ?
-         AND o.pickup_status IN ('pending_pickup','pickup_scheduled','en_route_to_pickup')
+       WHERE o.tenant_id = ? AND (o.pickup_driver_id = ? OR o.driver_id = ?)
+         AND o.pickup_status IN ('none','pending_pickup','pickup_scheduled','en_route_to_pickup')
          AND o.status NOT IN ('cancelled','delivered','returned')
        ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
-      [req.tenantId, driver.id]
+      [req.tenantId, driver.id, driver.id]
     );
 
     // Delivery stops (from order_stops for multi-stop, or from order itself for single-stop)
@@ -946,11 +946,11 @@ router.get('/pickups', async (req, res) => {
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
        WHERE o.tenant_id = ?
-         AND o.pickup_driver_id = ?
-         AND o.pickup_status IN ('pending_pickup', 'pickup_scheduled', 'en_route_to_pickup', 'driver_arrived')
+         AND (o.pickup_driver_id = ? OR o.driver_id = ?)
+         AND o.pickup_status IN ('none', 'pending_pickup', 'pickup_scheduled', 'en_route_to_pickup', 'driver_arrived')
          AND o.status NOT IN ('cancelled', 'delivered', 'returned')
        ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
-      [req.tenantId, driver.id]
+      [req.tenantId, driver.id, driver.id]
     );
 
     return res.json({ success: true, data: rows });
@@ -971,8 +971,8 @@ router.post('/pickups/:orderId/en-route', async (req, res) => {
 
     const { lat, lng } = req.body;
     const [order] = await query(
-      'SELECT id, pickup_status, status FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
-      [req.params.orderId, req.tenantId, driver.id]
+      'SELECT id, pickup_status, status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
+      [req.params.orderId, req.tenantId, driver.id, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found or not assigned to you' });
 
@@ -1005,8 +1005,8 @@ router.post('/pickups/:orderId/arrived', async (req, res) => {
 
     const { lat, lng } = req.body;
     const [order] = await query(
-      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
-      [req.params.orderId, req.tenantId, driver.id]
+      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
+      [req.params.orderId, req.tenantId, driver.id, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
@@ -1046,8 +1046,8 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
 
     const { barcode_scanned, notes, lat, lng, scanned_packages } = req.body;
     const [order] = await query(
-      'SELECT id, pickup_status, status, tracking_token FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
-      [req.params.orderId, req.tenantId, driver.id]
+      'SELECT id, pickup_status, status, tracking_token FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
+      [req.params.orderId, req.tenantId, driver.id, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
     if (order.pickup_status === 'picked_up') {
@@ -1115,8 +1115,8 @@ router.post('/pickups/:orderId/fail', async (req, res) => {
     if (!reason) return res.status(400).json({ success: false, message: 'reason is required' });
 
     const [order] = await query(
-      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND pickup_driver_id = ?',
-      [req.params.orderId, req.tenantId, driver.id]
+      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
+      [req.params.orderId, req.tenantId, driver.id, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 

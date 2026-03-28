@@ -137,10 +137,12 @@ router.get('/dashboard', verifySuperAdmin, async (req, res) => {
     const tenantStats = await query(`
       SELECT 
         COUNT(*) as total_tenants,
-        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active_tenants,
-        SUM(CASE WHEN status = 'trial' THEN 1 ELSE 0 END) as trial_tenants,
-        SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspended_tenants
-      FROM tenants
+        SUM(CASE WHEN t.status = 'active' THEN 1 ELSE 0 END) as active_tenants,
+        SUM(CASE WHEN t.status = 'trial' OR EXISTS (
+          SELECT 1 FROM subscriptions s2 WHERE s2.tenant_id = t.id AND s2.status = 'trialing' AND s2.trial_end > NOW()
+        ) THEN 1 ELSE 0 END) as trial_tenants,
+        SUM(CASE WHEN t.status = 'suspended' THEN 1 ELSE 0 END) as suspended_tenants
+      FROM tenants t
     `);
     const userStats = await query(`SELECT COUNT(*) as total_users FROM users WHERE is_active = 1`);
     const orderStats = await query(`
@@ -153,11 +155,11 @@ router.get('/dashboard', verifySuperAdmin, async (req, res) => {
     try {
       const mrrResult = await query(`
         SELECT COALESCE(SUM(
-          CASE WHEN p.billing_cycle = 'yearly' THEN p.price / 12
-               ELSE COALESCE(p.price, 0) END
+          CASE WHEN s.billing_cycle = 'yearly' THEN p.price_aed / 12
+               ELSE COALESCE(p.price_aed, 0) END
         ), 0) as mrr
         FROM subscriptions s
-        LEFT JOIN plans p ON s.plan = p.id OR s.plan = p.slug
+        LEFT JOIN plans p ON s.plan = p.slug
         WHERE s.status = 'active'
       `);
       mrr = mrrResult[0]?.mrr || 0;
@@ -359,12 +361,12 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
     try {
       const mrrResult = await query(`
         SELECT COALESCE(SUM(
-          CASE WHEN p.billing_cycle = 'yearly' THEN p.price / 12
-               ELSE COALESCE(p.price, 0)
+          CASE WHEN s.billing_cycle = 'yearly' THEN p.price_aed / 12
+               ELSE COALESCE(p.price_aed, 0)
           END
         ), 0) as mrr
         FROM subscriptions s
-        LEFT JOIN plans p ON s.plan = p.id OR s.plan = p.slug
+        LEFT JOIN plans p ON s.plan = p.slug
         WHERE s.status = 'active'
       `);
       mrr = mrrResult[0]?.mrr || 0;
@@ -374,10 +376,10 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
     let trialConversion = 0;
     try {
       const totalTrialEver = await query(`
-        SELECT COUNT(*) as c FROM tenants WHERE status IN ('active', 'trial') OR trial_end IS NOT NULL
+        SELECT COUNT(*) as c FROM tenants WHERE status IN ('active', 'trial') OR trial_ends_at IS NOT NULL
       `);
       const converted = await query(`
-        SELECT COUNT(*) as c FROM tenants WHERE status = 'active' AND trial_end IS NOT NULL
+        SELECT COUNT(*) as c FROM tenants WHERE status = 'active' AND trial_ends_at IS NOT NULL
       `);
       const totalTrial = totalTrialEver[0]?.c || 0;
       trialConversion = totalTrial > 0 ? ((converted[0]?.c || 0) / totalTrial * 100) : 0;
@@ -416,7 +418,8 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
 
     let sql = `
       SELECT t.*, 
-        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id) as user_count,
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id AND role != 'driver') as user_count,
+        (SELECT COUNT(*) FROM users WHERE tenant_id = t.id AND role != 'driver' AND is_active = 1) as active_users,
         (SELECT COUNT(*) FROM drivers WHERE tenant_id = t.id) as driver_count,
         (SELECT max_users FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as max_users,
         (SELECT plan FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as plan
@@ -666,7 +669,7 @@ router.post('/tenants/:id/stop-trial', verifySuperAdmin, async (req, res) => {
     const tenantId = req.params.id;
 
     const [sub] = await query(
-      "SELECT id, status FROM subscriptions WHERE tenant_id = ? AND status = 'trialing' ORDER BY id DESC LIMIT 1",
+      "SELECT id, status FROM subscriptions WHERE tenant_id = ? AND (status = 'trialing' OR (status = 'active' AND trial_end IS NOT NULL AND trial_end > NOW())) ORDER BY id DESC LIMIT 1",
       [tenantId]
     );
 
@@ -698,7 +701,7 @@ router.post('/tenants/:id/activate-plan', verifySuperAdmin, async (req, res) => 
     const tenantId = req.params.id;
     const { plan } = req.body;
 
-    const validPlans = ['starter', 'professional', 'enterprise', 'self_hosted'];
+    const validPlans = ['starter', 'growth', 'professional', 'enterprise', 'self_hosted'];
     if (!plan || !validPlans.includes(plan)) {
       return res.status(400).json({ success: false, message: `Plan must be one of: ${validPlans.join(', ')}` });
     }
@@ -713,8 +716,12 @@ router.post('/tenants/:id/activate-plan', verifySuperAdmin, async (req, res) => 
     periodEnd.setFullYear(periodEnd.getFullYear() + 1); // 1 year default
 
     // Resolve max_users for the plan (all plans have unlimited users/drivers)
-    const planMaxUsers = { starter: 999999, professional: 999999, enterprise: 999999, self_hosted: 999999 };
-    const maxUsers = planMaxUsers[plan] || 999999;
+    // Look up max_users from the plans table; fall back to unlimited
+    let maxUsers = 999999;
+    try {
+      const [planRow] = await query('SELECT max_users FROM plans WHERE slug = ? LIMIT 1', [plan]);
+      if (planRow && planRow.max_users) maxUsers = planRow.max_users;
+    } catch (_) {}
 
     if (existingSub) {
       // BUG 10 FIX: Set current_period_start and billing_cycle so the subscription
@@ -1172,15 +1179,29 @@ router.delete('/tenants/:id', verifySuperAdmin, async (req, res) => {
       }
     }
 
-    // Cascade-delete all tenant data
+    // Cascade-delete all tenant data (child tables first)
+    try { await execute('DELETE FROM ticket_replies WHERE ticket_id IN (SELECT id FROM support_tickets WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM support_tickets WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM invoices WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM recurring_invoices WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM packages WHERE order_id IN (SELECT id FROM orders WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM order_status_logs WHERE tenant_id = ?', [tenantId]); } catch(e) {}
     await execute('DELETE FROM orders WHERE tenant_id = ?', [tenantId]);
     await execute('DELETE FROM drivers WHERE tenant_id = ?', [tenantId]);
     await execute('DELETE FROM clients WHERE tenant_id = ?', [tenantId]);
     await execute('DELETE FROM zones WHERE tenant_id = ?', [tenantId]);
-    try { await execute('DELETE FROM pricing_rules WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
-    try { await execute('DELETE FROM roles WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
-    try { await execute('DELETE FROM notifications WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
-    try { await execute('DELETE FROM audit_logs WHERE tenant_id = ?', [tenantId]); } catch(e) { /* table may not exist */ }
+    try { await execute('DELETE FROM pricing_rules WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM roles WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM notifications WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM audit_logs WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM tenant_branding WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM pregenerated_tokens WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM api_keys WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM platform_invoices WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM wallet_transactions WHERE wallet_id IN (SELECT id FROM wallets WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM wallets WHERE tenant_id = ?', [tenantId]); } catch(e) {}
+    try { await execute('DELETE FROM payment_links WHERE tenant_id = ?', [tenantId]); } catch(e) {}
     await execute('DELETE FROM users WHERE tenant_id = ?', [tenantId]);
     await execute('DELETE FROM subscriptions WHERE tenant_id = ?', [tenantId]);
     await execute('DELETE FROM tenants WHERE id = ?', [tenantId]);

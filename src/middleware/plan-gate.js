@@ -238,7 +238,7 @@ export async function loadSubscription(req, _res, next) {
     // Calculate trial days remaining — prefer subscription.trial_end, fallback to tenant.trial_ends_at
     let trialDaysRemaining = null;
     let isTrialExpired = false;
-    const isTrialSub = row.subscription_status === 'trialing' || row.tenant_status === 'trial';
+    const isTrialSub = row.subscription_status === 'trialing' || row.subscription_status === 'trial_expired' || row.tenant_status === 'trial' || row.tenant_status === 'trial_expired';
     const trialEndDate = row.sub_trial_end || row.trial_ends_at;
     if (isTrialSub && trialEndDate) {
       const now = new Date();
@@ -341,34 +341,13 @@ export function checkTenantActive() {
     // If the trial is expired but still within the 7-day grace window, allow
     // access with a warning header instead of blocking outright.
     if (subStatus === 'trial_expired' || (sub?.trial_expired && sub?.is_trial)) {
-      if (sub?.trial_days_remaining !== null) {
-        const daysOverdue = Math.abs(sub.trial_days_remaining);
-        if (daysOverdue <= 7) {
-          // Within grace period — allow access with warning header
-          res.set('X-Trial-Warning', `Trial expired ${daysOverdue} day(s) ago. Subscribe within ${7 - daysOverdue} day(s).`);
-          // Fall through to next() at the bottom
-        } else {
-          // Grace period exhausted — hard block
-          return res.status(403).json({
-            success: false,
-            upgrade_required: true,
-            trial_expired: true,
-            message: 'Your trial has expired. Please subscribe to continue using the platform.',
-            current_plan: sub.plan,
-            trial_days_remaining: sub.trial_days_remaining,
-          });
-        }
-      } else {
-        // No trial_days_remaining info — hard block as before
-        return res.status(403).json({
-          success: false,
-          upgrade_required: true,
-          trial_expired: true,
-          message: 'Your free trial has expired. Please upgrade to a paid plan to continue using the platform.',
-          current_plan: sub.plan,
-          trial_days_remaining: sub.trial_days_remaining,
-        });
+      // Trial expired — allow access with warning header.
+      // Actual resource limits (order counts, etc.) are enforced by route-level checks.
+      const daysOverdue = sub?.trial_days_remaining !== null ? Math.abs(sub.trial_days_remaining) : null;
+      if (daysOverdue !== null) {
+        res.set('X-Trial-Warning', `Trial expired ${daysOverdue} day(s) ago. Please subscribe to a plan.`);
       }
+      // Fall through to next() — don't hard-block
     }
 
     // Past due — warn but allow limited access (grace period)

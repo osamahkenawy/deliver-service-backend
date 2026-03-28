@@ -68,11 +68,6 @@ export const tenantMiddleware = async (req, res, next) => {
         if (tenant.status === 'cancelled') {
           return res.status(403).json({ success: false, message: 'Account cancelled.' });
         }
-        
-        // Check if trial expired
-        if (tenant.status === 'trial' && tenant.trial_ends_at && new Date(tenant.trial_ends_at) < new Date()) {
-          return res.status(403).json({ success: false, message: 'Trial period expired. Please upgrade to continue.' });
-        }
       }
       
       req.tenantId = tenantId;

@@ -568,29 +568,32 @@ router.post('/', async (req, res) => {
     }
 
     // D.2b — Check multi-stop limit per plan
+    // Multiple packages to the same address = 1 stop (allowed on all plans).
+    // Only gate multi_stop feature when there are genuinely multiple unique stops.
     const { packages } = req.body;
     if (packages && Array.isArray(packages) && packages.length > 1) {
-      const maxStops = req.subscription?.features?.max_stops_per_order || 1;
-      const multiAllowed = req.subscription?.features?.multi_stop;
-      if (!req.subscription?.bypass && !multiAllowed) {
-        return res.status(403).json({
-          success: false,
-          upgrade_required: true,
-          feature: 'multi_stop',
-          current_plan: req.subscription?.plan,
-          message: 'Multi-stop orders require the Growth plan or higher. Upgrade to unlock this feature.',
-        });
-      }
-      // Count unique stops (distinct recipient addresses)
       const uniqueStops = new Set(packages.map(p => `${p.recipient_name}|${p.recipient_address}`)).size;
-      if (!req.subscription?.bypass && uniqueStops > maxStops) {
-        return res.status(403).json({
-          success: false,
-          upgrade_required: true,
-          feature: 'max_stops_per_order',
-          current_plan: req.subscription?.plan,
-          message: `Your plan allows up to ${maxStops} stops per order. Upgrade for more stops.`,
-        });
+      if (uniqueStops > 1) {
+        const multiAllowed = req.subscription?.features?.multi_stop;
+        if (!req.subscription?.bypass && !multiAllowed) {
+          return res.status(403).json({
+            success: false,
+            upgrade_required: true,
+            feature: 'multi_stop',
+            current_plan: req.subscription?.plan,
+            message: 'Multi-stop orders require the Growth plan or higher. Upgrade to unlock this feature.',
+          });
+        }
+        const maxStops = req.subscription?.features?.max_stops_per_order || 1;
+        if (!req.subscription?.bypass && uniqueStops > maxStops) {
+          return res.status(403).json({
+            success: false,
+            upgrade_required: true,
+            feature: 'max_stops_per_order',
+            current_plan: req.subscription?.plan,
+            message: `Your plan allows up to ${maxStops} stops per order. Upgrade for more stops.`,
+          });
+        }
       }
     }
 
