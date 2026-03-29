@@ -547,6 +547,10 @@ async function runMultiTenantMigrations() {
     console.log('pickup_requests table ready');
   } catch (e) { /* exists */ }
 
+  // ── Add 'accepted' to order status ENUMs (workflow: assigned → accepted → picked_up) ──
+  try { await execute(`ALTER TABLE orders MODIFY COLUMN status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled') DEFAULT 'pending'`); } catch (e) {}
+  try { await execute(`ALTER TABLE order_status_logs MODIFY COLUMN status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled') NOT NULL`); } catch (e) {}
+
   console.log('Migrations completed');
 }
 

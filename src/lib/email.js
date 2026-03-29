@@ -410,17 +410,17 @@ export async function sendNotificationEmail({ to, subject, title, body, ctaText,
  */
 export function buildOrderStatusEmail({ order, status, trackingUrl, branding }) {
   const statusEmoji = {
-    pending:    '🕐', confirmed: '✅', assigned: '👤', picked_up: '📦',
+    pending:    '🕐', confirmed: '✅', assigned: '👤', accepted: '✅', picked_up: '📦',
     in_transit: '🚗', delivered: '🎉', failed: '❌', returned: '↩️', cancelled: '🚫',
   };
   const statusLabel = {
-    pending: 'Pending', confirmed: 'Confirmed', assigned: 'Assigned',
+    pending: 'Pending', confirmed: 'Confirmed', assigned: 'Assigned', accepted: 'Accepted',
     picked_up: 'Picked Up', in_transit: 'Out for Delivery',
     delivered: 'Delivered', failed: 'Delivery Failed',
     returned: 'Returned', cancelled: 'Cancelled',
   };
   const statusColor = {
-    pending: '#f59e0b', confirmed: '#10b981', assigned: '#6366f1',
+    pending: '#f59e0b', confirmed: '#10b981', assigned: '#6366f1', accepted: '#7c3aed',
     picked_up: '#3b82f6', in_transit: '#f97316',
     delivered: '#16a34a', failed: '#dc2626',
     returned: '#8b5cf6', cancelled: '#94a3b8',
@@ -432,7 +432,7 @@ export function buildOrderStatusEmail({ order, status, trackingUrl, branding }) 
 
   // Map status colors to safe light backgrounds (email clients don't support hex-alpha)
   const statusBg = {
-    pending: '#fef3c7', confirmed: '#d1fae5', assigned: '#e0e7ff',
+    pending: '#fef3c7', confirmed: '#d1fae5', assigned: '#e0e7ff', accepted: '#f3e8ff',
     picked_up: '#dbeafe', in_transit: '#ffedd5',
     delivered: '#dcfce7', failed: '#fee2e2',
     returned: '#ede9fe', cancelled: '#f1f5f9',

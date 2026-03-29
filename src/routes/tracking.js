@@ -426,7 +426,7 @@ const DRIVER_TRANSITIONS = {
 router.patch('/:token/status', authMiddleware, async (req, res) => {
   try {
     const { status, note, lat, lng, cod_collected_amount } = req.body;
-    const validStatuses = ['confirmed','assigned','picked_up','in_transit','delivered','failed','returned','cancelled'];
+    const validStatuses = ['confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled'];
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
