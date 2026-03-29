@@ -25,7 +25,7 @@ router.get('/', async (req, res) => {
     const drivers = await query(
       `SELECT d.*, z.name as zone_name,
               dl.lat as last_lat, dl.lng as last_lng,
-              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','picked_up','in_transit')) as active_orders
+              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','accepted','picked_up','in_transit')) as active_orders
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
        LEFT JOIN (
@@ -40,7 +40,7 @@ router.get('/', async (req, res) => {
     const allDrivers = await query(
       `SELECT d.id, d.full_name, d.phone, d.vehicle_type, d.vehicle_plate, d.status,
               z.name as zone_name,
-              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','picked_up','in_transit')) as active_orders
+              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','accepted','picked_up','in_transit')) as active_orders
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
        WHERE d.tenant_id = ? AND d.is_active = TRUE
@@ -53,7 +53,7 @@ router.get('/', async (req, res) => {
               d.full_name as driver_name, d.phone as driver_phone
        FROM orders o
        JOIN drivers d ON o.driver_id = d.id
-       WHERE o.tenant_id = ? AND o.status IN ('assigned','picked_up','in_transit')
+       WHERE o.tenant_id = ? AND o.status IN ('assigned','accepted','picked_up','in_transit')
        ORDER BY o.updated_at DESC`,
       [req.tenantId]
     );
@@ -205,7 +205,7 @@ router.post('/unassign', async (req, res) => {
 
     if (order.driver_id) {
       const stillHasOrders = await query(
-        "SELECT id FROM orders WHERE driver_id = ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+        "SELECT id FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','picked_up','in_transit') LIMIT 1",
         [order.driver_id]
       );
       if (!stillHasOrders.length) {
@@ -247,7 +247,7 @@ router.post('/auto-assign', async (req, res) => {
     const drivers = await query(
       `SELECT d.id, d.full_name, d.zone_id,
               dl.lat as last_lat, dl.lng as last_lng,
-              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','picked_up','in_transit')) as active_orders
+              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','accepted','picked_up','in_transit')) as active_orders
        FROM drivers d
        LEFT JOIN (
          SELECT driver_id, lat, lng FROM driver_locations

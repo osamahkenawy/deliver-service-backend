@@ -809,6 +809,7 @@ router.get('/stats', async (req, res) => {
          SUM(status = 'pending')    as pending,
          SUM(status = 'confirmed')  as confirmed,
          SUM(status = 'assigned')   as assigned,
+         SUM(status = 'accepted')   as accepted,
          SUM(status = 'picked_up')  as picked_up,
          SUM(status = 'in_transit') as in_transit,
          SUM(status = 'delivered')  as delivered,
@@ -827,7 +828,7 @@ router.get('/stats', async (req, res) => {
       `SELECT
          COUNT(*) as orders_today,
          SUM(status = 'delivered') as delivered_today,
-         SUM(status = 'in_transit' OR status = 'picked_up' OR status = 'assigned') as in_progress_today
+         SUM(status = 'in_transit' OR status = 'picked_up' OR status = 'assigned' OR status = 'accepted') as in_progress_today
        FROM orders WHERE client_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
       [cid, tid]
     );
@@ -949,7 +950,7 @@ router.get('/cod-summary', async (req, res) => {
       `SELECT
          COUNT(*) as total_cod_orders,
          SUM(status='delivered')    as delivered,
-         SUM(status='in_transit' OR status='assigned' OR status='picked_up') as in_progress,
+         SUM(status='in_transit' OR status='assigned' OR status='accepted' OR status='picked_up') as in_progress,
          SUM(status='pending' OR status='confirmed')  as pending_pickup,
          COALESCE(SUM(CASE WHEN payment_method='cod' THEN cod_amount ELSE 0 END), 0) as total_cod_amount,
          COALESCE(SUM(CASE WHEN payment_method='cod' AND status='delivered' THEN cod_amount ELSE 0 END), 0) as collected,

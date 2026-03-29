@@ -479,7 +479,7 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
         // Release driver back to available
         if (order.driver_id) {
           const stillActive = await query(
-            "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+            "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','accepted','picked_up','in_transit') LIMIT 1",
             [order.driver_id, req.params.orderId]
           );
           if (!stillActive.length) {
@@ -535,7 +535,7 @@ router.get('/driver/route', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND o.is_multi_stop = 1
-         AND o.status IN ('assigned','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','picked_up','in_transit')
        ORDER BY o.created_at ASC`,
       [driver.id, req.tenantId]
     );
@@ -576,7 +576,7 @@ router.get('/driver/route', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND (o.is_multi_stop = 0 OR o.is_multi_stop IS NULL)
-         AND o.status IN ('assigned','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','picked_up','in_transit')
        ORDER BY o.created_at ASC`,
       [driver.id, req.tenantId]
     );
@@ -678,7 +678,7 @@ router.get('/driver/route/summary', async (req, res) => {
     // Count all active orders
     const [orderCount] = await query(
       `SELECT COUNT(*) as cnt FROM orders
-       WHERE driver_id = ? AND tenant_id = ? AND status IN ('assigned','picked_up','in_transit')`,
+       WHERE driver_id = ? AND tenant_id = ? AND status IN ('assigned','accepted','picked_up','in_transit')`,
       [driver.id, req.tenantId]
     );
 
@@ -687,7 +687,7 @@ router.get('/driver/route/summary', async (req, res) => {
       `SELECT COUNT(*) as cnt FROM order_stops s
        JOIN orders o ON s.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('assigned','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','picked_up','in_transit')
          AND s.status IN ('pending','arrived')`,
       [driver.id, req.tenantId]
     );
@@ -697,7 +697,7 @@ router.get('/driver/route/summary', async (req, res) => {
       `SELECT COUNT(*) as cnt FROM orders
        WHERE driver_id = ? AND tenant_id = ?
          AND (is_multi_stop = 0 OR is_multi_stop IS NULL)
-         AND status IN ('assigned','picked_up','in_transit')`,
+         AND status IN ('assigned','accepted','picked_up','in_transit')`,
       [driver.id, req.tenantId]
     );
 
@@ -713,14 +713,14 @@ router.get('/driver/route/summary', async (req, res) => {
       `SELECT COALESCE(SUM(cod_amount), 0) as amt FROM orders
        WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
          AND (is_multi_stop = 0 OR is_multi_stop IS NULL)
-         AND status IN ('assigned','picked_up','in_transit')`,
+         AND status IN ('assigned','accepted','picked_up','in_transit')`,
       [driver.id, req.tenantId]
     );
     const [codMulti] = await query(
       `SELECT COALESCE(SUM(s.cod_amount), 0) as amt FROM order_stops s
        JOIN orders o ON s.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('assigned','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','picked_up','in_transit')
          AND s.status IN ('pending','arrived')`,
       [driver.id, req.tenantId]
     );
@@ -829,7 +829,7 @@ router.post('/driver/optimize-all', async (req, res) => {
        FROM order_stops s
        JOIN orders o ON s.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('assigned','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','picked_up','in_transit')
          AND s.status IN ('pending','arrived')
          AND s.lat IS NOT NULL AND s.lng IS NOT NULL`,
       [driver.id, req.tenantId]
@@ -842,7 +842,7 @@ router.post('/driver/optimize-all', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND (o.is_multi_stop = 0 OR o.is_multi_stop IS NULL)
-         AND o.status IN ('assigned','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','picked_up','in_transit')
          AND o.recipient_lat IS NOT NULL AND o.recipient_lng IS NOT NULL`,
       [driver.id, req.tenantId]
     );

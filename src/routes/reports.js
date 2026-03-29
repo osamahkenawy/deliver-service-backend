@@ -226,7 +226,7 @@ router.get('/performance', authMiddleware, async (req, res) => {
          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
          SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
          SUM(CASE WHEN status = 'in_transit' THEN 1 ELSE 0 END) as in_transit,
-         SUM(CASE WHEN status IN ('pending','assigned','confirmed') THEN 1 ELSE 0 END) as pending,
+         SUM(CASE WHEN status IN ('pending','assigned','accepted','confirmed') THEN 1 ELSE 0 END) as pending,
          ROUND(AVG(CASE WHEN status = 'delivered' AND delivered_at IS NOT NULL
            THEN TIMESTAMPDIFF(MINUTE, created_at, delivered_at) END), 1) as avg_delivery_minutes,
          SUM(CASE WHEN status = 'delivered' AND delivered_at IS NOT NULL
@@ -359,7 +359,7 @@ router.get('/financial', authMiddleware, async (req, res) => {
          COALESCE(SUM(CASE WHEN status = 'delivered' THEN discount ELSE 0 END), 0) as total_discounts,
          COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee - discount ELSE 0 END), 0) as net_revenue,
          COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' THEN cod_amount ELSE 0 END), 0) as cod_collected,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('pending','assigned','in_transit','confirmed') THEN cod_amount ELSE 0 END), 0) as cod_outstanding,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('pending','assigned','accepted','in_transit','confirmed') THEN cod_amount ELSE 0 END), 0) as cod_outstanding,
          COALESCE(SUM(CASE WHEN cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as cod_settled,
          COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' AND (cod_collected = 0 OR cod_collected IS NULL) THEN cod_amount ELSE 0 END), 0) as cod_unsettled,
          COALESCE(AVG(CASE WHEN status = 'delivered' THEN delivery_fee - discount END), 0) as avg_order_value

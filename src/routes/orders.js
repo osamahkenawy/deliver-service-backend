@@ -89,6 +89,7 @@ router.get('/stats', async (req, res) => {
          SUM(status = 'pending')    as pending,
          SUM(status = 'confirmed')  as confirmed,
          SUM(status = 'assigned')   as assigned,
+         SUM(status = 'accepted')   as accepted,
          SUM(status = 'picked_up')  as picked_up,
          SUM(status = 'in_transit') as in_transit,
          SUM(status = 'delivered')  as delivered,
@@ -1028,7 +1029,7 @@ router.patch('/:id/status', async (req, res) => {
     // Release driver back to available when order reaches a terminal or final-leg status
     if (['delivered','failed','returned','cancelled'].includes(status) && order.driver_id) {
       const stillActive = await query(
-        "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+        "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','accepted','picked_up','in_transit') LIMIT 1",
         [order.driver_id, order.id]
       );
       if (!stillActive.length) {

@@ -82,8 +82,8 @@ router.get('/live-locations', async (req, res) => {
                 o.recipient_lat, o.recipient_lng, o.recipient_name, o.recipient_address, o.status,
                 o.is_multi_stop, o.total_stops, o.completed_stops, o.pickup_status
          FROM orders o
-         WHERE o.status IN ('assigned','picked_up','in_transit')
-           AND o.id = (SELECT MAX(o2.id) FROM orders o2 WHERE o2.driver_id = o.driver_id AND o2.status IN ('assigned','picked_up','in_transit'))
+         WHERE o.status IN ('assigned','accepted','picked_up','in_transit')
+           AND o.id = (SELECT MAX(o2.id) FROM orders o2 WHERE o2.driver_id = o.driver_id AND o2.status IN ('assigned','accepted','picked_up','in_transit'))
        ) ao ON ao.driver_id = d.id
        LEFT JOIN (
          SELECT os.order_id, os.lat as stop_lat, os.lng as stop_lng,
@@ -113,7 +113,7 @@ router.get('/locations/live', async (req, res) => {
       `SELECT d.id, d.full_name, d.phone, d.vehicle_type, d.status, d.zone_id,
               z.name as zone_name,
               dl.lat as last_lat, dl.lng as last_lng, dl.speed, dl.heading, dl.recorded_at as last_ping,
-              (SELECT order_number FROM orders o WHERE o.driver_id = d.id AND o.status IN ('assigned','picked_up','in_transit') ORDER BY o.created_at DESC LIMIT 1) as current_order
+              (SELECT order_number FROM orders o WHERE o.driver_id = d.id AND o.status IN ('assigned','accepted','picked_up','in_transit') ORDER BY o.created_at DESC LIMIT 1) as current_order
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
        LEFT JOIN (

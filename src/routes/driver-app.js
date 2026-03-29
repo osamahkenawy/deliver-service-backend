@@ -1304,7 +1304,7 @@ router.post('/stops/:stopId/complete', async (req, res) => {
       );
       // Release driver
       const [activeCount] = await query(
-        "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+        "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
         [driver.id, stop.order_id]
       );
       if (activeCount.cnt === 0) {
@@ -2002,7 +2002,7 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
 
     // Release driver if no more active orders
     const [activeCount] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
       [driver.id, order.id]
     );
     if (activeCount.cnt === 0) {
@@ -2050,7 +2050,7 @@ router.post('/orders/:orderId/fail', async (req, res) => {
 
     // Release driver
     const [activeCount] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
       [driver.id, order.id]
     );
     if (activeCount.cnt === 0) {
@@ -2097,7 +2097,7 @@ router.post('/orders/:orderId/return', async (req, res) => {
 
     // Release driver
     const [activeCount] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('in_transit','picked_up') AND id != ?",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
       [driver.id, order.id]
     );
     if (activeCount.cnt === 0) {

@@ -19,10 +19,10 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
     }
 
     const { status: filterStatus } = req.query;
-    let statusFilter = "('assigned','picked_up','in_transit')"; // active by default
+    let statusFilter = "('assigned','accepted','picked_up','in_transit')"; // active by default
     if (filterStatus === 'completed') statusFilter = "('delivered')";
     else if (filterStatus === 'failed')    statusFilter = "('failed','returned','cancelled')";
-    else if (filterStatus === 'all')       statusFilter = "('assigned','picked_up','in_transit','delivered','failed','returned','cancelled')";
+    else if (filterStatus === 'all')       statusFilter = "('assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled')";
 
     const orders = await query(
       `SELECT o.id, o.order_number, o.tracking_token, o.master_tracking, o.status, o.order_type,
@@ -64,7 +64,7 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
     // Quick stats — today
     const [statsRow] = await query(
       `SELECT
-        SUM(status IN ('assigned','picked_up','in_transit')) as active,
+        SUM(status IN ('assigned','accepted','picked_up','in_transit')) as active,
         SUM(status = 'delivered') as delivered_today,
         SUM(status = 'failed') as failed_today,
         SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END) as revenue_today
@@ -86,7 +86,7 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
     // Tab counts — all-time counts matching actually displayed orders per tab
     const [tabCounts] = await query(
       `SELECT
-        SUM(status IN ('assigned','picked_up','in_transit')) as active,
+        SUM(status IN ('assigned','accepted','picked_up','in_transit')) as active,
         SUM(status = 'delivered') as delivered,
         SUM(status IN ('failed','returned','cancelled')) as failed
        FROM orders WHERE driver_id = ? AND tenant_id = ?`,
@@ -509,7 +509,7 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
           // Release driver back to available
           if (order.driver_id) {
             const stillActive = await query(
-              "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+              "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','accepted','picked_up','in_transit') LIMIT 1",
               [order.driver_id, order.id]
             );
             if (!stillActive.length) {
@@ -542,7 +542,7 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
           // Release driver back to available on terminal status
           if (order.driver_id) {
             const stillActive = await query(
-              "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+              "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','accepted','picked_up','in_transit') LIMIT 1",
               [order.driver_id, order.id]
             );
             if (!stillActive.length) {
@@ -659,7 +659,7 @@ router.patch('/:token/status', authMiddleware, async (req, res) => {
     // Release driver back to available when order reaches terminal status
     if (['delivered','failed','returned','cancelled'].includes(status) && order.driver_id) {
       const stillActive = await query(
-        "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','picked_up','in_transit') LIMIT 1",
+        "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','accepted','picked_up','in_transit') LIMIT 1",
         [order.driver_id, order.id]
       );
       if (!stillActive.length) {

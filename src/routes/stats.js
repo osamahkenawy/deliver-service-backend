@@ -17,7 +17,7 @@ router.get('/', authMiddleware, async (req, res) => {
     );
     // Active deliveries
     const [activeDeliveries] = await query(
-      "SELECT COUNT(*) as count FROM orders WHERE tenant_id = ? AND status IN ('assigned','picked_up','in_transit')",
+      "SELECT COUNT(*) as count FROM orders WHERE tenant_id = ? AND status IN ('assigned','accepted','picked_up','in_transit')",
       [tenantId]
     );
     // Delivered today
@@ -121,7 +121,7 @@ router.get('/', authMiddleware, async (req, res) => {
     const [codOutstanding] = await query(
       `SELECT COUNT(*) as count, COALESCE(SUM(cod_amount),0) as total
        FROM orders WHERE tenant_id = ? AND payment_method = 'cod'
-       AND status IN ('delivered','in_transit','assigned','picked_up')
+       AND status IN ('delivered','in_transit','assigned','accepted','picked_up')
        AND (cod_collected = FALSE OR cod_collected IS NULL)`,
       [tenantId]
     );

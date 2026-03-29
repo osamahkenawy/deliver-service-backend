@@ -510,7 +510,7 @@ router.post('/generate-missing', async (req, res) => {
     const orders = await query(
       `SELECT o.id FROM orders o
        LEFT JOIN invoices i ON i.order_id = o.id AND i.tenant_id = o.tenant_id
-       WHERE o.tenant_id = ? AND o.status IN ('confirmed','assigned','picked_up','in_transit','delivered')
+       WHERE o.tenant_id = ? AND o.status IN ('confirmed','assigned','accepted','picked_up','in_transit','delivered')
          AND i.id IS NULL
        ORDER BY o.id`,
       [req.tenantId]
