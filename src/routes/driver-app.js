@@ -809,7 +809,10 @@ router.get('/orders/:id', async (req, res) => {
 
     // Status logs
     const statusLogs = await query(
-      'SELECT * FROM order_status_logs WHERE order_id = ? ORDER BY created_at ASC',
+      `SELECT sl.*, u.full_name AS changed_by_name
+       FROM order_status_logs sl
+       LEFT JOIN users u ON sl.changed_by = u.id
+       WHERE sl.order_id = ? ORDER BY sl.created_at ASC`,
       [order.id]
     );
 
@@ -1005,7 +1008,7 @@ router.post('/pickups/:orderId/arrived', async (req, res) => {
 
     const { lat, lng } = req.body;
     const [order] = await query(
-      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
+      'SELECT id, pickup_status, status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
       [req.params.orderId, req.tenantId, driver.id, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
@@ -1024,7 +1027,7 @@ router.post('/pickups/:orderId/arrived', async (req, res) => {
 
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'assigned', req.user.id, 'Driver arrived at pickup location', lat || null, lng || null]
+      [order.id, order.status, req.user.id, 'Driver arrived at pickup location', lat || null, lng || null]
     );
 
     return res.json({ success: true, message: 'Arrived at pickup location' });
