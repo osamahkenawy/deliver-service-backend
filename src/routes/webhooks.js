@@ -41,7 +41,7 @@ export const WEBHOOK_EVENTS = [
   'cod.settled',
 ];
 
-// ── Auto-create tables if they don't exist ────────────────────
+// ── Auto-create tables if they don't exist (called once at startup) ────
 async function ensureWebhookTables() {
   await execute(`
     CREATE TABLE IF NOT EXISTS webhook_endpoints (
@@ -84,12 +84,14 @@ async function ensureWebhookTables() {
   `);
 }
 
+// Run once at startup
+ensureWebhookTables().catch(() => {});
+
 // ─────────────────────────────────────────────────────────────
 // GET /api/webhooks — list endpoints
 // ─────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
-    await ensureWebhookTables();
     const endpoints = await query(
       `SELECT id, name, url, events, is_active, description, failure_count, last_fired_at, created_at
        FROM webhook_endpoints WHERE tenant_id = ? ORDER BY created_at DESC`,
@@ -117,7 +119,6 @@ router.get('/events', (_req, res) => {
 // ─────────────────────────────────────────────────────────────
 router.get('/deliveries', async (req, res) => {
   try {
-    await ensureWebhookTables();
     const { endpoint_id, status, event, page = 1, limit = 50 } = req.query;
     const pg  = Math.max(1, parseInt(page, 10) || 1);
     const lim = Math.min(100, parseInt(limit, 10) || 50);
@@ -136,8 +137,8 @@ router.get('/deliveries', async (req, res) => {
       `SELECT d.*, e.name as endpoint_name, e.url
        FROM webhook_deliveries d
        LEFT JOIN webhook_endpoints e ON d.endpoint_id = e.id
-       ${where} ORDER BY d.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
-      [...params]
+       ${where} ORDER BY d.created_at DESC LIMIT ? OFFSET ?`,
+      [...params, lim, offset]
     );
     return res.json({ success: true, data: rows, total, page: pg, limit: lim });
   } catch (err) {
@@ -150,7 +151,6 @@ router.get('/deliveries', async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 router.post('/', async (req, res) => {
   try {
-    await ensureWebhookTables();
     const { name, url, events = [], description, headers } = req.body;
     if (!name || !url) {
       return res.status(400).json({ success: false, message: 'name and url are required' });
@@ -240,7 +240,7 @@ router.patch('/:id/toggle', async (req, res) => {
     );
     if (!existing) return res.status(404).json({ success: false, message: 'Webhook not found' });
     const newVal = existing.is_active ? 0 : 1;
-    await execute('UPDATE webhook_endpoints SET is_active = ? WHERE id = ?', [newVal, req.params.id]);
+    await execute('UPDATE webhook_endpoints SET is_active = ? WHERE id = ? AND tenant_id = ?', [newVal, req.params.id, req.tenantId]);
     return res.json({ success: true, is_active: newVal === 1 });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to toggle webhook' });
@@ -276,7 +276,6 @@ router.post('/:id/test', async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 router.post('/retry/:deliveryId', async (req, res) => {
   try {
-    await ensureWebhookTables();
     const [delivery] = await query(
       `SELECT d.*, e.url, e.secret, e.headers
        FROM webhook_deliveries d

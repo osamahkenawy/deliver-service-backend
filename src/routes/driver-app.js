@@ -984,10 +984,10 @@ router.post('/pickups/:orderId/en-route', async (req, res) => {
       [order.id, req.tenantId]
     );
 
-    // Log status
+    // Log pickup sub-step (don't duplicate the main order status)
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, order.status, req.user.id, 'Driver en route to pickup', lat || null, lng || null]
+      [order.id, 'accepted', req.user.id, 'Driver en route to pickup', lat || null, lng || null]
     );
 
     return res.json({ success: true, message: 'En route to pickup' });
@@ -1027,7 +1027,7 @@ router.post('/pickups/:orderId/arrived', async (req, res) => {
 
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, order.status, req.user.id, 'Driver arrived at pickup location', lat || null, lng || null]
+      [order.id, 'accepted', req.user.id, 'Driver arrived at pickup location', lat || null, lng || null]
     );
 
     return res.json({ success: true, message: 'Arrived at pickup location' });
@@ -1128,10 +1128,10 @@ router.post('/pickups/:orderId/fail', async (req, res) => {
       [reason, order.id, req.tenantId]
     );
 
-    // Log
+    // Log — keep current status (accepted), don't regress to 'assigned'
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'assigned', req.user.id, `Pickup failed: ${reason}`, lat || null, lng || null]
+      [order.id, 'accepted', req.user.id, `Pickup failed: ${reason}`, lat || null, lng || null]
     );
 
     // Update pickup_request

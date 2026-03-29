@@ -11,6 +11,7 @@
  */
 
 import { query, execute } from '../lib/database.js';
+import crypto from 'crypto';
 
 // ── Permission map ────────────────────────────────────────────
 // Frontend sends 'read', 'write', 'full' but DB stores JSON array
@@ -84,12 +85,13 @@ export async function apiKeyAuth(req, res, next) {
   }
 
   try {
+    const api_key_hash = crypto.createHash('sha256').update(apiKey).digest('hex');
     const [keyRow] = await query(
       `SELECT ak.id, ak.tenant_id, ak.name, ak.permissions, ak.expires_at, ak.is_active,
               t.status AS tenant_status, t.name AS tenant_name
        FROM api_keys ak
        JOIN tenants t ON ak.tenant_id = t.id
-       WHERE ak.api_key = ?`, [apiKey]
+       WHERE ak.api_key = ?`, [api_key_hash]
     );
 
     if (!keyRow) {

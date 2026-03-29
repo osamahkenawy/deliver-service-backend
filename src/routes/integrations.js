@@ -23,10 +23,7 @@ router.use(authMiddleware);
       if (rows.length === 0) await execute(col.sql);
     } catch { /* ignore */ }
   }
-  // Back-fill key_prefix for existing rows
-  try {
-    await execute("UPDATE api_keys SET key_prefix = CONCAT(LEFT(api_key,10),'…',RIGHT(api_key,4)) WHERE key_prefix IS NULL AND api_key IS NOT NULL");
-  } catch { /* ignore */ }
+  // Back-fill key_prefix is no longer applicable (api_key is now a hash)
 })();
 
 // ── GET /api/integrations — list API keys with usage stats ──
@@ -34,7 +31,7 @@ router.get('/', async (req, res) => {
   try {
     const keys = await query(
       `SELECT id, name, description, key_prefix,
-              CONCAT(LEFT(api_key,10),'…',RIGHT(api_key,4)) AS key_preview,
+              key_prefix AS key_preview,
               permissions, last_used_at, last_used_ip,
               request_count, expires_at, is_active, created_by, created_at
        FROM api_keys WHERE tenant_id = ? ORDER BY created_at DESC`,
@@ -51,7 +48,7 @@ router.get('/:id', async (req, res) => {
   try {
     const [key] = await query(
       `SELECT id, name, description, key_prefix,
-              CONCAT(LEFT(api_key,10),'…',RIGHT(api_key,4)) AS key_preview,
+              key_prefix AS key_preview,
               permissions, last_used_at, last_used_ip,
               request_count, expires_at, is_active, created_by, created_at
        FROM api_keys WHERE id = ? AND tenant_id = ?`,
@@ -71,14 +68,18 @@ router.post('/', async (req, res) => {
     if (!name || !name.trim()) return res.status(400).json({ success: false, message: 'Name required' });
 
     const api_key = 'td_' + crypto.randomBytes(24).toString('hex');
-    const secret = crypto.randomBytes(32).toString('hex');
+    const api_key_hash = crypto.createHash('sha256').update(api_key).digest('hex');
     const key_prefix = api_key.slice(0, 10) + '…' + api_key.slice(-4);
 
+    // Expand permission shorthand to array for consistent storage
+    const PERM_EXPAND = { read: ['orders:read','tracking:read'], write: ['orders:read','orders:write','tracking:read'], full: ['orders:read','orders:write','tracking:read','tracking:write','clients:read','clients:write','drivers:read','webhooks:manage'] };
+    const permArray = PERM_EXPAND[permissions] || PERM_EXPAND.read;
+
     const result = await execute(
-      `INSERT INTO api_keys (tenant_id, name, description, api_key, secret, key_prefix, permissions, expires_at, is_active, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?)`,
-      [req.tenantId, name.trim(), description?.trim() || null, api_key, secret, key_prefix,
-       JSON.stringify(permissions), expires_at || null, req.user.id]
+      `INSERT INTO api_keys (tenant_id, name, description, api_key, key_prefix, permissions, expires_at, is_active, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, TRUE, ?)`,
+      [req.tenantId, name.trim(), description?.trim() || null, api_key_hash, key_prefix,
+       JSON.stringify(permArray), expires_at || null, req.user.id]
     );
 
     return res.status(201).json({
@@ -120,6 +121,9 @@ router.put('/:id', async (req, res) => {
 // ── PATCH /api/integrations/:id/toggle — revoke/reactivate ──
 router.patch('/:id/toggle', async (req, res) => {
   try {
+    if (!['admin', 'superadmin'].includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: 'Only admins can revoke/reactivate API keys' });
+    }
     const [key] = await query('SELECT id, is_active FROM api_keys WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     if (!key) return res.status(404).json({ success: false, message: 'API key not found' });
 
@@ -136,16 +140,19 @@ router.patch('/:id/toggle', async (req, res) => {
 // ── POST /api/integrations/:id/regenerate — issue new key ───
 router.post('/:id/regenerate', async (req, res) => {
   try {
+    if (!['admin', 'superadmin'].includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: 'Only admins can regenerate API keys' });
+    }
     const [existing] = await query('SELECT id FROM api_keys WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     if (!existing) return res.status(404).json({ success: false, message: 'API key not found' });
 
     const api_key = 'td_' + crypto.randomBytes(24).toString('hex');
-    const secret = crypto.randomBytes(32).toString('hex');
+    const api_key_hash = crypto.createHash('sha256').update(api_key).digest('hex');
     const key_prefix = api_key.slice(0, 10) + '…' + api_key.slice(-4);
 
     await execute(
-      'UPDATE api_keys SET api_key = ?, secret = ?, key_prefix = ?, request_count = 0, last_used_at = NULL, last_used_ip = NULL WHERE id = ? AND tenant_id = ?',
-      [api_key, secret, key_prefix, req.params.id, req.tenantId]
+      'UPDATE api_keys SET api_key = ?, key_prefix = ?, request_count = 0, last_used_at = NULL, last_used_ip = NULL WHERE id = ? AND tenant_id = ?',
+      [api_key_hash, key_prefix, req.params.id, req.tenantId]
     );
 
     return res.json({
@@ -161,6 +168,9 @@ router.post('/:id/regenerate', async (req, res) => {
 // ── DELETE /api/integrations/:id — delete key permanently ───
 router.delete('/:id', async (req, res) => {
   try {
+    if (!['admin', 'superadmin'].includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: 'Only admins can delete API keys' });
+    }
     const result = await execute('DELETE FROM api_keys WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     if (result.affectedRows === 0) return res.status(404).json({ success: false, message: 'API key not found' });
     return res.json({ success: true, message: 'API key deleted' });
