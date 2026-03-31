@@ -16,6 +16,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { convertArabic } from 'arabic-reshaper';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,6 +28,12 @@ const AMIRI_BOLD = path.join(__dirname, '../../assets/fonts/Amiri-Bold.ttf');
 function hasArabic(str) {
   if (!str) return false;
   return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(str);
+}
+
+// Reshape Arabic text so glyphs connect properly in PDF
+function ar(str) {
+  if (!str || typeof str !== 'string') return str || '';
+  return hasArabic(str) ? convertArabic(str) : str;
 }
 
 // ── helpers ────────────────────────────────────────────────────
@@ -172,7 +179,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       headerTextX = M + 36;
     }
     doc.fillColor(INK).fontSize(7).font(FB)
-       .text(tenant?.name || 'Traseallo', headerTextX, y + 2);
+       .text(ar(tenant?.name || 'Traseallo'), headerTextX, y + 2);
 
     // Order number + date on right
     const createdDate = order.created_at
@@ -230,11 +237,11 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       const senderName = order.sender_name || tenant?.name || '—';
       const senderPhone = order.sender_phone ? `  ·  ${order.sender_phone}` : '';
       doc.fillColor(INK).fontSize(6).font(FB)
-         .text(senderName + senderPhone, M, y, { width: CW });
+         .text(ar(senderName) + senderPhone, M, y, { width: CW });
       y += 8;
       if (order.sender_address) {
         doc.fillColor(GRAY).fontSize(5.5).font(FR)
-           .text(order.sender_address, M, y, { width: CW });
+           .text(ar(order.sender_address), M, y, { width: CW });
         y += 8;
       }
       y += 2;
@@ -252,9 +259,10 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
 
       // Recipient name
       const recipientName = order.recipient_name || '—';
+      const recipientNameShaped = ar(recipientName);
       doc.fillColor(INK).fontSize(8.5).font(FB)
-         .text(recipientName, M, y, { width: CW });
-      y += doc.heightOfString(recipientName, { width: CW, fontSize: 8.5 }) + 2;
+         .text(recipientNameShaped, M, y, { width: CW });
+      y += doc.heightOfString(recipientNameShaped, { width: CW, fontSize: 8.5 }) + 2;
 
       // Phone
       if (order.recipient_phone) {
@@ -265,23 +273,24 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
 
       // Address
       if (order.recipient_address) {
+        const addrShaped = ar(order.recipient_address);
         doc.fillColor(GRAY).fontSize(6).font(FR)
-           .text(order.recipient_address, M, y, { width: CW, lineGap: 1 });
-        y += doc.heightOfString(order.recipient_address, { width: CW, fontSize: 6 }) + 2;
+           .text(addrShaped, M, y, { width: CW, lineGap: 1 });
+        y += doc.heightOfString(addrShaped, { width: CW, fontSize: 6 }) + 2;
       }
 
       // Area / Emirate
       const areaEmirate = [order.recipient_area, order.recipient_emirate].filter(Boolean).join(', ');
       if (areaEmirate) {
         doc.fillColor(INK).fontSize(6).font(FB)
-           .text(areaEmirate, M, y, { width: CW });
+           .text(ar(areaEmirate), M, y, { width: CW });
         y += 8;
       }
 
       // Zone
       if (order.zone_name) {
         doc.fillColor(LIGHT).fontSize(5).font(FR)
-           .text(`Zone: ${order.zone_name}`, M, y, { width: CW });
+           .text(`Zone: ${ar(order.zone_name)}`, M, y, { width: CW });
         y += 8;
       }
 
@@ -339,7 +348,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       doc.fillColor(GRAY).fontSize(5).font(FB)
          .text('NOTE:', M, y, { continued: true })
          .font(FR)
-         .text(` ${instrText}`, { width: CW });
+         .text(` ${ar(instrText)}`, { width: CW });
       y += 10;
     }
 

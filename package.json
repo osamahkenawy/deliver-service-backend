@@ -11,6 +11,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.999.0",
     "@aws-sdk/lib-storage": "^3.999.0",
+    "arabic-reshaper": "^1.1.0",
     "bcryptjs": "^2.4.3",
     "bwip-js": "^4.8.0",
     "cookie-parser": "^1.4.6",
