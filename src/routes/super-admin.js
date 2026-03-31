@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query, execute } from '../lib/database.js';
 import { config } from '../config.js';
-import { sendNotificationEmail } from '../lib/email.js';
+import { sendNotificationEmail, sendEmail, getLogoCidAttachment } from '../lib/email.js';
 
 const router = express.Router();
 
@@ -753,6 +753,135 @@ router.post('/tenants/:id/activate-plan', verifySuperAdmin, async (req, res) => 
   } catch (error) {
     console.error('Activate plan error:', error);
     res.status(500).json({ error: 'Failed to activate plan' });
+  }
+});
+
+// POST /super-admin/tenants/:id/send-welcome-email — Send welcome email to tenant owner
+router.post('/tenants/:id/send-welcome-email', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+
+    const [tenant] = await query('SELECT id, name, email, trial_ends_at, status FROM tenants WHERE id = ?', [tenantId]);
+    if (!tenant) return res.status(404).json({ success: false, message: 'Tenant not found' });
+
+    const [owner] = await query(
+      'SELECT id, full_name, email FROM users WHERE tenant_id = ? AND is_owner = 1 LIMIT 1',
+      [tenantId]
+    );
+    if (!owner) return res.status(404).json({ success: false, message: 'No owner user found for this tenant' });
+
+    const trialEnd = tenant.trial_ends_at ? new Date(tenant.trial_ends_at) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const trialDays = Math.max(1, Math.ceil((trialEnd - new Date()) / (1000 * 60 * 60 * 24)));
+    const trialEndFormatted = trialEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+    const frontendUrl = process.env.FRONTEND_URL || config.frontendUrl || 'https://dispatch.traseallo.com';
+    const loginUrl = `${frontendUrl}/login`;
+
+    const cidLogo = getLogoCidAttachment();
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f6f9;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f9;padding:40px 16px;">
+    <tr><td align="center">
+      <table width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;">
+        <tr>
+          <td align="center" style="padding:0 0 28px;">
+            <table cellpadding="0" cellspacing="0" style="display:inline-table;">
+              <tr>
+                <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
+                           box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
+                  <img src="${cidLogo.src}" alt="Traseallo" height="44"
+                       style="display:block;height:44px;width:auto;max-width:220px;" />
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
+                     box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="#f97316">&nbsp;</td></tr>
+            </table>
+            <table width="100%" cellpadding="0" cellspacing="0">
+              <tr>
+                <td style="padding:40px 40px 32px;">
+                  <h1 style="margin:0 0 4px;font-size:24px;font-weight:700;color:#111827;">Welcome to Traseallo! &#128640;</h1>
+                  <p style="margin:0 0 24px;font-size:15px;color:#6b7280;">Your ${trialDays}-day free trial has started</p>
+
+                  <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:20px;margin-bottom:24px;">
+                    <p style="margin:0 0 4px;font-size:13px;color:#1e40af;font-weight:600;">&#127881; TRIAL DETAILS</p>
+                    <table cellpadding="0" cellspacing="0" style="width:100%;margin-top:8px;">
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;width:120px;">Company</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${tenant.name}</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Admin</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${owner.full_name}</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Trial Period</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${trialDays} days</td></tr>
+                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Expires On</td><td style="padding:4px 0;font-size:14px;color:#dc2626;font-weight:700;">${trialEndFormatted}</td></tr>
+                    </table>
+                  </div>
+
+                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 16px;">
+                    Hi <strong>${owner.full_name}</strong>, your workspace <strong>${tenant.name}</strong> has been created!
+                  </p>
+                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 24px;">
+                    During your trial, you have <strong>full access</strong> to all features — create orders, add drivers, manage dispatch,
+                    use live map, generate reports, and more.
+                  </p>
+
+                  <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 8px;">
+                    <tr><td align="center">
+                      <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="#f97316">
+                        <tr>
+                          <td align="center" style="padding:14px 44px;border-radius:10px;" bgcolor="#f97316">
+                            <a href="${loginUrl}" style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
+                              Log In to Your Dashboard &#8594;
+                            </a>
+                          </td>
+                        </tr>
+                      </table>
+                    </td></tr>
+                  </table>
+
+                  <p style="margin:24px 0 0;font-size:13px;color:#6b7280;text-align:center;">
+                    Need help? Contact us at <a href="mailto:info@trasealla.com" style="color:#f97316;">info@trasealla.com</a>
+                    or WhatsApp <a href="https://wa.me/971503920037" style="color:#f97316;">+971 50 392 0037</a>
+                  </p>
+                </td>
+              </tr>
+            </table>
+            <table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #f1f5f9;">
+              <tr>
+                <td style="padding:20px 40px;text-align:center;">
+                  <p style="margin:0;font-size:12px;color:#9ca3af;">
+                    ${new Date().getFullYear()} &copy; Trasealla Solutions. All rights reserved.
+                  </p>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>`;
+
+    const result = await sendEmail({
+      to: owner.email,
+      subject: `Welcome to Traseallo — Your ${trialDays}-Day Free Trial Has Started`,
+      html,
+      fromName: 'Traseallo',
+      attachments: [cidLogo.attachment],
+    });
+
+    if (result.success) {
+      console.log(`[SuperAdmin] Welcome email sent to ${owner.email} for tenant ${tenantId}`);
+      res.json({ success: true, message: `Welcome email sent to ${owner.email}` });
+    } else {
+      res.status(500).json({ success: false, message: result.error || 'Failed to send email' });
+    }
+  } catch (error) {
+    console.error('Send welcome email error:', error);
+    res.status(500).json({ success: false, message: 'Failed to send welcome email' });
   }
 });
 
