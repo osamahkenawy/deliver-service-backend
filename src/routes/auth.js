@@ -53,7 +53,7 @@ router.post('/login', async (req, res) => {
     if (user.tenant_status === 'pending_verification') {
       return res.status(403).json({ success: false, message: 'Please verify your email before logging in. Check your inbox for the verification link.', code: 'EMAIL_NOT_VERIFIED' });
     }
-    if (user.email_verified === 0 && user.is_owner) {
+    if (!user.email_verified && user.is_owner) {
       return res.status(403).json({ success: false, message: 'Please verify your email before logging in. Check your inbox for the verification link.', code: 'EMAIL_NOT_VERIFIED' });
     }
 

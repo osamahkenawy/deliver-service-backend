@@ -744,6 +744,8 @@ router.post('/tenants/:id/activate-plan', verifySuperAdmin, async (req, res) => 
     // Activate tenant
     await execute("UPDATE tenants SET status = 'active' WHERE id = ?", [tenantId]);
     await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [tenantId]);
+    // Mark owner email as verified since super-admin approved this tenant
+    await execute('UPDATE users SET email_verified = 1 WHERE tenant_id = ? AND is_owner = 1', [tenantId]);
 
     console.log(`[SuperAdmin] Activated plan '${plan}' for tenant ${tenantId}`);
 

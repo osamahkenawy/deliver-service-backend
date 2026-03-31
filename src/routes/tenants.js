@@ -49,7 +49,7 @@ router.post('/register', async (req, res) => {
     const tenantResult = await execute(
       `INSERT INTO tenants (name, slug, subdomain, email, phone, industry, status, trial_ends_at) 
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [company_name, slug, slug, email, phone || null, industry || null, 'trial', trialEnds]
+      [company_name, slug, slug, email, phone || null, industry || null, 'pending_verification', trialEnds]
     );
     const tenantId = tenantResult.insertId;
     
