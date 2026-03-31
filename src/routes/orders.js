@@ -1348,10 +1348,12 @@ router.put('/:id', async (req, res) => {
     const VALID_ORDER_TYPES = ['standard', 'express', 'same_day', 'scheduled', 'return'];
     const VALID_CATEGORIES  = ['parcel', 'document', 'food', 'grocery', 'medicine', 'electronics', 'fragile', 'other'];
     const VALID_PAY_METHODS = ['cod', 'prepaid', 'credit', 'wallet'];
+    const VALID_EMIRATES    = ['Dubai','Abu Dhabi','Sharjah','Ajman','Umm Al Quwain','Ras Al Khaimah','Fujairah'];
 
     const _order_type = (!order_type || !VALID_ORDER_TYPES.includes(order_type)) ? 'standard' : order_type;
     const _category   = (!category   || !VALID_CATEGORIES.includes(category))    ? 'parcel'   : category;
     const _payment_method = (!payment_method || !VALID_PAY_METHODS.includes(payment_method)) ? 'cod' : payment_method;
+    const _recipient_emirate = (recipient_emirate && VALID_EMIRATES.includes(recipient_emirate)) ? recipient_emirate : 'Dubai';
 
     // Coerce numeric fields (same as POST)
     const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0    : parseFloat(cod_amount)   || 0;
@@ -1400,7 +1402,7 @@ router.put('/:id', async (req, res) => {
       [resolvedZoneId, _order_type, _category,
        sender_name || null, sender_phone || null, sender_address || null, sender_lat || null, sender_lng || null,
        recipient_name, recipient_phone, recipient_email || null,
-       recipient_address, recipient_area || null, recipient_emirate || 'Dubai', recipient_lat || null, recipient_lng || null,
+       recipient_address, recipient_area || null, _recipient_emirate, recipient_lat || null, recipient_lng || null,
        _weight_kg, dimensions || null, description || null, special_instructions || null, _payment_method,
        _cod_amount, _delivery_fee, _discount, fin.totalAmount,
        fin.commissionRate, fin.commissionAmount, fin.vatRate, fin.vatAmount, fin.platformFee, fin.netPayable,
