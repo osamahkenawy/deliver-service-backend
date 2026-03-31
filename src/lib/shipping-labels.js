@@ -15,6 +15,19 @@ import https from 'https';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// ── Arabic font support ───────────────────────────────────────
+const AMIRI_REGULAR = path.join(__dirname, '../../assets/fonts/Amiri-Regular.ttf');
+const AMIRI_BOLD = path.join(__dirname, '../../assets/fonts/Amiri-Bold.ttf');
+
+function hasArabic(str) {
+  if (!str) return false;
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(str);
+}
 
 // ── helpers ────────────────────────────────────────────────────
 function fetchImageBuffer(url) {
@@ -108,6 +121,10 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
   res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
   doc.pipe(res);
 
+  // Register Arabic-capable fonts (Amiri supports Arabic + Latin)
+  if (fs.existsSync(AMIRI_REGULAR)) doc.registerFont('Amiri', AMIRI_REGULAR);
+  if (fs.existsSync(AMIRI_BOLD)) doc.registerFont('Amiri-Bold', AMIRI_BOLD);
+
   // Pre-load tenant logo (try logo_url, then logo_url_white as fallback)
   let logoBuffer = null;
   if (template.show_logo) {
@@ -137,6 +154,13 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
 
     doc.rect(0, 0, W, H).fill(WHITE);
 
+    // Detect Arabic text → use Amiri font instead of Helvetica
+    const _txt = [order.sender_name, order.sender_address, order.recipient_name,
+      order.recipient_address, order.recipient_area, order.recipient_emirate,
+      order.zone_name, order.special_instructions, tenant?.name].filter(Boolean).join('');
+    const FR = hasArabic(_txt) ? 'Amiri' : 'Helvetica';
+    const FB = hasArabic(_txt) ? 'Amiri-Bold' : 'Helvetica-Bold';
+
     let y = M;
 
     // ─────────────────────────────────────────────────────────
@@ -147,17 +171,17 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       try { doc.image(logoBuffer, M, y, { height: 14 }); } catch (_) {}
       headerTextX = M + 36;
     }
-    doc.fillColor(INK).fontSize(7).font('Helvetica-Bold')
+    doc.fillColor(INK).fontSize(7).font(FB)
        .text(tenant?.name || 'Traseallo', headerTextX, y + 2);
 
     // Order number + date on right
     const createdDate = order.created_at
       ? new Date(order.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
       : '';
-    doc.fillColor(INK).fontSize(5.5).font('Helvetica-Bold')
+    doc.fillColor(INK).fontSize(5.5).font(FB)
        .text(order.order_number || '', RIGHT - 80, y, { width: 80, align: 'right' });
     if (createdDate) {
-      doc.fillColor(GRAY).fontSize(5).font('Helvetica')
+      doc.fillColor(GRAY).fontSize(5).font(FR)
          .text(createdDate, RIGHT - 80, y + 8, { width: 80, align: 'right' });
     }
 
@@ -191,7 +215,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       metaParts.push(`PKG ${order._package_sequence}/${order._total_packages}`);
     }
     if (metaParts.length > 0) {
-      doc.fillColor(GRAY).fontSize(5).font('Helvetica')
+      doc.fillColor(GRAY).fontSize(5).font(FR)
          .text(metaParts.join('   ·   '), M, y, { width: CW, align: 'left' });
       y += 10;
     }
@@ -200,16 +224,16 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
     // 4. FROM — simple two-line
     // ─────────────────────────────────────────────────────────
     if (template.show_sender) {
-      doc.fillColor(GRAY).fontSize(5).font('Helvetica-Bold')
+      doc.fillColor(GRAY).fontSize(5).font(FB)
          .text('FROM', M, y);
       y += 8;
       const senderName = order.sender_name || tenant?.name || '—';
       const senderPhone = order.sender_phone ? `  ·  ${order.sender_phone}` : '';
-      doc.fillColor(INK).fontSize(6).font('Helvetica-Bold')
+      doc.fillColor(INK).fontSize(6).font(FB)
          .text(senderName + senderPhone, M, y, { width: CW });
       y += 8;
       if (order.sender_address) {
-        doc.fillColor(GRAY).fontSize(5.5).font('Helvetica')
+        doc.fillColor(GRAY).fontSize(5.5).font(FR)
            .text(order.sender_address, M, y, { width: CW });
         y += 8;
       }
@@ -222,26 +246,26 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
     // 5. TO — clean section, no heavy box
     // ─────────────────────────────────────────────────────────
     if (template.show_recipient) {
-      doc.fillColor(GRAY).fontSize(5).font('Helvetica-Bold')
+      doc.fillColor(GRAY).fontSize(5).font(FB)
          .text('DELIVER TO', M, y);
       y += 8;
 
       // Recipient name
       const recipientName = order.recipient_name || '—';
-      doc.fillColor(INK).fontSize(8.5).font('Helvetica-Bold')
+      doc.fillColor(INK).fontSize(8.5).font(FB)
          .text(recipientName, M, y, { width: CW });
       y += doc.heightOfString(recipientName, { width: CW, fontSize: 8.5 }) + 2;
 
       // Phone
       if (order.recipient_phone) {
-        doc.fillColor(INK).fontSize(7).font('Helvetica')
+        doc.fillColor(INK).fontSize(7).font(FR)
            .text(order.recipient_phone, M, y, { width: CW });
         y += 10;
       }
 
       // Address
       if (order.recipient_address) {
-        doc.fillColor(GRAY).fontSize(6).font('Helvetica')
+        doc.fillColor(GRAY).fontSize(6).font(FR)
            .text(order.recipient_address, M, y, { width: CW, lineGap: 1 });
         y += doc.heightOfString(order.recipient_address, { width: CW, fontSize: 6 }) + 2;
       }
@@ -249,14 +273,14 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       // Area / Emirate
       const areaEmirate = [order.recipient_area, order.recipient_emirate].filter(Boolean).join(', ');
       if (areaEmirate) {
-        doc.fillColor(INK).fontSize(6).font('Helvetica-Bold')
+        doc.fillColor(INK).fontSize(6).font(FB)
            .text(areaEmirate, M, y, { width: CW });
         y += 8;
       }
 
       // Zone
       if (order.zone_name) {
-        doc.fillColor(LIGHT).fontSize(5).font('Helvetica')
+        doc.fillColor(LIGHT).fontSize(5).font(FR)
            .text(`Zone: ${order.zone_name}`, M, y, { width: CW });
         y += 8;
       }
@@ -275,7 +299,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       if (order.dimensions) details.push(order.dimensions);
       if (order.item_count) details.push(`${order.item_count} pcs`);
       if (details.length > 0) {
-        doc.fillColor(GRAY).fontSize(5.5).font('Helvetica')
+        doc.fillColor(GRAY).fontSize(5.5).font(FR)
            .text(details.join('   ·   '), M, y, { width: CW });
         y += 10;
       }
@@ -287,18 +311,18 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
     if (template.show_cod_badge && order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0) {
       const codAmount = `${order.currency || 'AED'} ${parseFloat(order.cod_amount).toFixed(2)}`;
 
-      doc.fillColor(GRAY).fontSize(5).font('Helvetica')
+      doc.fillColor(GRAY).fontSize(5).font(FR)
          .text('COLLECT ON DELIVERY', M, y);
       y += 7;
 
-      doc.fillColor(COD_COLOR).fontSize(9).font('Helvetica-Bold')
+      doc.fillColor(COD_COLOR).fontSize(9).font(FB)
          .text(`COD  ${codAmount}`, M, y, { width: CW });
       y += 13;
       hline(y);
       y += 6;
     } else if (order.payment_method && order.payment_method !== 'cod') {
       const pmText = (order.payment_method || '').toUpperCase();
-      doc.fillColor(INK).fontSize(5.5).font('Helvetica-Bold')
+      doc.fillColor(INK).fontSize(5.5).font(FB)
          .text(`PREPAID — ${pmText}`, M, y, { width: CW });
       y += 10;
       hline(y);
@@ -312,9 +336,9 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       const instrText = order.special_instructions.length > 140
         ? order.special_instructions.substring(0, 137) + '...'
         : order.special_instructions;
-      doc.fillColor(GRAY).fontSize(5).font('Helvetica-Bold')
+      doc.fillColor(GRAY).fontSize(5).font(FB)
          .text('NOTE:', M, y, { continued: true })
-         .font('Helvetica')
+         .font(FR)
          .text(` ${instrText}`, { width: CW });
       y += 10;
     }
@@ -332,7 +356,7 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
       if (qrPng) {
         try { doc.image(qrPng, qrX, qrY, { width: qrSize, height: qrSize }); } catch (_) {}
       }
-      doc.fillColor(LIGHT).fontSize(4).font('Helvetica')
+      doc.fillColor(LIGHT).fontSize(4).font(FR)
          .text('TRACK', qrX, qrY + qrSize + 1, { width: qrSize, align: 'center' });
     }
 
@@ -343,17 +367,17 @@ export async function generateShippingLabelPDF(res, { orders, tenant, template: 
     hline(footerY);
     const ftY = footerY + 3;
 
-    doc.fillColor(GRAY).fontSize(4.5).font('Helvetica')
+    doc.fillColor(GRAY).fontSize(4.5).font(FR)
        .text(order.order_number || '', M, ftY);
 
     const footerDate = order.created_at
       ? new Date(order.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })
       : '';
-    doc.fillColor(GRAY).fontSize(4.5).font('Helvetica')
+    doc.fillColor(GRAY).fontSize(4.5).font(FR)
        .text(footerDate, W / 2 - 25, ftY, { width: 50, align: 'center' });
 
     if (pageCount > 1) {
-      doc.fillColor(INK).fontSize(5).font('Helvetica-Bold')
+      doc.fillColor(INK).fontSize(5).font(FB)
          .text(`${idx + 1} / ${pageCount}`, RIGHT - 30, ftY, { width: 30, align: 'right' });
     }
   }
