@@ -598,7 +598,7 @@ router.post('/licenses/activate', async (req, res) => {
 
 function getPlanConfig(plan) {
   const plans = {
-    trial: { maxUsers: 5, features: { core_crm: true, basic_reports: true } },
+    trial: { maxUsers: 20, features: { core_crm: true, basic_reports: true, reports: true, workflows: true, campaigns: true, integrations: true, pipelines: 5 } },
     starter: { maxUsers: 999999, features: { core_crm: true, basic_reports: true, pipelines: 1 } },
     professional: { maxUsers: 999999, features: { core_crm: true, reports: true, workflows: true, campaigns: true, integrations: true, pipelines: 5 } },
     enterprise: { maxUsers: 999999, features: { all: true } },

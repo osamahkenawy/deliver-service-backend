@@ -28,17 +28,17 @@ const PLAN_LEVEL = {
 const PLAN_FEATURES = {
   trial: {
     route_optimization: true,
-    multi_stop: false,
-    max_stops_per_order: 1,
-    custom_sms_sender: false,
-    branded_tracking: false,
-    custom_stop_properties: 1,
-    photo_capture_limit: 5,
-    data_retention_days: 30,
-    customizable_manifests: false,
-    notification_quiet_hours: false,
-    actual_time_at_stop: false,
-    proof_of_custody: false,
+    multi_stop: true,
+    max_stops_per_order: 50,
+    custom_sms_sender: true,
+    branded_tracking: true,
+    custom_stop_properties: 3,
+    photo_capture_limit: 10,
+    data_retention_days: 365,
+    customizable_manifests: true,
+    notification_quiet_hours: true,
+    actual_time_at_stop: true,
+    proof_of_custody: true,
     personalized_onboarding: false,
     geofencing: false,
     api_access: true,
@@ -138,7 +138,7 @@ PLAN_FEATURES.professional = PLAN_FEATURES.growth;
 
 /* ── Plan-specific limits (used when DB plans table has no row) ── */
 const PLAN_LIMITS = {
-  trial:        { max_orders_per_month: 25,    max_users: 3,   max_drivers: 3   },
+  trial:        { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
   starter:      { max_orders_per_month: 1000,  max_users: 5,   max_drivers: 10  },
   growth:       { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
   professional: { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
