@@ -266,6 +266,20 @@ app.get('/api/file', (req, res) => {
   res.sendFile(resolved, err => { if (err) res.status(404).end(); });
 });
 
+// ── S3 file proxy — redirect to pre-signed URL for private S3 objects ──
+import { getSignedReadUrl } from './lib/s3.js';
+app.get('/api/s3-file/*', async (req, res) => {
+  try {
+    const key = req.params[0];
+    if (!key) return res.status(400).json({ success: false, message: 'S3 key required' });
+    const signedUrl = await getSignedReadUrl(key, 3600); // 1 hour expiry
+    return res.redirect(signedUrl);
+  } catch (err) {
+    console.error('S3 file proxy error:', err.message);
+    return res.status(404).json({ success: false, message: 'File not found' });
+  }
+});
+
 // ── Optional auth (parse JWT if present, so tenantMiddleware can resolve tenant from user) ──
 app.use(async (req, _res, next) => {
   try {

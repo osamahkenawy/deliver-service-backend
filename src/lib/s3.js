@@ -1,7 +1,8 @@
 /**
  * AWS S3 utilities — upload / get-url / delete
  */
-import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import path from 'path';
 import crypto from 'crypto';
 
@@ -35,7 +36,9 @@ export async function uploadToS3(body, folder, filename, contentType) {
     ContentType: contentType,
   }));
 
-  const url = `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;
+  // Return both the direct S3 URL and the key
+  // Routes will store the /api/s3-file/<key> proxy URL in DB for mobile access
+  const url = `/api/s3-file/${key}`;
   return { url, key };
 }
 
@@ -51,6 +54,16 @@ export async function deleteFromS3(key) {
  */
 export function s3Url(key) {
   return `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;
+}
+
+/**
+ * Generate a pre-signed GET URL (valid for 7 days by default)
+ * @param {string} key - S3 object key
+ * @param {number} [expiresIn=604800] - Expiry in seconds (default 7 days)
+ * @returns {Promise<string>}
+ */
+export async function getSignedReadUrl(key, expiresIn = 604800) {
+  return getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn });
 }
 
 export { BUCKET, REGION, s3 };

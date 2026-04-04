@@ -377,7 +377,12 @@ router.get('/audit-log/stats', verifySuperAdmin, async (req, res) => {
 // Get all plans (include landing pricing fields)
 router.get('/plans', verifySuperAdmin, async (req, res) => {
   try {
-    const plans = await query('SELECT * FROM plans ORDER BY sort_order ASC, price_aed ASC');
+    const plans = await query(`
+      SELECT p.*, COALESCE(sc.sub_count, 0) as subscriber_count
+      FROM plans p
+      LEFT JOIN (SELECT plan, COUNT(*) as sub_count FROM subscriptions WHERE status IN ('active','trialing') GROUP BY plan) sc ON sc.plan = p.slug
+      ORDER BY p.sort_order ASC, p.price_aed ASC
+    `);
     const parsed = (plans || []).map(p => {
       let features = p.features;
       if (typeof features === 'string') { try { features = JSON.parse(features); } catch { features = []; } }
@@ -436,6 +441,13 @@ router.post('/plans', verifySuperAdmin, async (req, res) => {
 // Delete plan
 router.delete('/plans/:id', verifySuperAdmin, async (req, res) => {
   try {
+    const plan = await query('SELECT slug FROM plans WHERE id = ?', [req.params.id]);
+    if (plan && plan[0]) {
+      const subs = await query('SELECT COUNT(*) as c FROM subscriptions WHERE plan = ? AND status IN ("active","trialing")', [plan[0].slug]);
+      if (subs[0]?.c > 0) {
+        return res.status(400).json({ error: `Cannot delete plan with ${subs[0].c} active subscription(s). Change their plans first.` });
+      }
+    }
     await execute('DELETE FROM plans WHERE id = ?', [req.params.id]);
     await logAudit(req, 'plan_deleted', 'plan', parseInt(req.params.id));
     res.json({ success: true });
@@ -475,6 +487,17 @@ router.get('/subscriptions', verifySuperAdmin, async (req, res) => {
 router.put('/subscriptions/:id', verifySuperAdmin, async (req, res) => {
   try {
     const { plan, status, max_users, price_monthly, price_yearly, billing_cycle, current_period_end } = req.body;
+
+    // If plan is being changed and max_users not explicitly set, pull from plan table
+    let resolvedMaxUsers = max_users;
+    let resolvedPrice = price_monthly;
+    if (plan && !max_users) {
+      const planRow = await query('SELECT max_users, price_aed FROM plans WHERE slug = ?', [plan]);
+      if (planRow && planRow[0]) {
+        resolvedMaxUsers = planRow[0].max_users;
+        if (!price_monthly) resolvedPrice = planRow[0].price_aed;
+      }
+    }
     
     await execute(`
       UPDATE subscriptions SET 
@@ -486,7 +509,15 @@ router.put('/subscriptions/:id', verifySuperAdmin, async (req, res) => {
         billing_cycle = COALESCE(?, billing_cycle),
         current_period_end = COALESCE(?, current_period_end)
       WHERE id = ?
-    `, [plan, status, max_users, price_monthly, price_yearly, billing_cycle, current_period_end, req.params.id]);
+    `, [plan, status, resolvedMaxUsers, resolvedPrice, price_yearly, billing_cycle, current_period_end, req.params.id]);
+
+    // Sync tenant plan field if plan changed
+    if (plan) {
+      const sub = await query('SELECT tenant_id FROM subscriptions WHERE id = ?', [req.params.id]);
+      if (sub && sub[0]) {
+        await execute('UPDATE tenants SET plan = ? WHERE id = ?', [plan, sub[0].tenant_id]);
+      }
+    }
 
     await logAudit(req, 'subscription_updated', 'subscription', parseInt(req.params.id), { plan, status });
     const updated = await query('SELECT * FROM subscriptions WHERE id = ?', [req.params.id]);

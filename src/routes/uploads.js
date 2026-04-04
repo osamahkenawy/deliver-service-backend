@@ -118,17 +118,17 @@ router.post('/drivers/:id/photo', driverPhoto.single('file'), async (req, res) =
   }
 });
 
-/* ── Helper: save base64 signature to disk ─────────────────── */
-function saveBase64Signature(base64DataUrl, orderId) {
+/* ── Helper: save base64 signature to S3 ─────────────────── */
+async function saveBase64Signature(base64DataUrl, orderId) {
   // Strip data URI prefix if present
   const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
   const buf = Buffer.from(base64Data, 'base64');
   // Limit to 5MB
   if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
   const filename = `sig_${orderId}_${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
-  const filePath = path.join(UPLOADS_DIR, 'signatures', filename);
-  fs.writeFileSync(filePath, buf);
-  return `/uploads/signatures/${filename}`;
+  // Upload to S3
+  const { url } = await uploadToS3(buf, 'signatures', filename, 'image/png');
+  return url;
 }
 
 /* ── POST /api/uploads/orders/:id/proof ────────────────────── */
@@ -141,7 +141,7 @@ router.post('/orders/:id/proof', proofPhoto.single('file'), async (req, res) => 
 
     // Handle base64 signature sent as JSON (from mobile driver app)
     if (!req.file && req.body?.signature) {
-      const url = saveBase64Signature(req.body.signature, req.params.id);
+      const url = await saveBase64Signature(req.body.signature, req.params.id);
       try {
         await execute('UPDATE orders SET signature_url = ? WHERE id = ? AND tenant_id = ?',
           [url, req.params.id, req.tenantId]);
@@ -193,9 +193,14 @@ router.post('/orders/:id/signature', signaturePhoto.single('file'), async (req, 
     let url;
     // Handle base64 signature sent as JSON (from mobile driver app)
     if (!req.file && req.body?.signature) {
-      url = saveBase64Signature(req.body.signature, req.params.id);
+      url = await saveBase64Signature(req.body.signature, req.params.id);
     } else if (req.file) {
-      url = `/uploads/signatures/${req.file.filename}`;
+      // Upload file to S3
+      const { url: s3Url } = await uploadToS3(
+        fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
+      );
+      url = s3Url;
+      fs.unlink(req.file.path, () => {});
     } else {
       return res.status(400).json({ success: false, message: 'No file or signature data provided' });
     }

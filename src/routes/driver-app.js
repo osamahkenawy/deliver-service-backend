@@ -37,6 +37,7 @@ import { query, execute } from '../lib/database.js';
 import { authMiddleware, generateToken } from '../middleware/auth.js';
 import { loadSubscription } from '../middleware/plan-gate.js';
 import { recordDriverEarning } from '../lib/financial.js';
+import { uploadToS3 } from '../lib/s3.js';
 
 const router = express.Router();
 
@@ -74,15 +75,15 @@ const signatureUpload = makeUpload('signatures', 5);
 const stopProofUpload = makeUpload('stop-proofs', 10);
 const avatarUpload    = makeUpload('drivers', 5);
 
-/* ── Helper: save base64 signature to disk ─────────────────── */
-function saveBase64Signature(base64DataUrl, id) {
+/* ── Helper: save base64 signature to S3 ───────────────────── */
+async function saveBase64Signature(base64DataUrl, id) {
   const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
   const buf = Buffer.from(base64Data, 'base64');
   if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
   const filename = `sig_${id}_${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
-  const filePath = path.join(UPLOADS_DIR, 'signatures', filename);
-  fs.writeFileSync(filePath, buf);
-  return `/uploads/signatures/${filename}`;
+  // Upload to S3
+  const { url } = await uploadToS3(buf, 'signatures', filename, 'image/png');
+  return url;
 }
 
 /* ── Helper: resolve driver record from JWT user ────────────── */
@@ -1692,9 +1693,15 @@ router.post('/orders/:orderId/signature', signatureUpload.single('file'), async 
     let url;
     // Handle base64 signature sent as JSON (from mobile driver app)
     if (!req.file && req.body?.signature) {
-      url = saveBase64Signature(req.body.signature, req.params.orderId);
+      url = await saveBase64Signature(req.body.signature, req.params.orderId);
     } else if (req.file) {
-      url = `/uploads/signatures/${req.file.filename}`;
+      // Upload file to S3
+      const { url: s3Url } = await uploadToS3(
+        fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
+      );
+      url = s3Url;
+      // Clean up local file
+      fs.unlink(req.file.path, () => {});
     } else {
       return res.status(400).json({ success: false, message: 'No file or signature data provided' });
     }
@@ -1777,9 +1784,13 @@ router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (r
 
     let url;
     if (!req.file && req.body?.signature) {
-      url = saveBase64Signature(req.body.signature, req.params.stopId);
+      url = await saveBase64Signature(req.body.signature, req.params.stopId);
     } else if (req.file) {
-      url = `/uploads/signatures/${req.file.filename}`;
+      const { url: s3Url } = await uploadToS3(
+        fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
+      );
+      url = s3Url;
+      fs.unlink(req.file.path, () => {});
     } else {
       return res.status(400).json({ success: false, message: 'No file or signature data provided' });
     }
