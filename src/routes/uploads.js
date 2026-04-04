@@ -118,7 +118,10 @@ router.post('/drivers/:id/photo', driverPhoto.single('file'), async (req, res) =
   }
 });
 
-/* ── Helper: save base64 signature to S3 ─────────────────── */
+/* ── Helper: check if S3 is configured ───────────────── */
+const isS3Configured = () => !!(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
+
+/* ── Helper: save base64 signature (S3 with local fallback) ─ */
 async function saveBase64Signature(base64DataUrl, orderId) {
   // Strip data URI prefix if present
   const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
@@ -126,9 +129,18 @@ async function saveBase64Signature(base64DataUrl, orderId) {
   // Limit to 5MB
   if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
   const filename = `sig_${orderId}_${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
-  // Upload to S3
-  const { url } = await uploadToS3(buf, 'signatures', filename, 'image/png');
-  return url;
+  // Try S3 first; fall back to local disk
+  if (isS3Configured()) {
+    try {
+      const { url } = await uploadToS3(buf, 'signatures', filename, 'image/png');
+      return url;
+    } catch (s3Err) {
+      console.warn('[Uploads] S3 signature upload failed, falling back to local:', s3Err.message);
+    }
+  }
+  const localPath = path.join(UPLOADS_DIR, 'signatures', filename);
+  fs.writeFileSync(localPath, buf);
+  return `/uploads/signatures/${filename}`;
 }
 
 /* ── POST /api/uploads/orders/:id/proof ────────────────────── */
@@ -195,12 +207,21 @@ router.post('/orders/:id/signature', signaturePhoto.single('file'), async (req, 
     if (!req.file && req.body?.signature) {
       url = await saveBase64Signature(req.body.signature, req.params.id);
     } else if (req.file) {
-      // Upload file to S3
-      const { url: s3Url } = await uploadToS3(
-        fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
-      );
-      url = s3Url;
-      fs.unlink(req.file.path, () => {});
+      // Try S3; fall back to local
+      if (isS3Configured()) {
+        try {
+          const { url: s3Url } = await uploadToS3(
+            fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
+          );
+          url = s3Url;
+          fs.unlink(req.file.path, () => {});
+        } catch (s3Err) {
+          console.warn('[Uploads] S3 signature file upload failed, using local:', s3Err.message);
+          url = `/uploads/signatures/${req.file.filename}`;
+        }
+      } else {
+        url = `/uploads/signatures/${req.file.filename}`;
+      }
     } else {
       return res.status(400).json({ success: false, message: 'No file or signature data provided' });
     }

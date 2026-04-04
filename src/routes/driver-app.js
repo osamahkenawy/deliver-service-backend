@@ -75,15 +75,63 @@ const signatureUpload = makeUpload('signatures', 5);
 const stopProofUpload = makeUpload('stop-proofs', 10);
 const avatarUpload    = makeUpload('drivers', 5);
 
-/* ── Helper: save base64 signature to S3 ───────────────────── */
+/* ── Helper: check if S3 is configured ─────────────────────── */
+const isS3Configured = () => !!(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
+
+/* ── Helper: ensure delivery_photos table exists ─────────── */
+let deliveryPhotosTableReady = false;
+async function ensureDeliveryPhotosTable() {
+  if (deliveryPhotosTableReady) return;
+  try {
+    await execute(`
+      CREATE TABLE IF NOT EXISTS delivery_photos (
+        id            INT AUTO_INCREMENT PRIMARY KEY,
+        tenant_id     INT NOT NULL,
+        order_id      INT NOT NULL,
+        stop_id       INT DEFAULT NULL,
+        driver_id     INT NOT NULL,
+        photo_url     VARCHAR(500) NOT NULL,
+        photo_type    ENUM('proof_of_delivery','pickup_proof','damage','other') DEFAULT 'proof_of_delivery',
+        caption       VARCHAR(255) DEFAULT NULL,
+        lat           DECIMAL(10,7) DEFAULT NULL,
+        lng           DECIMAL(10,7) DEFAULT NULL,
+        uploaded_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_dp_tenant_order (tenant_id, order_id),
+        INDEX idx_dp_stop (stop_id),
+        INDEX idx_dp_driver (driver_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    deliveryPhotosTableReady = true;
+  } catch (e) {
+    // Table might already exist — that's fine
+    if (e.code === 'ER_TABLE_EXISTS_ERROR' || e.errno === 1050) {
+      deliveryPhotosTableReady = true;
+    } else {
+      console.error('[DriverApp] Failed to create delivery_photos table:', e.message);
+    }
+  }
+}
+
+/* ── Helper: save base64 signature (S3 with local fallback) ── */
 async function saveBase64Signature(base64DataUrl, id) {
   const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
   const buf = Buffer.from(base64Data, 'base64');
   if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
   const filename = `sig_${id}_${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
-  // Upload to S3
-  const { url } = await uploadToS3(buf, 'signatures', filename, 'image/png');
-  return url;
+
+  // Try S3 first; fall back to local disk if credentials are missing
+  if (isS3Configured()) {
+    try {
+      const { url } = await uploadToS3(buf, 'signatures', filename, 'image/png');
+      return url;
+    } catch (s3Err) {
+      console.warn('[DriverApp] S3 signature upload failed, falling back to local:', s3Err.message);
+    }
+  }
+  // Local fallback: save to uploads/signatures/
+  const localPath = path.join(UPLOADS_DIR, 'signatures', filename);
+  fs.writeFileSync(localPath, buf);
+  return `/uploads/signatures/${filename}`;
 }
 
 /* ── Helper: resolve driver record from JWT user ────────────── */
@@ -1637,6 +1685,8 @@ router.post('/orders/:orderId/proof-photo', proofUpload.single('file'), async (r
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
+    await ensureDeliveryPhotosTable();
+
     // Plan-based photo limit
     const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
     const [countRow] = await query(
@@ -1671,7 +1721,7 @@ router.post('/orders/:orderId/proof-photo', proofUpload.single('file'), async (r
     return res.json({ success: true, url, photos, limit: photoLimit, count: photos.length, message: 'Proof photo uploaded' });
   } catch (err) {
     console.error('[DriverApp] proof-photo upload error:', err);
-    return res.status(500).json({ success: false, message: 'Photo upload failed' });
+    return res.status(500).json({ success: false, message: err.message || 'Photo upload failed' });
   }
 });
 
@@ -1695,13 +1745,21 @@ router.post('/orders/:orderId/signature', signatureUpload.single('file'), async 
     if (!req.file && req.body?.signature) {
       url = await saveBase64Signature(req.body.signature, req.params.orderId);
     } else if (req.file) {
-      // Upload file to S3
-      const { url: s3Url } = await uploadToS3(
-        fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
-      );
-      url = s3Url;
-      // Clean up local file
-      fs.unlink(req.file.path, () => {});
+      // Try S3 first, fall back to local
+      if (isS3Configured()) {
+        try {
+          const { url: s3Url } = await uploadToS3(
+            fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
+          );
+          url = s3Url;
+          fs.unlink(req.file.path, () => {});
+        } catch (s3Err) {
+          console.warn('[DriverApp] S3 signature file upload failed, using local:', s3Err.message);
+          url = `/uploads/signatures/${req.file.filename}`;
+        }
+      } else {
+        url = `/uploads/signatures/${req.file.filename}`;
+      }
     } else {
       return res.status(400).json({ success: false, message: 'No file or signature data provided' });
     }
@@ -1710,6 +1768,7 @@ router.post('/orders/:orderId/signature', signatureUpload.single('file'), async 
 
     return res.json({ success: true, url, message: 'Signature uploaded' });
   } catch (err) {
+    console.error('[DriverApp] order signature upload error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Signature upload failed' });
   }
 });
@@ -1730,6 +1789,8 @@ router.post('/stops/:stopId/proof-photo', stopProofUpload.single('file'), async 
       [req.params.stopId, req.tenantId, driver.id]
     );
     if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
+
+    await ensureDeliveryPhotosTable();
 
     // Plan-based photo limit per stop
     const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
@@ -1762,7 +1823,7 @@ router.post('/stops/:stopId/proof-photo', stopProofUpload.single('file'), async 
     return res.json({ success: true, url, photos, limit: photoLimit, count: photos.length, message: 'Stop proof photo uploaded' });
   } catch (err) {
     console.error('[DriverApp] stop proof-photo upload error:', err);
-    return res.status(500).json({ success: false, message: 'Photo upload failed' });
+    return res.status(500).json({ success: false, message: err.message || 'Photo upload failed' });
   }
 });
 
@@ -1786,11 +1847,20 @@ router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (r
     if (!req.file && req.body?.signature) {
       url = await saveBase64Signature(req.body.signature, req.params.stopId);
     } else if (req.file) {
-      const { url: s3Url } = await uploadToS3(
-        fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
-      );
-      url = s3Url;
-      fs.unlink(req.file.path, () => {});
+      if (isS3Configured()) {
+        try {
+          const { url: s3Url } = await uploadToS3(
+            fs.readFileSync(req.file.path), 'signatures', req.file.filename, req.file.mimetype || 'image/png'
+          );
+          url = s3Url;
+          fs.unlink(req.file.path, () => {});
+        } catch (s3Err) {
+          console.warn('[DriverApp] S3 stop signature upload failed, using local:', s3Err.message);
+          url = `/uploads/signatures/${req.file.filename}`;
+        }
+      } else {
+        url = `/uploads/signatures/${req.file.filename}`;
+      }
     } else {
       return res.status(400).json({ success: false, message: 'No file or signature data provided' });
     }
@@ -1799,6 +1869,7 @@ router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (r
 
     return res.json({ success: true, url, message: 'Stop signature uploaded' });
   } catch (err) {
+    console.error('[DriverApp] stop signature upload error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Signature upload failed' });
   }
 });
@@ -1818,6 +1889,8 @@ router.get('/orders/:orderId/photos', async (req, res) => {
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    await ensureDeliveryPhotosTable();
 
     const photos = await query(
       'SELECT id, photo_url, photo_type, caption, stop_id, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ? ORDER BY uploaded_at ASC',
@@ -1848,6 +1921,8 @@ router.get('/stops/:stopId/photos', async (req, res) => {
     );
     if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
 
+    await ensureDeliveryPhotosTable();
+
     const photos = await query(
       'SELECT id, photo_url, photo_type, caption, lat, lng, uploaded_at FROM delivery_photos WHERE stop_id = ? ORDER BY uploaded_at ASC',
       [stop.id]
@@ -1867,6 +1942,7 @@ router.get('/stops/:stopId/photos', async (req, res) => {
  */
 router.delete('/photos/:photoId', async (req, res) => {
   try {
+    await ensureDeliveryPhotosTable();
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
