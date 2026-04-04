@@ -31,6 +31,7 @@ import express from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware, generateToken } from '../middleware/auth.js';
@@ -72,6 +73,17 @@ const proofUpload     = makeUpload('proofs', 10);
 const signatureUpload = makeUpload('signatures', 5);
 const stopProofUpload = makeUpload('stop-proofs', 10);
 const avatarUpload    = makeUpload('drivers', 5);
+
+/* ── Helper: save base64 signature to disk ─────────────────── */
+function saveBase64Signature(base64DataUrl, id) {
+  const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
+  const buf = Buffer.from(base64Data, 'base64');
+  if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
+  const filename = `sig_${id}_${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
+  const filePath = path.join(UPLOADS_DIR, 'signatures', filename);
+  fs.writeFileSync(filePath, buf);
+  return `/uploads/signatures/${filename}`;
+}
 
 /* ── Helper: resolve driver record from JWT user ────────────── */
 async function getDriver(req) {
@@ -1668,7 +1680,6 @@ router.post('/orders/:orderId/proof-photo', proofUpload.single('file'), async (r
  */
 router.post('/orders/:orderId/signature', signatureUpload.single('file'), async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
@@ -1678,12 +1689,21 @@ router.post('/orders/:orderId/signature', signatureUpload.single('file'), async 
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    const url = `/uploads/signatures/${req.file.filename}`;
+    let url;
+    // Handle base64 signature sent as JSON (from mobile driver app)
+    if (!req.file && req.body?.signature) {
+      url = saveBase64Signature(req.body.signature, req.params.orderId);
+    } else if (req.file) {
+      url = `/uploads/signatures/${req.file.filename}`;
+    } else {
+      return res.status(400).json({ success: false, message: 'No file or signature data provided' });
+    }
+
     await execute('UPDATE orders SET signature_url = ? WHERE id = ?', [url, order.id]);
 
     return res.json({ success: true, url, message: 'Signature uploaded' });
   } catch (err) {
-    return res.status(500).json({ success: false, message: 'Signature upload failed' });
+    return res.status(500).json({ success: false, message: err.message || 'Signature upload failed' });
   }
 });
 
@@ -1745,7 +1765,6 @@ router.post('/stops/:stopId/proof-photo', stopProofUpload.single('file'), async 
  */
 router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
@@ -1756,12 +1775,20 @@ router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (r
     );
     if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
 
-    const url = `/uploads/signatures/${req.file.filename}`;
+    let url;
+    if (!req.file && req.body?.signature) {
+      url = saveBase64Signature(req.body.signature, req.params.stopId);
+    } else if (req.file) {
+      url = `/uploads/signatures/${req.file.filename}`;
+    } else {
+      return res.status(400).json({ success: false, message: 'No file or signature data provided' });
+    }
+
     await execute('UPDATE order_stops SET signature_url = ? WHERE id = ?', [url, stop.id]);
 
     return res.json({ success: true, url, message: 'Stop signature uploaded' });
   } catch (err) {
-    return res.status(500).json({ success: false, message: 'Signature upload failed' });
+    return res.status(500).json({ success: false, message: err.message || 'Signature upload failed' });
   }
 });
 

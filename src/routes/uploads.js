@@ -2,6 +2,7 @@ import express from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { uploadToS3 } from '../lib/s3.js';
@@ -117,14 +118,43 @@ router.post('/drivers/:id/photo', driverPhoto.single('file'), async (req, res) =
   }
 });
 
+/* ── Helper: save base64 signature to disk ─────────────────── */
+function saveBase64Signature(base64DataUrl, orderId) {
+  // Strip data URI prefix if present
+  const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
+  const buf = Buffer.from(base64Data, 'base64');
+  // Limit to 5MB
+  if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
+  const filename = `sig_${orderId}_${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
+  const filePath = path.join(UPLOADS_DIR, 'signatures', filename);
+  fs.writeFileSync(filePath, buf);
+  return `/uploads/signatures/${filename}`;
+}
+
 /* ── POST /api/uploads/orders/:id/proof ────────────────────── */
 router.post('/orders/:id/proof', proofPhoto.single('file'), async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const [order] = await query(
       'SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    // Handle base64 signature sent as JSON (from mobile driver app)
+    if (!req.file && req.body?.signature) {
+      const url = saveBase64Signature(req.body.signature, req.params.id);
+      try {
+        await execute('UPDATE orders SET signature_url = ? WHERE id = ? AND tenant_id = ?',
+          [url, req.params.id, req.tenantId]);
+      } catch (colErr) {
+        await execute(
+          `UPDATE orders SET notes = CONCAT(COALESCE(notes,''), '\nSignature: ', ?) WHERE id = ? AND tenant_id = ?`,
+          [url, req.params.id, req.tenantId]
+        );
+      }
+      return res.json({ success: true, url, message: 'Signature uploaded' });
+    }
+
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const url = `/uploads/proofs/${req.file.filename}`;
     await execute('UPDATE orders SET proof_of_delivery_url = ? WHERE id = ? AND tenant_id = ?',
       [url, req.params.id, req.tenantId]);
@@ -155,18 +185,25 @@ router.post('/stops/:stopId/proof', stopProofPhoto.single('file'), async (req, r
 /* ── POST /api/uploads/orders/:id/signature — Recipient signature capture ── */
 router.post('/orders/:id/signature', signaturePhoto.single('file'), async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const [order] = await query(
       'SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    const url = `/uploads/signatures/${req.file.filename}`;
-    // Store signature URL — try signature_url column first, fall back to notes if column missing
+
+    let url;
+    // Handle base64 signature sent as JSON (from mobile driver app)
+    if (!req.file && req.body?.signature) {
+      url = saveBase64Signature(req.body.signature, req.params.id);
+    } else if (req.file) {
+      url = `/uploads/signatures/${req.file.filename}`;
+    } else {
+      return res.status(400).json({ success: false, message: 'No file or signature data provided' });
+    }
+
     try {
       await execute('UPDATE orders SET signature_url = ? WHERE id = ? AND tenant_id = ?',
         [url, req.params.id, req.tenantId]);
     } catch (colErr) {
-      // Column may not exist yet — store in notes as fallback
       await execute(
         `UPDATE orders SET notes = CONCAT(COALESCE(notes,''), '\nSignature: ', ?) WHERE id = ? AND tenant_id = ?`,
         [url, req.params.id, req.tenantId]
