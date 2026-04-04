@@ -61,16 +61,27 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
       } catch (_) { order.stops = []; }
     }
 
-    // Quick stats — today
+    // Quick stats — today (active = all current, delivered/failed/revenue = today by delivered_at/failed_at)
     const [statsRow] = await query(
       `SELECT
-        SUM(status IN ('assigned','accepted','picked_up','in_transit')) as active,
-        SUM(status = 'delivered') as delivered_today,
-        SUM(status = 'failed') as failed_today,
-        SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END) as revenue_today
-       FROM orders WHERE driver_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
+        SUM(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 ELSE 0 END) as active,
+        SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN 1 ELSE 0 END) as delivered_today,
+        SUM(CASE WHEN status = 'failed' AND DATE(failed_at) = CURDATE() THEN 1 ELSE 0 END) as failed_today,
+        SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN delivery_fee ELSE 0 END) as revenue_today
+       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
       [driver.id, req.tenantId]
     );
+
+    // Use driver_earnings for accurate today revenue if available
+    let todayEarnings = 0;
+    try {
+      const [earnRow] = await query(
+        `SELECT COALESCE(SUM(net_amount), 0) as total FROM driver_earnings WHERE driver_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
+        [driver.id, req.tenantId]
+      );
+      if (parseFloat(earnRow?.total) > 0) todayEarnings = parseFloat(earnRow.total);
+    } catch (_) {}
+    if (todayEarnings > 0) statsRow.revenue_today = todayEarnings;
 
     // All-time stats
     const [allTime] = await query(
@@ -82,6 +93,15 @@ router.get('/my-orders', authMiddleware, async (req, res) => {
        FROM orders WHERE driver_id = ? AND tenant_id = ?`,
       [driver.id, req.tenantId]
     );
+
+    // Use driver_earnings for accurate all-time revenue if available
+    try {
+      const [allEarn] = await query(
+        `SELECT COALESCE(SUM(net_amount), 0) as total FROM driver_earnings WHERE driver_id = ? AND tenant_id = ?`,
+        [driver.id, req.tenantId]
+      );
+      if (parseFloat(allEarn?.total) > 0) allTime.total_revenue = parseFloat(allEarn.total);
+    } catch (_) {}
 
     // Tab counts — all-time counts matching actually displayed orders per tab
     const [tabCounts] = await query(

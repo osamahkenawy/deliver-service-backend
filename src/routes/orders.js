@@ -6,7 +6,7 @@ import { sendSMS, interpolate } from '../lib/sms.js';
 import { notifyOrderStatus } from '../lib/notify.js';
 import { dispatchWebhook, orderStatusToEvent } from '../lib/webhook-dispatcher.js';
 import { createInvoiceFromOrder } from './invoices.js';
-import { getFinancialConfig, computeOrderFinancials } from '../lib/financial.js';
+import { getFinancialConfig, computeOrderFinancials, recordDriverEarning } from '../lib/financial.js';
 import { generateShippingLabelPDF } from '../lib/shipping-labels.js';
 import { checkLimit as checkLimitFn, getUsageStats } from '../middleware/plan-gate.js';
 import { detectZone } from '../lib/zone-detect.js';
@@ -1021,6 +1021,13 @@ router.patch('/:id/status', async (req, res) => {
     // If delivered, increment driver total and auto-mark COD as collected
     if (status === 'delivered' && order.driver_id) {
       await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [order.driver_id]);
+
+      // #201 — Auto-record driver earning
+      recordDriverEarning({
+        tenantId: req.tenantId, driverId: order.driver_id, orderId: order.id,
+        deliveryFee: parseFloat(order.delivery_fee) || 0,
+        codAmount: parseFloat(order.cod_amount) || 0,
+      }).catch(e => console.error('[Orders] earning record error:', e.message));
     }
     if (status === 'delivered' && order.payment_method === 'cod') {
       await execute('UPDATE orders SET cod_collected = 1 WHERE id = ? AND tenant_id = ?', [order.id, req.tenantId]);

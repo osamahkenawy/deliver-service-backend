@@ -9,7 +9,7 @@
  *   #61 — VAT Auto-Application
  *   #62 — Net Merchant Payout Calculation
  */
-import { query } from './database.js';
+import { query, execute } from './database.js';
 
 /**
  * Load financial config for a tenant from the settings table.
@@ -17,7 +17,7 @@ import { query } from './database.js';
  */
 export async function getFinancialConfig(tenantId) {
   const rows = await query(
-    "SELECT `key`, `value`, `type` FROM settings WHERE tenant_id = ? AND `key` IN ('platform_commission_percent','vat_enabled','vat_rate','vat_number','apply_vat_on_delivery_fee','apply_vat_on_cod','driver_commission_percent','payment_gateway_fee_pct','free_delivery_min_order','late_settlement_fee_pct')",
+    "SELECT `key`, `value`, `type` FROM settings WHERE tenant_id = ? AND `key` IN ('platform_commission_percent','vat_enabled','vat_rate','vat_number','apply_vat_on_delivery_fee','apply_vat_on_cod','driver_commission_percent','payment_gateway_fee_pct','free_delivery_min_order','late_settlement_fee_pct','driver_earning_type','driver_earning_rate','driver_earning_cod_pct')",
     [tenantId]
   );
 
@@ -46,6 +46,10 @@ export async function getFinancialConfig(tenantId) {
     freeDeliveryMinOrder: parsed.free_delivery_min_order ?? 0,
     // #109 — late settlement fee
     lateSettlementFeePct: parsed.late_settlement_fee_pct ?? 0,
+    // #201 — driver earning config
+    driverEarningType: parsed.driver_earning_type ?? 'fixed',        // 'fixed' | 'percentage'
+    driverEarningRate: parsed.driver_earning_rate ?? 0,              // fixed AED amount or % of delivery fee
+    driverEarningCodPct: parsed.driver_earning_cod_pct ?? 0,        // % of COD amount driver earns (usually 0)
   };
 }
 
@@ -231,4 +235,80 @@ export async function getTieredCommissionRate(tenantId, clientId) {
     if (tiers.length) return parseFloat(tiers[0].rate);
   } catch { /* table may not exist */ }
   return null;
+}
+
+/**
+ * #201 — Compute how much a driver earns for a single delivery.
+ *
+ * Earning types:
+ *   'fixed'      — flat rate per delivery (e.g. AED 17 per order)
+ *   'percentage'  — % of the order's delivery fee
+ *
+ * @param {object} params
+ * @param {number} params.deliveryFee — the order's delivery fee
+ * @param {number} params.codAmount   — COD amount (driver may earn % of COD handling)
+ * @param {object} params.config      — from getFinancialConfig()
+ * @returns {{ baseAmount: number, codBonus: number, netEarning: number }}
+ */
+export function computeDriverEarning({ deliveryFee = 0, codAmount = 0, config }) {
+  const type = config.driverEarningType || 'fixed';
+  const rate = parseFloat(config.driverEarningRate) || 0;
+  const codPct = parseFloat(config.driverEarningCodPct) || 0;
+
+  let baseAmount = 0;
+  if (type === 'percentage') {
+    // Driver earns a percentage of the delivery fee
+    baseAmount = rate > 0 ? Math.round(deliveryFee * (rate / 100) * 100) / 100 : 0;
+  } else {
+    // Fixed amount per delivery
+    baseAmount = rate;
+  }
+
+  // Optional COD handling bonus (% of COD amount)
+  const codBonus = codPct > 0 && codAmount > 0
+    ? Math.round(codAmount * (codPct / 100) * 100) / 100
+    : 0;
+
+  const netEarning = Math.round((baseAmount + codBonus) * 100) / 100;
+
+  return { baseAmount, codBonus, netEarning };
+}
+
+/**
+ * #201 — Auto-record a driver earning when an order is delivered.
+ * Skips if earning already exists for this order+driver, or if rate is 0.
+ *
+ * @param {object} params
+ * @param {number} params.tenantId
+ * @param {number} params.driverId
+ * @param {number} params.orderId
+ * @param {number} params.deliveryFee
+ * @param {number} params.codAmount
+ * @returns {Promise<{ id: number, net_amount: number }|null>}
+ */
+export async function recordDriverEarning({ tenantId, driverId, orderId, deliveryFee = 0, codAmount = 0 }) {
+  try {
+    // Check if earning already recorded for this order
+    const [existing] = await query(
+      'SELECT id FROM driver_earnings WHERE order_id = ? AND driver_id = ? AND tenant_id = ?',
+      [orderId, driverId, tenantId]
+    );
+    if (existing) return null; // already recorded
+
+    const config = await getFinancialConfig(tenantId);
+    const { baseAmount, codBonus, netEarning } = computeDriverEarning({ deliveryFee, codAmount, config });
+
+    if (netEarning <= 0) return null; // no earning configured
+
+    const result = await execute(
+      `INSERT INTO driver_earnings (tenant_id, driver_id, order_id, earning_type, base_amount, bonus, deductions, net_amount, status)
+       VALUES (?, ?, ?, 'delivery', ?, ?, 0, ?, 'pending')`,
+      [tenantId, driverId, orderId, baseAmount, codBonus, netEarning]
+    );
+
+    return { id: result.insertId, net_amount: netEarning };
+  } catch (e) {
+    console.error('[recordDriverEarning] Error:', e.message);
+    return null;
+  }
 }

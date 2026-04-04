@@ -35,6 +35,7 @@ import bcrypt from 'bcryptjs';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware, generateToken } from '../middleware/auth.js';
 import { loadSubscription } from '../middleware/plan-gate.js';
+import { recordDriverEarning } from '../lib/financial.js';
 
 const router = express.Router();
 
@@ -574,6 +575,15 @@ router.get('/dashboard', async (req, res) => {
        FROM orders WHERE driver_id = ? AND tenant_id = ?`,
       [driver.id, req.tenantId]
     );
+
+    // Use driver_earnings for accurate earned_today if available
+    try {
+      const [earnRow] = await query(
+        `SELECT COALESCE(SUM(net_amount), 0) as total FROM driver_earnings WHERE driver_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
+        [driver.id, req.tenantId]
+      );
+      if (parseFloat(earnRow?.total) > 0) today.earned_today = parseFloat(earnRow.total);
+    } catch (_) {}
 
     // Pending pickup count
     const [pickups] = await query(
@@ -1305,6 +1315,17 @@ router.post('/stops/:stopId/complete', async (req, res) => {
         'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
         [stop.order_id, 'delivered', req.user.id, 'All stops completed', lat || null, lng || null]
       );
+
+      // #201 — Auto-record driver earning
+      const [orderForEarning] = await query(
+        'SELECT delivery_fee, cod_amount FROM orders WHERE id = ?', [stop.order_id]
+      ).catch(() => [{}]);
+      recordDriverEarning({
+        tenantId: req.tenantId, driverId: driver.id, orderId: stop.order_id,
+        deliveryFee: parseFloat(orderForEarning?.delivery_fee) || 0,
+        codAmount: parseFloat(orderForEarning?.cod_amount) || 0,
+      }).catch(e => console.error('[DriverApp] stop earning error:', e.message));
+
       // Release driver
       const [activeCount] = await query(
         "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
@@ -1971,7 +1992,7 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
     const { signature_url, proof_photo_url, cod_collected, notes, lat, lng } = req.body;
 
     const [order] = await query(
-      "SELECT id, status, payment_method, cod_amount FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
+      "SELECT id, status, payment_method, cod_amount, delivery_fee FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
@@ -2002,6 +2023,13 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
 
     // Update driver stats
     await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [driver.id]);
+
+    // #201 — Auto-record driver earning
+    recordDriverEarning({
+      tenantId: req.tenantId, driverId: driver.id, orderId: order.id,
+      deliveryFee: parseFloat(order.delivery_fee) || 0,
+      codAmount: parseFloat(order.cod_amount) || 0,
+    }).catch(e => console.error('[DriverApp] earning record error:', e.message));
 
     // Release driver if no more active orders
     const [activeCount] = await query(
@@ -2421,7 +2449,8 @@ router.get('/earnings', async (req, res) => {
 
 /**
  * GET /api/driver-app/earnings/daily
- * Daily earnings breakdown
+ * Daily earnings breakdown — uses driver_earnings table for actual driver earnings,
+ * falls back to delivery_fee if no earnings recorded yet.
  */
 router.get('/earnings/daily', async (req, res) => {
   try {
@@ -2430,18 +2459,41 @@ router.get('/earnings/daily', async (req, res) => {
 
     const { days = 30 } = req.query;
 
-    const rows = await query(
-      `SELECT DATE(delivered_at) as date,
-              COUNT(*) as deliveries,
-              COALESCE(SUM(delivery_fee), 0) as earned,
-              COALESCE(SUM(CASE WHEN payment_method = 'cod' THEN cod_amount ELSE 0 END), 0) as cod_collected
-       FROM orders
-       WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered'
-         AND delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-       GROUP BY DATE(delivered_at)
-       ORDER BY date DESC`,
-      [driver.id, req.tenantId, parseInt(days)]
-    );
+    // Try driver_earnings table first (accurate per-driver earning amounts)
+    let rows;
+    try {
+      rows = await query(
+        `SELECT DATE(o.delivered_at) as date,
+                COUNT(DISTINCT o.id) as deliveries,
+                COALESCE(SUM(de.net_amount), 0) as earned,
+                COALESCE(SUM(CASE WHEN o.payment_method = 'cod' THEN o.cod_amount ELSE 0 END), 0) as cod_collected
+         FROM orders o
+         LEFT JOIN driver_earnings de ON de.order_id = o.id AND de.driver_id = ? AND de.tenant_id = ?
+         WHERE o.driver_id = ? AND o.tenant_id = ? AND o.status = 'delivered'
+           AND o.delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+         GROUP BY DATE(o.delivered_at)
+         ORDER BY date DESC`,
+        [driver.id, req.tenantId, driver.id, req.tenantId, parseInt(days)]
+      );
+
+      // If all earned values are 0, fall back to delivery_fee (no earnings recorded yet)
+      const hasEarnings = rows.some(r => Number(r.earned) > 0);
+      if (!hasEarnings) throw new Error('no earnings data');
+    } catch {
+      // Fallback: use delivery_fee as approximate earnings
+      rows = await query(
+        `SELECT DATE(delivered_at) as date,
+                COUNT(*) as deliveries,
+                COALESCE(SUM(delivery_fee), 0) as earned,
+                COALESCE(SUM(CASE WHEN payment_method = 'cod' THEN cod_amount ELSE 0 END), 0) as cod_collected
+         FROM orders
+         WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered'
+           AND delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+         GROUP BY DATE(delivered_at)
+         ORDER BY date DESC`,
+        [driver.id, req.tenantId, parseInt(days)]
+      );
+    }
 
     return res.json({ success: true, data: rows });
   } catch (err) {

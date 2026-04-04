@@ -421,6 +421,15 @@ async function runMultiTenantMigrations() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   } catch (e) {}
 
+  // #201 — Add base_amount, bonus, deductions, net_amount, notes to driver_earnings
+  try { await execute(`ALTER TABLE driver_earnings ADD COLUMN base_amount DECIMAL(12,2) DEFAULT 0 AFTER amount`); } catch (e) {}
+  try { await execute(`ALTER TABLE driver_earnings ADD COLUMN bonus DECIMAL(12,2) DEFAULT 0 AFTER base_amount`); } catch (e) {}
+  try { await execute(`ALTER TABLE driver_earnings ADD COLUMN deductions DECIMAL(12,2) DEFAULT 0 AFTER bonus`); } catch (e) {}
+  try { await execute(`ALTER TABLE driver_earnings ADD COLUMN net_amount DECIMAL(12,2) DEFAULT 0 AFTER deductions`); } catch (e) {}
+  try { await execute(`ALTER TABLE driver_earnings ADD COLUMN notes TEXT DEFAULT NULL AFTER status`); } catch (e) {}
+  // Make order_id nullable (bonuses/penalties may not be tied to an order)
+  try { await execute(`ALTER TABLE driver_earnings MODIFY COLUMN order_id INT DEFAULT NULL`); } catch (e) {}
+
   // ── #108 Disputes table ──
   try {
     await execute(`CREATE TABLE IF NOT EXISTS disputes (
