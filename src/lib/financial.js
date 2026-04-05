@@ -256,12 +256,17 @@ export function computeDriverEarning({ deliveryFee = 0, codAmount = 0, config })
   const codPct = parseFloat(config.driverEarningCodPct) || 0;
 
   let baseAmount = 0;
-  if (type === 'percentage') {
-    // Driver earns a percentage of the delivery fee
-    baseAmount = rate > 0 ? Math.round(deliveryFee * (rate / 100) * 100) / 100 : 0;
+  if (rate > 0) {
+    if (type === 'percentage') {
+      // Driver earns a percentage of the delivery fee
+      baseAmount = Math.round(deliveryFee * (rate / 100) * 100) / 100;
+    } else {
+      // Fixed amount per delivery
+      baseAmount = rate;
+    }
   } else {
-    // Fixed amount per delivery
-    baseAmount = rate;
+    // No earning rate configured — driver earns the full delivery fee
+    baseAmount = deliveryFee;
   }
 
   // Optional COD handling bonus (% of COD amount)
