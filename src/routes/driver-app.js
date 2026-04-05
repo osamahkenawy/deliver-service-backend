@@ -2858,12 +2858,14 @@ router.post('/support/ticket', async (req, res) => {
     return res.json({
       success: true,
       message: 'Support ticket created',
-      ticket: {
+      data: {
         id: result.insertId,
         subject,
+        description: description || `${subject}${order_id ? ` (Order #${order_id})` : ''}`,
         category: finalCategory,
         priority: finalPriority,
         status: 'open',
+        created_at: new Date().toISOString(),
       },
     });
   } catch (err) {
@@ -2993,7 +2995,7 @@ router.get('/support/tickets/:id', async (req, res) => {
 
     return res.json({
       success: true,
-      ticket: { ...ticket, replies },
+      data: { ...ticket, replies },
     });
   } catch (err) {
     console.error('[DriverApp] ticket detail error:', err);
@@ -3024,7 +3026,7 @@ router.post('/support/tickets/:id/reply', async (req, res) => {
 
     const result = await execute(
       `INSERT INTO ticket_replies (ticket_id, sender_type, sender_id, sender_name, message)
-       VALUES (?, 'tenant', ?, ?, ?)`,
+       VALUES (?, 'driver', ?, ?, ?)`,
       [ticketId, req.user.id, senderName, message.trim()]
     );
 
@@ -3036,9 +3038,9 @@ router.post('/support/tickets/:id/reply', async (req, res) => {
     return res.json({
       success: true,
       message: 'Reply sent',
-      reply: {
+      data: {
         id: result.insertId,
-        sender_type: 'tenant',
+        sender_type: 'driver',
         sender_name: senderName,
         message: message.trim(),
         created_at: new Date().toISOString(),

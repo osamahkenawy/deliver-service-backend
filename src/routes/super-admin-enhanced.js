@@ -272,6 +272,9 @@ ensureTables().catch(err => console.error('Enhanced tables init error:', err));
   try {
     await execute(`ALTER TABLE support_tickets MODIFY COLUMN category ENUM('bug','feature_request','billing','account','technical','other','order_issue','app_bug','payment','navigation') DEFAULT 'other'`);
   } catch (_) { /* ignore if already extended or column doesn't exist yet */ }
+  try {
+    await execute(`ALTER TABLE ticket_replies MODIFY COLUMN sender_type ENUM('admin','tenant','driver','support') DEFAULT 'admin'`);
+  } catch (_) { /* ignore */ }
 })();
 
 // ──────────────────────────────────────────────────────────────
