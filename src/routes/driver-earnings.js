@@ -147,17 +147,17 @@ router.post('/', async (req, res) => {
 // PATCH /api/driver-earnings/:id — mark paid/cancelled
 router.patch('/:id', async (req, res) => {
   try {
-    const { status, notes } = req.body;
+    const { status, notes, payment_method } = req.body;
     if (!['paid', 'cancelled'].includes(status)) return res.status(400).json({ success: false, message: 'status must be paid or cancelled' });
 
     const [earning] = await query('SELECT * FROM driver_earnings WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     if (!earning) return res.status(404).json({ success: false, message: 'Earning not found' });
 
     await execute('UPDATE driver_earnings SET status = ?, paid_at = ?, notes = COALESCE(?, notes) WHERE id = ?',
-      [status, status === 'paid' ? new Date() : null, notes, earning.id]);
+      [status, status === 'paid' ? new Date() : null, notes || null, earning.id]);
 
     await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: `driver_earning.${status}`, entityType: 'driver_earning', entityId: earning.id,
-      oldValue: { status: earning.status }, newValue: { status } });
+      oldValue: { status: earning.status }, newValue: { status, payment_method: payment_method || 'cash' } });
 
     return res.json({ success: true, message: `Earning marked ${status}` });
   } catch (err) {
@@ -165,10 +165,10 @@ router.patch('/:id', async (req, res) => {
   }
 });
 
-// POST /api/driver-earnings/bulk-pay — mark multiple as paid
+// POST /api/driver-earnings/bulk-pay — mark multiple as paid, supports partial amount
 router.post('/bulk-pay', async (req, res) => {
   try {
-    const { driver_id, ids } = req.body;
+    const { driver_id, ids, amount, notes, payment_method } = req.body;
 
     let where = 'tenant_id = ? AND status = ?';
     const params = [req.tenantId, 'pending'];
@@ -176,10 +176,53 @@ router.post('/bulk-pay', async (req, res) => {
     else if (driver_id) { where += ' AND driver_id = ?'; params.push(driver_id); }
     else return res.status(400).json({ success: false, message: 'Provide driver_id or ids[]' });
 
-    const result = await execute(`UPDATE driver_earnings SET status = 'paid', paid_at = NOW() WHERE ${where}`, params);
+    // Get pending earnings to determine how many to pay
+    const pendingRows = await query(`SELECT id, net_amount FROM driver_earnings WHERE ${where} ORDER BY created_at ASC`, params);
+    if (!pendingRows.length) return res.json({ success: true, message: '0 earnings to pay', paid_count: 0, paid_amount: 0 });
 
-    return res.json({ success: true, message: `${result.affectedRows} earnings marked as paid` });
+    const totalPending = pendingRows.reduce((s, r) => s + Number(r.net_amount), 0);
+    const payAmount = amount !== undefined && amount !== null ? parseFloat(amount) : totalPending;
+
+    // If paying full or more, mark all as paid
+    let paidIds = [];
+    let actualPaid = 0;
+    if (payAmount >= totalPending) {
+      paidIds = pendingRows.map(r => r.id);
+      actualPaid = totalPending;
+    } else {
+      // Partial: pay in order until amount is exhausted
+      let remaining = payAmount;
+      for (const row of pendingRows) {
+        if (remaining <= 0) break;
+        const rowAmt = Number(row.net_amount);
+        if (remaining >= rowAmt) {
+          paidIds.push(row.id);
+          remaining -= rowAmt;
+          actualPaid += rowAmt;
+        } else {
+          // Partial on this row — still mark it paid (partial payment settles oldest first)
+          paidIds.push(row.id);
+          actualPaid += rowAmt;
+          remaining = 0;
+        }
+      }
+    }
+
+    if (paidIds.length) {
+      const placeholders = paidIds.map(() => '?').join(',');
+      await execute(
+        `UPDATE driver_earnings SET status = 'paid', paid_at = NOW(), notes = COALESCE(?, notes) WHERE id IN (${placeholders}) AND tenant_id = ?`,
+        [notes || null, ...paidIds, req.tenantId]
+      );
+    }
+
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'driver_earning.bulk_paid',
+      entityType: 'driver_earning', entityId: driver_id || null,
+      newValue: { paid_count: paidIds.length, paid_amount: actualPaid, payment_method: payment_method || 'cash', requested_amount: payAmount } });
+
+    return res.json({ success: true, message: `${paidIds.length} earnings marked as paid (AED ${actualPaid.toFixed(2)})`, paid_count: paidIds.length, paid_amount: actualPaid });
   } catch (err) {
+    console.error('Bulk pay error:', err);
     return res.status(500).json({ success: false, message: 'Failed to bulk pay' });
   }
 });
