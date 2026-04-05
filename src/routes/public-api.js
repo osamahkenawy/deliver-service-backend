@@ -82,28 +82,38 @@ router.get('/pricing', async (_req, res) => {
 router.post('/contact', async (req, res) => {
   try {
     const { firstName, lastName, email, subject, message, phone } = req.body;
+    const normalizedEmail = String(email || '').trim();
+    const normalizedPhone = String(phone || '').trim();
 
-    if (!firstName || !email) {
-      return res.status(400).json({ success: false, message: 'First name and email are required' });
+    if (!firstName || (!normalizedEmail && !normalizedPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: 'First name and at least one contact method (email or phone) are required'
+      });
     }
 
     if (!message) {
       return res.status(400).json({ success: false, message: 'Message is required' });
     }
 
-    // Basic email validation
+    // Validate email only when it is provided
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
+    if (normalizedEmail && !emailRegex.test(normalizedEmail)) {
       return res.status(400).json({ success: false, message: 'Invalid email address' });
     }
 
     const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
     const ua = req.headers['user-agent'] || '';
 
-    // Prevent duplicate submissions (same email + same message within 5 minutes)
+    // Prevent duplicate submissions (same message + same email or phone within 5 minutes)
     const recentDup = await query(
-      `SELECT id FROM landing_contacts WHERE email = ? AND message = ? AND created_at > DATE_SUB(NOW(), INTERVAL 5 MINUTE) LIMIT 1`,
-      [email, message]
+      `SELECT id
+         FROM landing_contacts
+        WHERE message = ?
+          AND created_at > DATE_SUB(NOW(), INTERVAL 5 MINUTE)
+          AND ((? <> '' AND email = ?) OR (? <> '' AND phone = ?))
+        LIMIT 1`,
+      [message, normalizedEmail, normalizedEmail, normalizedPhone, normalizedPhone]
     );
     if (recentDup?.length) {
       return res.status(429).json({ success: false, message: 'You already submitted this message recently. Please wait a few minutes.' });
@@ -112,13 +122,15 @@ router.post('/contact', async (req, res) => {
     const result = await execute(
       `INSERT INTO landing_contacts (first_name, last_name, email, phone, subject, message, ip_address, user_agent, source)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'landing_page')`,
-      [firstName, lastName || null, email, phone || null, subject || null, message, ip, ua]
+      [firstName, lastName || null, normalizedEmail || '', normalizedPhone || null, subject || null, message, ip, ua]
     );
 
-    // Send confirmation email to the customer (non-blocking)
-    sendContactConfirmationEmail({ firstName, lastName, email, subject }).catch(err =>
-      console.error('[Public API] Confirmation email failed:', err.message)
-    );
+    // Send confirmation email when an email address is provided (non-blocking)
+    if (normalizedEmail) {
+      sendContactConfirmationEmail({ firstName, lastName, email: normalizedEmail, subject }).catch(err =>
+        console.error('[Public API] Confirmation email failed:', err.message)
+      );
+    }
 
     res.status(201).json({
       success: true,
