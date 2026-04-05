@@ -224,6 +224,16 @@ async function runMultiTenantMigrations() {
     await execute('ALTER TABLE users ADD INDEX idx_password_reset_token (password_reset_token)');
   } catch (e) { /* already exists */ }
 
+  // Add pickup_signature_url to orders (separate from recipient signature_url)
+  try {
+    await execute('ALTER TABLE orders ADD COLUMN pickup_signature_url VARCHAR(512) DEFAULT NULL AFTER pickup_proof_url');
+  } catch (e) { /* already exists */ }
+
+  // Add signature_url to pickup_requests
+  try {
+    await execute('ALTER TABLE pickup_requests ADD COLUMN signature_url VARCHAR(512) DEFAULT NULL AFTER proof_photo_url');
+  } catch (e) { /* already exists */ }
+
   // Seed default roles for every tenant that has no roles yet
   try {
     const tenants = await query('SELECT id FROM tenants');
