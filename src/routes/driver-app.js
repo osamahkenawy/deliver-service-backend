@@ -1217,12 +1217,12 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     // Handle signature (pre-uploaded URL or raw base64)
     const resolvedSignatureUrl = signature_url || (signature ? await saveBase64Signature(signature, order.id) : null);
 
-    // Mark order as picked up
+    // Mark order as picked up (pickup signature goes to pickup_signature_url, NOT signature_url which is the client/recipient signature)
     await execute(
       `UPDATE orders SET
          pickup_status = 'picked_up', pickup_confirmed_at = ?,
          pickup_notes = COALESCE(?, pickup_notes),
-         signature_url = COALESCE(?, signature_url),
+         pickup_signature_url = COALESCE(?, pickup_signature_url),
          pickup_proof_url = COALESCE(?, pickup_proof_url),
          status = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN 'picked_up' ELSE status END,
          picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN ? ELSE picked_up_at END
@@ -1253,8 +1253,8 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     );
     if (existingReq) {
       await execute(
-        "UPDATE pickup_requests SET status = 'picked_up', picked_up_at = ?, barcode_scanned = ?, proof_photo_url = COALESCE(?, proof_photo_url), lat = ?, lng = ? WHERE id = ?",
-        [now, barcode_scanned || null, proof_photo_url || null, lat || null, lng || null, existingReq.id]
+        "UPDATE pickup_requests SET status = 'picked_up', picked_up_at = ?, barcode_scanned = ?, proof_photo_url = COALESCE(?, proof_photo_url), signature_url = COALESCE(?, signature_url), lat = ?, lng = ? WHERE id = ?",
+        [now, barcode_scanned || null, proof_photo_url || null, resolvedSignatureUrl || null, lat || null, lng || null, existingReq.id]
       );
     }
 
