@@ -2155,7 +2155,8 @@ router.get('/cod/summary', async (req, res) => {
     const { date } = req.query;
     const targetDate = date || new Date().toISOString().split('T')[0];
 
-    const [summary] = await query(
+    // Today's COD summary
+    const [daySummary] = await query(
       `SELECT
          COUNT(*) as total_cod_orders,
          COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as collected,
@@ -2166,6 +2167,16 @@ router.get('/cod/summary', async (req, res) => {
        WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
          AND DATE(created_at) = ?`,
       [driver.id, req.tenantId, targetDate]
+    );
+
+    // All-time COD totals (for earnings screen cards)
+    const [allTime] = await query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as total_collected,
+         COALESCE(SUM(CASE WHEN status IN ('in_transit','picked_up','assigned','accepted') AND cod_amount > 0 THEN cod_amount ELSE 0 END), 0) as total_pending
+       FROM orders
+       WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'`,
+      [driver.id, req.tenantId]
     );
 
     // Unsettled carried over from previous days
@@ -2180,7 +2191,9 @@ router.get('/cod/summary', async (req, res) => {
       success: true,
       data: {
         date: targetDate,
-        ...summary,
+        ...daySummary,
+        total_collected: allTime.total_collected,
+        total_pending: allTime.total_pending,
         unsettled_carry_over: unsettled.unsettled_total,
       },
     });
