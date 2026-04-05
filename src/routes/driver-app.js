@@ -1180,7 +1180,7 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { barcode_scanned, notes, lat, lng, scanned_packages, signature, signature_url } = req.body;
+    const { barcode_scanned, notes, lat, lng, scanned_packages, signature, signature_url, proof_photo_url } = req.body;
     const [order] = await query(
       'SELECT id, pickup_status, status, tracking_token FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
       [req.params.orderId, req.tenantId, driver.id, driver.id]
@@ -1201,10 +1201,11 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
          pickup_status = 'picked_up', pickup_confirmed_at = ?,
          pickup_notes = COALESCE(?, pickup_notes),
          signature_url = COALESCE(?, signature_url),
+         pickup_proof_url = COALESCE(?, pickup_proof_url),
          status = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN 'picked_up' ELSE status END,
          picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN ? ELSE picked_up_at END
        WHERE id = ? AND tenant_id = ?`,
-      [now, notes || null, resolvedSignatureUrl || null, now, order.id, req.tenantId]
+      [now, notes || null, resolvedSignatureUrl || null, proof_photo_url || null, now, order.id, req.tenantId]
     );
 
     // Update packages status if scanned
@@ -1230,8 +1231,8 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     );
     if (existingReq) {
       await execute(
-        "UPDATE pickup_requests SET status = 'picked_up', picked_up_at = ?, barcode_scanned = ?, lat = ?, lng = ? WHERE id = ?",
-        [now, barcode_scanned || null, lat || null, lng || null, existingReq.id]
+        "UPDATE pickup_requests SET status = 'picked_up', picked_up_at = ?, barcode_scanned = ?, proof_photo_url = COALESCE(?, proof_photo_url), lat = ?, lng = ? WHERE id = ?",
+        [now, barcode_scanned || null, proof_photo_url || null, lat || null, lng || null, existingReq.id]
       );
     }
 
