@@ -114,9 +114,12 @@ async function ensureDeliveryPhotosTable() {
 
 /* ── Helper: save base64 signature (S3 with local fallback) ── */
 async function saveBase64Signature(base64DataUrl, id) {
-  const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
-  const buf = Buffer.from(base64Data, 'base64');
-  if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
+  if (!base64DataUrl || typeof base64DataUrl !== 'string') return null;
+  try {
+    const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
+    const buf = Buffer.from(base64Data, 'base64');
+    if (buf.length < 100) return null; // too small to be a valid image
+    if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
   const filename = `sig_${id}_${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`;
 
   // Try S3 first; fall back to local disk if credentials are missing
@@ -129,9 +132,15 @@ async function saveBase64Signature(base64DataUrl, id) {
     }
   }
   // Local fallback: save to uploads/signatures/
-  const localPath = path.join(UPLOADS_DIR, 'signatures', filename);
+  const sigDir = path.join(UPLOADS_DIR, 'signatures');
+  if (!fs.existsSync(sigDir)) fs.mkdirSync(sigDir, { recursive: true });
+  const localPath = path.join(sigDir, filename);
   fs.writeFileSync(localPath, buf);
   return `/uploads/signatures/${filename}`;
+  } catch (err) {
+    console.error('[DriverApp] saveBase64Signature error:', err.message);
+    return null;
+  }
 }
 
 /* ── Helper: resolve driver record from JWT user ────────────── */
@@ -1171,7 +1180,7 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { barcode_scanned, notes, lat, lng, scanned_packages } = req.body;
+    const { barcode_scanned, notes, lat, lng, scanned_packages, signature, signature_url } = req.body;
     const [order] = await query(
       'SELECT id, pickup_status, status, tracking_token FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
       [req.params.orderId, req.tenantId, driver.id, driver.id]
@@ -1183,15 +1192,19 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
 
     const now = new Date();
 
+    // Handle signature (pre-uploaded URL or raw base64)
+    const resolvedSignatureUrl = signature_url || (signature ? await saveBase64Signature(signature, order.id) : null);
+
     // Mark order as picked up
     await execute(
       `UPDATE orders SET
          pickup_status = 'picked_up', pickup_confirmed_at = ?,
          pickup_notes = COALESCE(?, pickup_notes),
+         signature_url = COALESCE(?, signature_url),
          status = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN 'picked_up' ELSE status END,
          picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN ? ELSE picked_up_at END
        WHERE id = ? AND tenant_id = ?`,
-      [now, notes || null, now, order.id, req.tenantId]
+      [now, notes || null, resolvedSignatureUrl || null, now, order.id, req.tenantId]
     );
 
     // Update packages status if scanned
@@ -1248,7 +1261,7 @@ router.post('/pickups/:orderId/fail', async (req, res) => {
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
     await execute(
-      "UPDATE orders SET pickup_status = 'pickup_failed', pickup_notes = ? WHERE id = ? AND tenant_id = ?",
+      "UPDATE orders SET pickup_status = 'pickup_failed', pickup_notes = ?, pickup_driver_id = NULL WHERE id = ? AND tenant_id = ?",
       [reason, order.id, req.tenantId]
     );
 
@@ -1388,7 +1401,7 @@ router.post('/stops/:stopId/complete', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { cod_collected, signature_url, proof_photo_url, notes, lat, lng } = req.body;
+    const { cod_collected, signature_url, proof_photo_url, notes, lat, lng, signature } = req.body;
 
     const [stop] = await query(
       `SELECT os.*, o.driver_id, o.tenant_id, o.id as order_id, o.total_stops, o.completed_stops,
@@ -1400,6 +1413,8 @@ router.post('/stops/:stopId/complete', async (req, res) => {
     );
     if (!stop) return res.status(404).json({ success: false, message: 'Stop not found' });
 
+    const resolvedSignatureUrl = signature_url || (signature ? await saveBase64Signature(signature, stop.id) : null);
+
     const now = new Date();
     await execute(
       `UPDATE order_stops SET
@@ -1407,8 +1422,15 @@ router.post('/stops/:stopId/complete', async (req, res) => {
          cod_collected = ?, signature_url = COALESCE(?, signature_url),
          proof_photo_url = COALESCE(?, proof_photo_url), notes = COALESCE(?, notes)
        WHERE id = ?`,
-      [now, cod_collected ? 1 : 0, signature_url || null, proof_photo_url || null, notes || null, stop.id]
+      [now, cod_collected ? 1 : 0, resolvedSignatureUrl || null, proof_photo_url || null, notes || null, stop.id]
     );
+
+    if (resolvedSignatureUrl) {
+      await execute(
+        'UPDATE orders SET signature_url = COALESCE(signature_url, ?) WHERE id = ?',
+        [resolvedSignatureUrl, stop.order_id]
+      ).catch(() => {});
+    }
 
     // Update order completed_stops count
     const newCompleted = (stop.completed_stops || 0) + 1;
@@ -2073,7 +2095,11 @@ router.post('/cod/:orderId/collect', async (req, res) => {
     );
     if (!order) return res.status(404).json({ success: false, message: 'COD order not found' });
 
-    const amount = amount_collected || order.cod_amount;
+    const amount = parseFloat(amount_collected) || parseFloat(order.cod_amount) || 0;
+
+    if (amount_collected && parseFloat(amount_collected) > parseFloat(order.cod_amount)) {
+      return res.status(400).json({ success: false, message: `Cannot collect more than COD amount (${order.cod_amount})` });
+    }
 
     // cod_collected: 0=not collected, 1=collected by driver, 2=settled with admin
     await execute(
@@ -2156,7 +2182,7 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { signature_url, proof_photo_url, cod_collected, notes, lat, lng } = req.body;
+    const { signature_url, proof_photo_url, cod_collected, notes, lat, lng, signature } = req.body;
 
     const [order] = await query(
       "SELECT id, status, payment_method, cod_amount, delivery_fee FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
@@ -2189,6 +2215,7 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
 
     // If COD, mark as collected
     const codVal = (order.payment_method === 'cod' && cod_collected !== false) ? 1 : 0;
+    const resolvedSignatureUrl = signature_url || (signature ? await saveBase64Signature(signature, order.id) : null);
 
     await execute(
       `UPDATE orders SET
@@ -2199,7 +2226,7 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
          cod_collected_at = CASE WHEN payment_method = 'cod' AND ? = 1 THEN NOW() ELSE cod_collected_at END,
          notes = COALESCE(?, notes)
        WHERE id = ? AND tenant_id = ?`,
-      [signature_url || null, proof_photo_url || null, codVal, codVal, notes || null, order.id, req.tenantId]
+      [resolvedSignatureUrl || null, proof_photo_url || null, codVal, codVal, notes || null, order.id, req.tenantId]
     );
 
     // Log status

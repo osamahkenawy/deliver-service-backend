@@ -26,6 +26,8 @@
  */
 
 import express from 'express';
+import fs from 'fs';
+import path from 'path';
 import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
@@ -33,6 +35,22 @@ import { notifyPackageStatus } from '../lib/notify.js';
 
 const router = express.Router();
 router.use(authMiddleware);
+
+const UPLOADS_DIR = path.resolve('uploads');
+const ensureDir = (dir) => { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }); };
+ensureDir(path.join(UPLOADS_DIR, 'signatures'));
+
+async function saveBase64Signature(base64DataUrl, id) {
+  const base64Data = String(base64DataUrl || '').replace(/^data:image\/\w+;base64,/, '');
+  const buf = Buffer.from(base64Data, 'base64');
+  if (!buf.length) throw new Error('Invalid signature data');
+  if (buf.length > 5 * 1024 * 1024) throw new Error('Signature too large (max 5MB)');
+
+  const filename = `pkg_sig_${id}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.png`;
+  const localPath = path.join(UPLOADS_DIR, 'signatures', filename);
+  fs.writeFileSync(localPath, buf);
+  return `/uploads/signatures/${filename}`;
+}
 
 /* ═══════════════════════════════════════════════════════════════
    SCHEMA BOOTSTRAP — idempotent, runs once at startup
@@ -637,7 +655,7 @@ const PKG_TRANSITIONS = {
 
 router.patch('/:id/status', async (req, res) => {
   try {
-    const { status, failure_reason, notes, lat, lng, signature_url, proof_photo_url, cod_collected } = req.body;
+    const { status, failure_reason, notes, lat, lng, signature_url, proof_photo_url, cod_collected, signature } = req.body;
     if (!status) {
       return res.status(400).json({ success: false, message: 'status is required' });
     }
@@ -649,6 +667,8 @@ router.patch('/:id/status', async (req, res) => {
     if (!pkg) {
       return res.status(404).json({ success: false, message: 'Package not found' });
     }
+
+    const resolvedSignatureUrl = signature_url || (signature ? await saveBase64Signature(signature, pkg.id) : null);
 
     // Validate transition
     const allowed = PKG_TRANSITIONS[pkg.status] || [];
@@ -678,13 +698,20 @@ router.patch('/:id/status', async (req, res) => {
       // Reset — clear all timestamps
       sets.push('picked_up_at = NULL, in_transit_at = NULL, delivered_at = NULL, failed_at = NULL, returned_at = NULL, failure_reason = NULL');
     }
-    if (signature_url) { sets.push('signature_url = ?'); vals.push(signature_url); }
+    if (resolvedSignatureUrl) { sets.push('signature_url = ?'); vals.push(resolvedSignatureUrl); }
     if (proof_photo_url) { sets.push('proof_photo_url = ?'); vals.push(proof_photo_url); }
     if (notes) { sets.push('notes = ?'); vals.push(notes); }
     if (cod_collected !== undefined) { sets.push('cod_collected = ?'); vals.push(cod_collected ? 1 : 0); }
 
     vals.push(req.params.id);
     await execute(`UPDATE packages SET ${sets.join(', ')} WHERE id = ?`, vals);
+
+    if (resolvedSignatureUrl) {
+      await execute(
+        'UPDATE orders SET signature_url = COALESCE(signature_url, ?) WHERE id = ? AND tenant_id = ?',
+        [resolvedSignatureUrl, pkg.order_id, req.tenantId]
+      ).catch(() => {});
+    }
 
     // Log scan event
     await execute(
