@@ -26,6 +26,31 @@ DB_NAME="trasealla_delivery"
 DB_USER="trasealla_delivery_user"
 BACKEND_PORT=4001
 
+# ─── Auto-detect local Mac → SSH to server ────────────────────
+SERVER="root@$SERVER_IP"
+REMOTE_DEPLOY="$DEPLOY_DIR/deploy"
+
+if [[ "$(uname)" == "Darwin" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+  echo -e "\n\033[1;33m⚠️  Running on Mac — syncing scripts & deploying via SSH...\033[0m\n"
+
+  # Sync deploy scripts to server
+  echo -e "\033[0;34m▶\033[0m Syncing deploy scripts to server..."
+  rsync -avz --delete --exclude '.DS_Store' "$SCRIPT_DIR/" "$SERVER:$REMOTE_DEPLOY/"
+  echo -e "\033[0;32m  ✅ Deploy scripts synced\033[0m"
+
+  # Sync local backend source to server
+  echo -e "\033[0;34m▶\033[0m Syncing backend source to server..."
+  rsync -avz --delete --exclude '.DS_Store' --exclude 'node_modules' --exclude '.env' \
+    --exclude 'uploads' --exclude '.git' \
+    "$SCRIPT_DIR/../" "$SERVER:$BACKEND_DIR/"
+  echo -e "\033[0;32m  ✅ Backend source synced\033[0m"
+
+  # Run this same script on the server with same args
+  ssh -t -o ConnectTimeout=10 "$SERVER" "bash $REMOTE_DEPLOY/deploy.sh ${1:-}"
+  exit $?
+fi
+
 # ─── Colors ───────────────────────────────────────────────────
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -336,12 +361,15 @@ update_deploy() {
   echo "  Trasealla Delivery — Updating deployment..."
   echo "═══════════════════════════════════════════════════════"
 
-  # 1. Pull latest code (both repos)
-  log "Step 1: Pulling latest code..."
-  cd "$BACKEND_DIR" && git pull origin main
-  ok "Backend updated"
-  cd "$FRONTEND_DIR" && git pull origin main
-  ok "Frontend updated"
+  # 1. Source already synced via rsync from Mac (or pull if running directly on server)
+  log "Step 1: Ensuring latest code..."
+  if [[ -d "$BACKEND_DIR/.git" ]]; then
+    cd "$BACKEND_DIR" && git pull origin main 2>/dev/null || true
+    ok "Backend updated (git)"
+  else
+    ok "Backend source synced via rsync"
+  fi
+  ok "Frontend — managed separately"
 
   # 2. Backend — install deps
   log "Step 2: Installing backend dependencies..."
@@ -349,12 +377,16 @@ update_deploy() {
   npm ci --production 2>&1 | tail -3
   ok "Backend dependencies installed"
 
-  # 3. Frontend — build
-  log "Step 3: Building frontend..."
-  cd "$FRONTEND_DIR"
-  npm ci --legacy-peer-deps 2>&1 | tail -3
-  npm run build
-  ok "Frontend built"
+  # 3. Frontend — build (skip if dir doesn't exist or no package.json)
+  if [[ -f "$FRONTEND_DIR/package.json" ]]; then
+    log "Step 3: Building frontend..."
+    cd "$FRONTEND_DIR"
+    npm ci --legacy-peer-deps 2>&1 | tail -3
+    npm run build
+    ok "Frontend built"
+  else
+    log "Step 3: Frontend build skipped (managed separately)"
+  fi
 
   # 4. Restart backend via PM2
   log "Step 4: Restarting backend..."

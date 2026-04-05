@@ -117,6 +117,9 @@ app.use(cors({
 
 // ── Stripe webhook — MUST be before express.json() to preserve raw body ──
 app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  if (!stripeInstance) {
+    return res.status(503).json({ error: 'Stripe is not configured' });
+  }
   const sig = req.headers['stripe-signature'];
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 

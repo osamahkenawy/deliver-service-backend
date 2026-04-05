@@ -784,7 +784,7 @@ router.get('/orders', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { status, date, page = 1, limit = 50 } = req.query;
+    const { status, date, page = 1, limit = 50, search, sort, payment_method, has_cod, priority, order_type } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
 
     let where = 'o.driver_id = ? AND o.tenant_id = ?';
@@ -805,6 +805,66 @@ router.get('/orders', async (req, res) => {
       params.push(date);
     }
 
+    // Search by order number, customer name, phone, address, area
+    if (search && search.trim()) {
+      const term = `%${search.trim()}%`;
+      where += ` AND (o.order_number LIKE ? OR o.tracking_token LIKE ? OR o.recipient_name LIKE ? OR o.recipient_phone LIKE ? OR o.recipient_address LIKE ? OR o.recipient_area LIKE ? OR o.sender_name LIKE ?)`;
+      params.push(term, term, term, term, term, term, term);
+    }
+
+    // Filter by payment method
+    if (payment_method) {
+      where += ' AND o.payment_method = ?';
+      params.push(payment_method);
+    }
+
+    // Filter COD orders only
+    if (has_cod === 'true') {
+      where += ' AND o.cod_amount > 0';
+    }
+
+    // Filter by priority
+    if (priority) {
+      where += ' AND o.priority = ?';
+      params.push(priority);
+    }
+
+    // Filter by order type
+    if (order_type) {
+      where += ' AND o.order_type = ?';
+      params.push(order_type);
+    }
+
+    // Determine sort order
+    let orderBy;
+    switch (sort) {
+      case 'oldest':
+        orderBy = 'o.created_at ASC';
+        break;
+      case 'newest':
+        orderBy = 'o.created_at DESC';
+        break;
+      case 'cod_amount':
+        orderBy = 'o.cod_amount DESC, o.created_at DESC';
+        break;
+      case 'distance':
+        orderBy = 'o.calculated_distance_km ASC, o.created_at DESC';
+        break;
+      case 'delivery_fee':
+        orderBy = 'o.delivery_fee DESC, o.created_at DESC';
+        break;
+      default:
+        // Default: status priority then newest
+        orderBy = `CASE o.status
+           WHEN 'in_transit' THEN 1
+           WHEN 'picked_up' THEN 2
+           WHEN 'accepted' THEN 3
+           WHEN 'assigned' THEN 4
+           ELSE 5
+         END, o.created_at DESC`;
+        break;
+    }
+
     const orders = await query(
       `SELECT o.id, o.order_number, o.tracking_token, o.status,
               o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
@@ -815,6 +875,7 @@ router.get('/orders', async (req, res) => {
               o.weight_kg, o.description, o.special_instructions,
               o.is_multi_stop, o.total_stops, o.completed_stops, o.total_packages,
               o.signature_url, o.proof_of_delivery_url,
+              o.calculated_distance_km, o.priority, o.estimated_delivery_at,
               o.created_at, o.picked_up_at, o.delivered_at, o.failed_at,
               c.full_name AS client_name, c.phone AS client_phone,
               z.name AS zone_name
@@ -822,15 +883,7 @@ router.get('/orders', async (req, res) => {
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
        WHERE ${where}
-       ORDER BY
-         CASE o.status
-           WHEN 'in_transit' THEN 1
-           WHEN 'picked_up' THEN 2
-           WHEN 'accepted' THEN 3
-           WHEN 'assigned' THEN 4
-           ELSE 5
-         END,
-         o.created_at DESC
+       ORDER BY ${orderBy}
        LIMIT ? OFFSET ?`,
       [...params, parseInt(limit), offset]
     );
@@ -2110,7 +2163,27 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!['picked_up', 'in_transit'].includes(order.status)) {
+
+    // Already delivered — return success (idempotent)
+    if (order.status === 'delivered') {
+      return res.json({ success: true, message: 'Order already delivered' });
+    }
+
+    // Auto-transition: accepted → picked_up → in_transit if needed
+    if (order.status === 'accepted') {
+      await execute("UPDATE orders SET status = 'picked_up', picked_up_at = NOW() WHERE id = ?", [order.id]);
+      await execute('INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+        [order.id, 'picked_up', req.user.id, 'Auto-transitioned during delivery', lat || null, lng || null]);
+      order.status = 'picked_up';
+    }
+    if (order.status === 'picked_up') {
+      await execute("UPDATE orders SET status = 'in_transit', in_transit_at = NOW() WHERE id = ?", [order.id]);
+      await execute('INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+        [order.id, 'in_transit', req.user.id, 'Auto-transitioned during delivery', lat || null, lng || null]);
+      order.status = 'in_transit';
+    }
+
+    if (!['in_transit'].includes(order.status)) {
       return res.status(400).json({ success: false, message: `Cannot deliver from status '${order.status}'. Pickup must be completed first.` });
     }
 

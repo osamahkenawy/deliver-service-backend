@@ -591,6 +591,10 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE order_stops ADD COLUMN signature_url VARCHAR(500) DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE order_stops ADD COLUMN proof_photo_url VARCHAR(500) DEFAULT NULL`); } catch (e) {}
 
+  // ── Driver-app enhancements: priority + estimated delivery ──
+  try { await execute(`ALTER TABLE orders ADD COLUMN priority ENUM('normal','urgent','express','vip') DEFAULT 'normal'`); } catch (e) {}
+  try { await execute(`ALTER TABLE orders ADD COLUMN estimated_delivery_at DATETIME DEFAULT NULL`); } catch (e) {}
+
   console.log('Migrations completed');
 }
 

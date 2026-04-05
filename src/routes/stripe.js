@@ -22,10 +22,19 @@ const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
 if (!STRIPE_SECRET_KEY) {
   console.warn('[Stripe] STRIPE_SECRET_KEY not set in environment — Stripe features will fail');
 }
-const stripe = new Stripe(STRIPE_SECRET_KEY || '');
+const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY) : null;
 
 // Export stripe instance for webhook handler in index.js
 export { stripe };
+
+// Guard: if Stripe isn't configured, reject all requests early
+const requireStripe = (req, res, next) => {
+  if (!stripe) {
+    return res.status(503).json({ error: 'Stripe is not configured on this server' });
+  }
+  next();
+};
+router.use(requireStripe);
 
 // Plan pricing in AED (converted to fils for Stripe — 1 AED = 100 fils)
 // Hardcoded fallback — the primary source of truth is the `plans` DB table
