@@ -2651,71 +2651,79 @@ router.get('/earnings', async (req, res) => {
 
     const { date_from, date_to, page = 1, limit = 30 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
+    const config = await getFinancialConfig(req.tenantId);
 
-    let where = 'de.tenant_id = ? AND de.driver_id = ?';
-    const params = [req.tenantId, driver.id];
-    if (date_from) { where += ' AND de.created_at >= ?'; params.push(date_from); }
-    if (date_to) { where += ' AND de.created_at <= ?'; params.push(date_to + ' 23:59:59'); }
-
-    // Try driver_earnings table (may not exist)
-    let earnings = [];
-    let summary = { total_earned: 0, total_paid: 0, total_pending: 0 };
-    let total = 0;
-
+    // 1. Get stored driver_earnings (bonuses, admin entries)
+    let storedEarnings = [];
+    let storedSummary = { total_earned: 0, total_paid: 0, total_pending: 0 };
     try {
-      earnings = await query(
+      let where = 'de.tenant_id = ? AND de.driver_id = ?';
+      const params = [req.tenantId, driver.id];
+      if (date_from) { where += ' AND de.created_at >= ?'; params.push(date_from); }
+      if (date_to) { where += ' AND de.created_at <= ?'; params.push(date_to + ' 23:59:59'); }
+
+      storedEarnings = await query(
         `SELECT de.*, o.order_number FROM driver_earnings de
          LEFT JOIN orders o ON de.order_id = o.id
          WHERE ${where}
-         ORDER BY de.created_at DESC LIMIT ? OFFSET ?`,
-        [...params, parseInt(limit), offset]
+         ORDER BY de.created_at DESC`,
+        params
       );
       const [sumRow] = await query(
         `SELECT COALESCE(SUM(net_amount), 0) as total_earned,
-                SUM(CASE WHEN status = 'paid' THEN net_amount ELSE 0 END) as total_paid,
-                SUM(CASE WHEN status = 'pending' THEN net_amount ELSE 0 END) as total_pending
+                COALESCE(SUM(CASE WHEN status = 'paid' THEN net_amount ELSE 0 END), 0) as total_paid,
+                COALESCE(SUM(CASE WHEN status = 'pending' THEN net_amount ELSE 0 END), 0) as total_pending
          FROM driver_earnings WHERE tenant_id = ? AND driver_id = ?`,
         [req.tenantId, driver.id]
       );
-      summary = sumRow;
-      const [cnt] = await query(`SELECT COUNT(*) as total FROM driver_earnings de WHERE ${where}`, params);
-      total = cnt.total;
+      storedSummary = sumRow;
+    } catch { /* driver_earnings table may not exist */ }
 
-      // If driver_earnings has no real data, compute from settings
-      if (Number(summary.total_earned) === 0) throw new Error('no earnings data');
-    } catch (e) {
-      // Compute earnings on-the-fly from tenant settings + delivered orders
-      const config = await getFinancialConfig(req.tenantId);
-      const delivered = await query(
-        `SELECT id, order_number, delivery_fee, cod_amount, delivered_at, created_at
-         FROM orders WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered'
-         ORDER BY delivered_at DESC`,
-        [driver.id, req.tenantId]
-      );
+    // Collect order_ids already in driver_earnings to avoid duplicates
+    const storedOrderIds = new Set(storedEarnings.filter(e => e.order_id).map(e => e.order_id));
 
-      let totalEarned = 0;
-      earnings = delivered.map(o => {
+    // 2. Compute earnings for delivered orders NOT already in driver_earnings
+    let orderWhere = 'driver_id = ? AND tenant_id = ? AND status = ?';
+    const orderParams = [driver.id, req.tenantId, 'delivered'];
+    if (date_from) { orderWhere += ' AND delivered_at >= ?'; orderParams.push(date_from); }
+    if (date_to) { orderWhere += ' AND delivered_at <= ?'; orderParams.push(date_to + ' 23:59:59'); }
+
+    const delivered = await query(
+      `SELECT id, order_number, delivery_fee, cod_amount, delivered_at, created_at
+       FROM orders WHERE ${orderWhere} ORDER BY delivered_at DESC`,
+      orderParams
+    );
+
+    let computedEarned = 0;
+    const computedEarnings = delivered
+      .filter(o => !storedOrderIds.has(o.id))
+      .map(o => {
         const { netEarning, baseAmount, codBonus } = computeDriverEarning({
           deliveryFee: parseFloat(o.delivery_fee) || 0,
           codAmount: parseFloat(o.cod_amount) || 0,
           config,
         });
-        // If settings give 0, fall back to delivery_fee
         const net = netEarning > 0 ? netEarning : (parseFloat(o.delivery_fee) || 0);
-        totalEarned += net;
+        computedEarned += net;
         return {
-          id: o.id, order_id: o.id, order_number: o.order_number,
+          id: `computed-${o.id}`, order_id: o.id, order_number: o.order_number,
           earning_type: 'delivery', base_amount: baseAmount || net, bonus: codBonus || 0,
           deductions: 0, net_amount: net, status: 'pending',
           created_at: o.delivered_at || o.created_at,
         };
       });
 
-      total = earnings.length;
-      summary = { total_earned: totalEarned, total_paid: 0, total_pending: totalEarned };
-      // Apply pagination
-      earnings = earnings.slice(offset, offset + parseInt(limit));
-    }
+    // 3. Merge stored + computed, sort by date
+    const allEarnings = [...storedEarnings, ...computedEarnings]
+      .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+
+    const total = allEarnings.length;
+    const earnings = allEarnings.slice(offset, offset + parseInt(limit));
+    const summary = {
+      total_earned: Number(storedSummary.total_earned) + computedEarned,
+      total_paid: Number(storedSummary.total_paid),
+      total_pending: Number(storedSummary.total_pending) + computedEarned,
+    };
 
     return res.json({ success: true, data: earnings, summary, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
   } catch (err) {
@@ -2726,8 +2734,9 @@ router.get('/earnings', async (req, res) => {
 
 /**
  * GET /api/driver-app/earnings/daily
- * Daily earnings breakdown — uses driver_earnings table for actual driver earnings,
- * falls back to delivery_fee if no earnings recorded yet.
+ * Daily earnings breakdown — merges order-based earnings + standalone bonuses.
+ * For each delivered order, uses stored driver_earnings if available,
+ * otherwise computes on-the-fly from tenant config / delivery_fee.
  */
 router.get('/earnings/daily', async (req, res) => {
   try {
@@ -2735,57 +2744,74 @@ router.get('/earnings/daily', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const { days = 30 } = req.query;
+    const config = await getFinancialConfig(req.tenantId);
 
-    // Try driver_earnings table first (accurate per-driver earning amounts)
-    let rows;
+    // 1. Get delivered orders with optional stored earnings
+    const orderRows = await query(
+      `SELECT DATE(o.delivered_at) as date,
+              o.id as order_id,
+              o.delivery_fee,
+              o.cod_amount,
+              o.payment_method,
+              de.net_amount as de_amount
+       FROM orders o
+       LEFT JOIN driver_earnings de ON de.order_id = o.id AND de.driver_id = ? AND de.tenant_id = ?
+       WHERE o.driver_id = ? AND o.tenant_id = ? AND o.status = 'delivered'
+         AND o.delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+       ORDER BY o.delivered_at DESC`,
+      [driver.id, req.tenantId, driver.id, req.tenantId, parseInt(days)]
+    );
+
+    // 2. Get standalone earnings (bonuses / extras with no order_id)
+    let bonusRows = [];
     try {
-      rows = await query(
-        `SELECT DATE(o.delivered_at) as date,
-                COUNT(DISTINCT o.id) as deliveries,
-                COALESCE(SUM(de.net_amount), 0) as earned,
-                COALESCE(SUM(CASE WHEN o.payment_method = 'cod' THEN o.cod_amount ELSE 0 END), 0) as cod_collected
-         FROM orders o
-         LEFT JOIN driver_earnings de ON de.order_id = o.id AND de.driver_id = ? AND de.tenant_id = ?
-         WHERE o.driver_id = ? AND o.tenant_id = ? AND o.status = 'delivered'
-           AND o.delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-         GROUP BY DATE(o.delivered_at)
-         ORDER BY date DESC`,
-        [driver.id, req.tenantId, driver.id, req.tenantId, parseInt(days)]
-      );
-
-      // If all earned values are 0, fall back to computing from settings
-      const hasEarnings = rows.some(r => Number(r.earned) > 0);
-      if (!hasEarnings) throw new Error('no earnings data');
-    } catch {
-      // Fallback: compute earnings on-the-fly from tenant settings
-      const config = await getFinancialConfig(req.tenantId);
-      const rawRows = await query(
-        `SELECT DATE(delivered_at) as date,
-                COUNT(*) as deliveries,
-                COALESCE(SUM(delivery_fee), 0) as total_fee,
-                COALESCE(SUM(CASE WHEN payment_method = 'cod' THEN cod_amount ELSE 0 END), 0) as cod_collected
-         FROM orders
-         WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered'
-           AND delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-         GROUP BY DATE(delivered_at)
-         ORDER BY date DESC`,
+      bonusRows = await query(
+        `SELECT DATE(created_at) as date, COALESCE(net_amount, 0) as earned
+         FROM driver_earnings
+         WHERE driver_id = ? AND tenant_id = ? AND order_id IS NULL
+           AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)`,
         [driver.id, req.tenantId, parseInt(days)]
       );
+    } catch { /* driver_earnings table may not exist */ }
 
-      rows = rawRows.map(r => {
-        // Compute per-delivery earning × number of deliveries
-        const perDelivery = computeDriverEarning({
-          deliveryFee: Number(r.total_fee) / (Number(r.deliveries) || 1),
-          codAmount: Number(r.cod_collected) / (Number(r.deliveries) || 1),
+    // 3. Aggregate by date
+    const dateMap = {};
+
+    for (const row of orderRows) {
+      const d = row.date;
+      if (!d) continue;
+      if (!dateMap[d]) dateMap[d] = { date: d, deliveries: 0, earned: 0, cod_collected: 0 };
+      dateMap[d].deliveries += 1;
+
+      // Use stored earning if available, otherwise compute on-the-fly
+      let earning = Number(row.de_amount) || 0;
+      if (earning <= 0) {
+        const computed = computeDriverEarning({
+          deliveryFee: parseFloat(row.delivery_fee) || 0,
+          codAmount: parseFloat(row.cod_amount) || 0,
           config,
         });
-        // If settings give 0, fall back to raw delivery_fee
-        const earned = perDelivery.netEarning > 0
-          ? Math.round(perDelivery.netEarning * Number(r.deliveries) * 100) / 100
-          : Number(r.total_fee);
-        return { date: r.date, deliveries: r.deliveries, earned, cod_collected: r.cod_collected };
-      });
+        earning = computed.netEarning > 0 ? computed.netEarning : (parseFloat(row.delivery_fee) || 0);
+      }
+      dateMap[d].earned += earning;
+
+      if (row.payment_method === 'cod') {
+        dateMap[d].cod_collected += parseFloat(row.cod_amount) || 0;
+      }
     }
+
+    // Add standalone bonuses / extras
+    for (const row of bonusRows) {
+      const d = row.date;
+      if (!d) continue;
+      if (!dateMap[d]) dateMap[d] = { date: d, deliveries: 0, earned: 0, cod_collected: 0 };
+      dateMap[d].earned += Number(row.earned) || 0;
+    }
+
+    // Round earned values
+    const rows = Object.values(dateMap)
+      .map(r => ({ ...r, earned: Math.round(r.earned * 100) / 100 }))
+      .sort((a, b) => (b.date > a.date ? 1 : -1));
 
     return res.json({ success: true, data: rows });
   } catch (err) {
