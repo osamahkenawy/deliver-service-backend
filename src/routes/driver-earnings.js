@@ -2,6 +2,7 @@ import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { logAudit } from '../lib/audit.js';
+import { getFinancialConfig, computeDriverEarning } from '../lib/financial.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -180,6 +181,53 @@ router.post('/bulk-pay', async (req, res) => {
     return res.json({ success: true, message: `${result.affectedRows} earnings marked as paid` });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to bulk pay' });
+  }
+});
+
+// POST /api/driver-earnings/recalculate — backfill missing earnings for delivered orders
+router.post('/recalculate', async (req, res) => {
+  try {
+    const { driver_id } = req.body;
+    const config = await getFinancialConfig(req.tenantId);
+
+    if ((parseFloat(config.driverEarningRate) || 0) <= 0) {
+      return res.status(400).json({ success: false, message: 'Driver earning rate is not configured. Go to Settings → Delivery and set it first.' });
+    }
+
+    // Find delivered orders without driver_earnings records
+    let where = "o.tenant_id = ? AND o.status = 'delivered' AND o.driver_id IS NOT NULL";
+    const params = [req.tenantId];
+    if (driver_id) { where += ' AND o.driver_id = ?'; params.push(driver_id); }
+
+    const orders = await query(
+      `SELECT o.id, o.driver_id, o.delivery_fee, o.cod_amount, o.payment_method
+       FROM orders o
+       LEFT JOIN driver_earnings de ON de.order_id = o.id AND de.driver_id = o.driver_id AND de.tenant_id = o.tenant_id
+       WHERE ${where} AND de.id IS NULL
+       ORDER BY o.delivered_at DESC LIMIT 500`,
+      params
+    );
+
+    let created = 0;
+    for (const order of orders) {
+      const deliveryFee = parseFloat(order.delivery_fee) || 0;
+      const codAmount = order.payment_method === 'cod' ? (parseFloat(order.cod_amount) || 0) : 0;
+      const { baseAmount, codBonus, netEarning } = computeDriverEarning({ deliveryFee, codAmount, config });
+
+      if (netEarning <= 0) continue;
+
+      await execute(
+        `INSERT INTO driver_earnings (tenant_id, driver_id, order_id, earning_type, base_amount, bonus, deductions, net_amount, status)
+         VALUES (?, ?, ?, 'delivery', ?, ?, 0, ?, 'pending')`,
+        [req.tenantId, order.driver_id, order.id, baseAmount, codBonus, netEarning]
+      );
+      created++;
+    }
+
+    return res.json({ success: true, message: `Backfilled ${created} earnings for ${orders.length} delivered orders`, created, scanned: orders.length });
+  } catch (err) {
+    console.error('Recalculate earnings error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to recalculate earnings' });
   }
 });
 

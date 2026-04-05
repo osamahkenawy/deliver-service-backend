@@ -652,7 +652,29 @@ router.get('/dashboard', async (req, res) => {
         `SELECT COALESCE(SUM(net_amount), 0) as total FROM driver_earnings WHERE driver_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
         [driver.id, req.tenantId]
       );
-      if (parseFloat(earnRow?.total) > 0) today.earned_today = parseFloat(earnRow.total);
+      if (parseFloat(earnRow?.total) > 0) {
+        today.earned_today = parseFloat(earnRow.total);
+      } else if (parseFloat(today.delivered_today) > 0) {
+        // No driver_earnings yet — compute from settings on-the-fly
+        try {
+          const { getFinancialConfig, computeDriverEarning } = await import('../lib/financial.js');
+          const config = await getFinancialConfig(req.tenantId);
+          const rate = parseFloat(config.driverEarningRate) || 0;
+          if (rate > 0) {
+            const todaysOrders = await query(
+              `SELECT delivery_fee, cod_amount, payment_method FROM orders WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered' AND DATE(delivered_at) = CURDATE()`,
+              [driver.id, req.tenantId]
+            );
+            let totalEarned = 0;
+            for (const o of todaysOrders) {
+              const codAmt = o.payment_method === 'cod' ? (parseFloat(o.cod_amount) || 0) : 0;
+              const { netEarning } = computeDriverEarning({ deliveryFee: parseFloat(o.delivery_fee) || 0, codAmount: codAmt, config });
+              totalEarned += netEarning;
+            }
+            if (totalEarned > 0) today.earned_today = Math.round(totalEarned * 100) / 100;
+          }
+        } catch (_) {}
+      }
     } catch (_) {}
 
     // Pending pickup count
