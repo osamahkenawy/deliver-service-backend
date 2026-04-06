@@ -56,7 +56,7 @@ router.put('/', async (req, res) => {
     }
 
     // Update tenant fields
-    const allowedTenantFields = ['name', 'logo_url', 'logo_url_white', 'phone', 'email', 'address', 'building_name', 'floor', 'office_number', 'area', 'company_lat', 'company_lng', 'city', 'emirate', 'country', 'timezone'];
+    const allowedTenantFields = ['name', 'logo_url', 'logo_url_white', 'phone', 'email', 'address', 'building_name', 'floor', 'office_number', 'area', 'company_lat', 'company_lng', 'city', 'emirate', 'country', 'currency', 'timezone'];
     const tenantUpdates = Object.entries(tenant).filter(([k]) => allowedTenantFields.includes(k));
     if (tenantUpdates.length) {
       const setClause = tenantUpdates.map(([k]) => `${k} = ?`).join(', ');

@@ -2832,7 +2832,7 @@ router.get('/earnings/daily', async (req, res) => {
 router.get('/settings', async (req, res) => {
   try {
     const [tenant] = await query(
-      'SELECT id, name, slug, logo_url, logo_url_white, settings FROM tenants WHERE id = ?',
+      'SELECT id, name, slug, logo_url, logo_url_white, currency, settings FROM tenants WHERE id = ?',
       [req.tenantId]
     );
     if (!tenant) return res.status(404).json({ success: false, message: 'Tenant not found' });
@@ -2854,7 +2854,7 @@ router.get('/settings', async (req, res) => {
           auto_cod_collect: settings.auto_cod_collect !== false,
           navigation_provider: settings.navigation_provider || 'google_maps',
           language: settings.driver_app_language || 'en',
-          currency: settings.currency || 'AED',
+          currency: tenant.currency || settings.currency || 'AED',
           photo_capture_limit: photoLimit,
           max_photo_size_mb: 10,
           allowed_photo_types: ['jpg', 'jpeg', 'png', 'webp'],
