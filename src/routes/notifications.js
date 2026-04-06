@@ -106,7 +106,7 @@ const DEFAULT_TEMPLATES = [
   { template_key: 'order_in_transit', label: 'Out for Delivery',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} is out for delivery. Expected shortly!' },
   { template_key: 'order_delivered',  label: 'Order Delivered',   channels: JSON.stringify(['sms','email','push']), message: 'Hi {name}, your order {order_number} has been delivered. Thank you!' },
   { template_key: 'order_failed',     label: 'Delivery Failed',   channels: JSON.stringify(['sms','email']),        message: 'We were unable to deliver order {order_number}. Please contact us to reschedule.' },
-  { template_key: 'cod_collected',    label: 'COD Collected',     channels: JSON.stringify(['sms','email']),        message: 'Cash on delivery of AED {amount} collected for order {order_number}.' },
+  { template_key: 'cod_collected',    label: 'COD Collected',     channels: JSON.stringify(['sms','email']),        message: 'Cash on delivery of {amount} collected for order {order_number}.' },
   { template_key: 'order_returned',   label: 'Order Returned',    channels: JSON.stringify(['sms','email']),        message: 'Order {order_number} is being returned to the hub.' },
 ];
 

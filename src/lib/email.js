@@ -408,7 +408,7 @@ export async function sendNotificationEmail({ to, subject, title, body, ctaText,
 /**
  * Build an order-status email with a nice status timeline table.
  */
-export function buildOrderStatusEmail({ order, status, trackingUrl, branding }) {
+export function buildOrderStatusEmail({ order, status, trackingUrl, branding, currency = 'AED' }) {
   const statusEmoji = {
     pending:    '🕐', confirmed: '✅', assigned: '👤', accepted: '✅', picked_up: '📦',
     in_transit: '🚗', delivered: '🎉', failed: '❌', returned: '↩️', cancelled: '🚫',
@@ -466,7 +466,7 @@ export function buildOrderStatusEmail({ order, status, trackingUrl, branding }) 
       </tr>
       ${order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0 ? `<tr>
         <td style="padding:8px 0;color:#94a3b8;">COD Amount</td>
-        <td style="padding:8px 0;font-weight:700;color:#d97706;">AED ${parseFloat(order.cod_amount).toFixed(2)}</td>
+        <td style="padding:8px 0;font-weight:700;color:#d97706;">${currency} ${parseFloat(order.cod_amount).toFixed(2)}</td>
       </tr>` : ''}
       ${order.driver_name ? `<tr>
         <td style="padding:8px 0;color:#94a3b8;">Driver</td>

@@ -2119,6 +2119,8 @@ router.post('/cod/:orderId/collect', async (req, res) => {
     if (!order) return res.status(404).json({ success: false, message: 'COD order not found' });
 
     const amount = parseFloat(amount_collected) || parseFloat(order.cod_amount) || 0;
+    const [_t] = await query('SELECT currency FROM tenants WHERE id = ?', [req.tenantId]);
+    const currency = _t?.currency || 'AED';
 
     if (amount_collected && parseFloat(amount_collected) > parseFloat(order.cod_amount)) {
       return res.status(400).json({ success: false, message: `Cannot collect more than COD amount (${order.cod_amount})` });
@@ -2133,10 +2135,10 @@ router.post('/cod/:orderId/collect', async (req, res) => {
     // Log
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
-      [order.id, 'in_transit', req.user.id, `COD ${amount} AED collected via ${payment_method_detail || 'cash'}. ${notes || ''}`.trim()]
+      [order.id, 'in_transit', req.user.id, `COD ${amount} ${currency} collected via ${payment_method_detail || 'cash'}. ${notes || ''}`.trim()]
     );
 
-    return res.json({ success: true, message: `COD ${amount} AED collected`, amount });
+    return res.json({ success: true, message: `COD ${amount} ${currency} collected`, amount });
   } catch (err) {
     console.error('[DriverApp] cod collect error:', err);
     return res.status(500).json({ success: false, message: 'Failed to collect COD' });

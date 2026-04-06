@@ -220,7 +220,9 @@ router.post('/bulk-pay', async (req, res) => {
       entityType: 'driver_earning', entityId: driver_id || null,
       newValue: { paid_count: paidIds.length, paid_amount: actualPaid, payment_method: payment_method || 'cash', requested_amount: payAmount } });
 
-    return res.json({ success: true, message: `${paidIds.length} earnings marked as paid (AED ${actualPaid.toFixed(2)})`, paid_count: paidIds.length, paid_amount: actualPaid });
+    const [_t] = await query('SELECT currency FROM tenants WHERE id = ?', [req.tenantId]);
+    const currency = _t?.currency || 'AED';
+    return res.json({ success: true, message: `${paidIds.length} earnings marked as paid (${currency} ${actualPaid.toFixed(2)})`, paid_count: paidIds.length, paid_amount: actualPaid });
   } catch (err) {
     console.error('Bulk pay error:', err);
     return res.status(500).json({ success: false, message: 'Failed to bulk pay' });

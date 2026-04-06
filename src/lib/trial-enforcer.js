@@ -229,7 +229,7 @@ async function checkSubscriptionRenewals() {
       SELECT s.id, s.tenant_id, s.plan, s.billing_cycle, s.price_monthly, s.price_yearly,
              s.current_period_end,
              DATEDIFF(s.current_period_end, NOW()) AS days_until_renewal,
-             t.name AS tenant_name, t.email AS tenant_email
+             t.name AS tenant_name, t.email AS tenant_email, t.currency
       FROM subscriptions s
       JOIN tenants t ON t.id = s.tenant_id
       WHERE s.status = 'active'
@@ -255,7 +255,7 @@ async function checkSubscriptionRenewals() {
           <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin:16px 0;">
             <div style="margin-bottom:8px;"><span style="color:#6b7280;">Plan:</span> <strong>${sub.plan.charAt(0).toUpperCase() + sub.plan.slice(1)}</strong></div>
             <div style="margin-bottom:8px;"><span style="color:#6b7280;">Cycle:</span> <strong>${sub.billing_cycle === 'yearly' ? 'Annual (15% off)' : 'Monthly'}</strong></div>
-            <div><span style="color:#6b7280;">Amount:</span> <strong style="color:#f97316;">AED ${Number(amount).toFixed(2)}</strong></div>
+            <div><span style="color:#6b7280;">Amount:</span> <strong style="color:#f97316;">${sub.currency || 'AED'} ${Number(amount).toFixed(2)}</strong></div>
           </div>
           <p>Your payment method will be charged automatically. To update payment or change plans:</p>
           <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Manage Subscription</a>

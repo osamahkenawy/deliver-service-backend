@@ -163,8 +163,8 @@ function buildVars(order, extra = {}) {
     tracking_url:       trackingUrl(order.tracking_token),
     driver_name:        order.driver_name          || extra.driver_name || 'your driver',
     driver_phone:       order.driver_phone         || extra.driver_phone || '',
-    cod_amount:         order.cod_amount ? `AED ${parseFloat(order.cod_amount).toFixed(2)}` : '',
-    delivery_fee:       order.delivery_fee ? `AED ${parseFloat(order.delivery_fee).toFixed(2)}` : '',
+    cod_amount:         order.cod_amount ? `${extra.currency || 'AED'} ${parseFloat(order.cod_amount).toFixed(2)}` : '',
+    delivery_fee:       order.delivery_fee ? `${extra.currency || 'AED'} ${parseFloat(order.delivery_fee).toFixed(2)}` : '',
     // Package-level variables
     barcode:            extra.barcode              || order.barcode || '',
     package_number:     extra.package_number       || '',
@@ -191,7 +191,9 @@ function buildVars(order, extra = {}) {
  * @param {Object}  [opts.extra]     – Extra template variables
  */
 export async function notifyOrderStatus({ order, status, tenantId, changedBy, extra = {} }) {
-  const vars = buildVars(order, extra);
+  const [_t] = await query('SELECT currency FROM tenants WHERE id = ?', [tenantId]);
+  const currency = _t?.currency || 'AED';
+  const vars = buildVars(order, { ...extra, currency });
   const meta = STATUS_META[status];
   if (!meta) return;
 
@@ -227,7 +229,7 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
       const html     = buildOrderStatusEmail({
         order, status,
         trackingUrl: trackingUrl(order.tracking_token),
-        branding,
+        branding, currency,
       });
       const emailResult = await sendEmail({ to: recipientEmail, subject, html, tenantId });
       results.email = emailResult;
@@ -251,7 +253,7 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
       if (client?.email && client.email !== recipientEmail) {
         const branding = await getTenantBranding(tenantId);
         const subject  = interpolate(`Order ${order.order_number} — ${meta.label}`, vars);
-        const html     = buildOrderStatusEmail({ order, status, trackingUrl: trackingUrl(order.tracking_token), branding });
+        const html     = buildOrderStatusEmail({ order, status, trackingUrl: trackingUrl(order.tracking_token), branding, currency });
         await sendEmail({ to: client.email, subject, html, tenantId });
         await logNotification({
           tenantId, type: 'email', recipientEmail: client.email,
@@ -387,9 +389,12 @@ export async function notifyOrderStatus({ order, status, tenantId, changedBy, ex
  * Notify when a driver is assigned to an order.
  */
 export async function notifyDriverAssigned({ order, driver, tenantId }) {
+  const [_t] = await query('SELECT currency FROM tenants WHERE id = ?', [tenantId]);
+  const currency = _t?.currency || 'AED';
   const vars = buildVars(order, {
     driver_name:  driver.full_name || driver.name,
     driver_phone: driver.phone,
+    currency,
   });
 
   // SMS to recipient
@@ -415,7 +420,7 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
         order: { ...order, driver_name: vars.driver_name, driver_phone: vars.driver_phone },
         status: 'assigned',
         trackingUrl: trackingUrl(order.tracking_token),
-        branding,
+        branding, currency,
       });
       await sendEmail({ to: recipientEmail, subject, html, tenantId });
       await logNotification({
@@ -465,7 +470,7 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
               <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Phone</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.recipient_phone || '—'}</td></tr>
               <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Pickup From</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.pickup_address || order.sender_address || '—'}</td></tr>
               <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Deliver To</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.recipient_address || '—'}</td></tr>
-              ${order.cod_amount ? `<tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">COD Amount</td><td style="padding:8px 12px;border:1px solid #e2e8f0;color:#f97316;font-weight:700;">AED ${parseFloat(order.cod_amount).toFixed(2)}</td></tr>` : ''}
+              ${order.cod_amount ? `<tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">COD Amount</td><td style="padding:8px 12px;border:1px solid #e2e8f0;color:#f97316;font-weight:700;">${currency} ${parseFloat(order.cod_amount).toFixed(2)}</td></tr>` : ''}
               <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Dispatch Date</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${dispatchDate}</td></tr>
               <tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Dispatch Time</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${dispatchTime}</td></tr>
               ${order.notes ? `<tr><td style="padding:8px 12px;border:1px solid #e2e8f0;font-weight:600;background:#f8fafc;">Notes</td><td style="padding:8px 12px;border:1px solid #e2e8f0;">${order.notes}</td></tr>` : ''}
@@ -494,7 +499,7 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
       await createInAppNotification({
         tenantId, userId: driver.user_id,
         title: 'New Delivery Assigned',
-        body: `Order ${order.order_number} to ${order.recipient_name || 'customer'}. Pickup from ${order.pickup_address || order.sender_address || 'hub'}. Dispatched: ${dispatchDateStr}${order.cod_amount ? '. COD: AED ' + parseFloat(order.cod_amount).toFixed(2) : ''}`,
+        body: `Order ${order.order_number} to ${order.recipient_name || 'customer'}. Pickup from ${order.pickup_address || order.sender_address || 'hub'}. Dispatched: ${dispatchDateStr}${order.cod_amount ? '. COD: ' + currency + ' ' + parseFloat(order.cod_amount).toFixed(2) : ''}`,
         type: 'assignment', icon: 'assignment',
         link: '/driver/orders', orderId: order.id,
       });
@@ -536,7 +541,9 @@ export async function notifyDriverAssigned({ order, driver, tenantId }) {
 // ═══════════════════════════════════════════════════════════════
 
 export async function notifyCODCollected({ order, amount, tenantId }) {
-  const vars = buildVars(order, { amount: `AED ${parseFloat(amount).toFixed(2)}` });
+  const [_t] = await query('SELECT currency FROM tenants WHERE id = ?', [tenantId]);
+  const currency = _t?.currency || 'AED';
+  const vars = buildVars(order, { amount: `${currency} ${parseFloat(amount).toFixed(2)}`, currency });
 
   // SMS to client
   if (order.recipient_phone) {

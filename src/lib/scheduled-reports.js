@@ -62,8 +62,8 @@ async function generateReportData(tenantId, days = 1) {
 }
 
 /* ── Build HTML email body ───────────────────────────────────── */
-function buildReportHTML(data, periodLabel, branding) {
-  const fmtAED = v => `AED ${parseFloat(v || 0).toFixed(2)}`;
+function buildReportHTML(data, periodLabel, branding, currency = 'AED') {
+  const fmtAED = v => `${currency} ${parseFloat(v || 0).toFixed(2)}`;
 
   const zoneRows = data.topZones.map(z =>
     `<tr><td style="padding:8px 12px;border-bottom:1px solid #f1f5f9">${z.zone}</td>
@@ -155,7 +155,9 @@ async function executeSchedule(schedule) {
     const periodLabel = schedule.frequency === 'weekly' ? 'Weekly' : 'Daily';
     const data = await generateReportData(schedule.tenant_id, days);
     const branding = await getTenantBranding(schedule.tenant_id);
-    const html = buildReportHTML(data, periodLabel, branding);
+    const [_t] = await query('SELECT currency FROM tenants WHERE id = ?', [schedule.tenant_id]);
+    const currency = _t?.currency || 'AED';
+    const html = buildReportHTML(data, periodLabel, branding, currency);
 
     const recipients = schedule.recipients
       ? (typeof schedule.recipients === 'string' ? JSON.parse(schedule.recipients) : schedule.recipients)

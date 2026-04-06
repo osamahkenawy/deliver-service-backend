@@ -21,7 +21,7 @@ router.post('/login', async (req, res) => {
              u.role, u.is_active, u.is_owner, u.avatar_url, u.email_verified,
              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
-             t.industry as tenant_type,
+             t.industry as tenant_type, t.currency as tenant_currency,
              dr.id as driver_id
       FROM users u
       LEFT JOIN tenants t ON u.tenant_id = t.id
@@ -120,6 +120,7 @@ router.post('/login', async (req, res) => {
       logo_url_white: userData.tenant_logo_white,
       industry: userData.tenant_type,
       status: userData.tenant_status,
+      currency: userData.tenant_currency || 'AED',
     };
     const response = { success: true, data: { ...userData, tenant, token, role_name, permitted_modules } };
     if (subscription_warning) response.subscription_warning = subscription_warning;
@@ -246,7 +247,7 @@ router.get('/session', authMiddleware, async (req, res) => {
               u.is_active, u.is_owner, u.avatar_url,
               t.name as tenant_name, t.slug as tenant_slug, t.industry as tenant_type,
               t.status as tenant_status, t.logo_url as tenant_logo,
-              t.logo_url_white as tenant_logo_white,
+              t.logo_url_white as tenant_logo_white, t.currency as tenant_currency,
               dr.id as driver_id
        FROM users u
        LEFT JOIN tenants t ON u.tenant_id = t.id
@@ -311,6 +312,7 @@ router.get('/session', authMiddleware, async (req, res) => {
       logo_url_white: user.tenant_logo_white,
       industry: user.tenant_type,
       status: user.tenant_status,
+      currency: user.tenant_currency || 'AED',
     };
     return res.json({ success: true, data: { ...user, tenant, role_name, permitted_modules } });
   } catch (err) {

@@ -456,10 +456,12 @@ router.post('/recurring-invoices/generate', async (req, res) => {
       const taxAmount = ri.tax_rate > 0 ? Math.round(ri.amount * (ri.tax_rate / 100) * 100) / 100 : 0;
       const total = parseFloat(ri.amount) + taxAmount;
 
+      const [_tc] = await query('SELECT currency FROM tenants WHERE id = ?', [req.tenantId]);
+      const tenantCurrency = _tc?.currency || 'AED';
       await execute(
         `INSERT INTO invoices (tenant_id, invoice_number, client_id, subtotal, tax_rate, tax_amount, total_amount, currency, status, notes, invoice_type)
          VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-        [req.tenantId, invoiceNumber, ri.client_id, ri.amount, ri.tax_rate, taxAmount, total, 'AED', 'sent',
+        [req.tenantId, invoiceNumber, ri.client_id, ri.amount, ri.tax_rate, taxAmount, total, tenantCurrency, 'sent',
          `Generated from recurring template #${ri.id}: ${ri.description}`, 'invoice']
       );
 

@@ -191,7 +191,7 @@ function computeDynamicPrice(planConfig, billingCycle, estimatedDeliveries) {
  * If estimatedDeliveries is provided, creates a custom price for the dynamic amount.
  * Stripe requires a persistent Price object for subscription updates / proration.
  */
-async function getOrCreateStripePrice(plan, billingCycle, estimatedDeliveries = 0) {
+async function getOrCreateStripePrice(plan, billingCycle, estimatedDeliveries = 0, currency = 'aed') {
   const PLAN_PRICES = await getPlanPrices();
   const planConfig = PLAN_PRICES[plan];
   if (!planConfig) throw new Error(`Unknown plan: ${plan}`);
@@ -201,7 +201,7 @@ async function getOrCreateStripePrice(plan, billingCycle, estimatedDeliveries = 
     : planConfig[billingCycle];
 
   // Use amount in cache key so different delivery volumes get different prices
-  const cacheKey = `${plan}_${billingCycle}_${unitAmount}`;
+  const cacheKey = `${plan}_${billingCycle}_${unitAmount}_${currency}`;
   const cached = getFromPriceCache(cacheKey);
   if (cached) return cached;
 
@@ -249,7 +249,7 @@ async function getOrCreateStripePrice(plan, billingCycle, estimatedDeliveries = 
   const price = await stripe.prices.create({
     product: product.id,
     unit_amount: unitAmount,
-    currency: 'aed',
+    currency,
     recurring: { interval },
     metadata: { traseallo_plan: plan, traseallo_cycle: billingCycle },
   });
@@ -307,13 +307,13 @@ router.post('/create-checkout-session', authMiddleware, async (req, res) => {
     const planName = getPlanName(PLAN_PRICES, plan);
 
     // Get tenant info for metadata
-    const [tenant] = await query('SELECT name, email, slug FROM tenants WHERE id = ?', [tenantId]);
+    const [tenant] = await query('SELECT name, email, slug, currency FROM tenants WHERE id = ?', [tenantId]);
     if (!tenant) {
       return res.status(404).json({ success: false, message: 'Tenant not found' });
     }
 
     // Get or create a persistent Stripe Price (dynamic if estimated_deliveries > 0)
-    const priceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries);
+    const priceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries, (tenant?.currency || 'AED').toLowerCase());
 
     const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
 
@@ -357,6 +357,8 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
     const { plan, billing_cycle = 'monthly' } = req.body;
     const estimated_deliveries = Math.min(500000, Math.max(0, parseInt(req.body.estimated_deliveries) || 0));
     const tenantId = req.tenantId;
+    const [_tc] = await query('SELECT currency FROM tenants WHERE id = ?', [tenantId]);
+    const tenantCurrency = _tc?.currency || 'AED';
 
     const PLAN_PRICES = await getPlanPrices();
 
@@ -376,7 +378,7 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
         has_subscription: false,
         message: 'No active Stripe subscription. A full checkout is required.',
         full_amount: PLAN_PRICES[plan][billing_cycle] / 100,
-        currency: 'AED',
+        currency: tenantCurrency,
       });
     }
 
@@ -399,7 +401,7 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
         has_subscription: false,
         message: 'Stripe subscription is no longer active. A full checkout is required.',
         full_amount: PLAN_PRICES[plan][billing_cycle] / 100,
-        currency: 'AED',
+        currency: tenantCurrency,
       });
     }
 
@@ -409,7 +411,7 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
     }
 
     // Get new price ID (dynamic if estimated_deliveries > 0)
-    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries);
+    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries, tenantCurrency.toLowerCase());
 
     // Preview the upcoming invoice with the proposed change
     const prorationDate = Math.floor(Date.now() / 1000);
@@ -432,7 +434,7 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
     const lines = upcomingInvoice.lines.data.map(line => ({
       description: line.description,
       amount: line.amount / 100,
-      currency: 'AED',
+      currency: tenantCurrency,
       proration: line.type === 'invoiceitem' || !!line.proration || (line.description && (line.description.includes('Unused time') || line.description.includes('Remaining time'))),
     }));
 
@@ -477,7 +479,7 @@ router.post('/preview-upgrade', authMiddleware, async (req, res) => {
       },
       line_items: lines,
       proration_date: prorationDate,
-      currency: 'AED',
+      currency: tenantCurrency,
     });
   } catch (err) {
     console.error('[Stripe] Preview upgrade error:', err.message);
@@ -497,6 +499,8 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
     const { plan, billing_cycle = 'monthly', proration_date } = req.body;
     const estimated_deliveries = Math.min(500000, Math.max(0, parseInt(req.body.estimated_deliveries) || 0));
     const tenantId = req.tenantId;
+    const [_tc2] = await query('SELECT currency FROM tenants WHERE id = ?', [tenantId]);
+    const tenantCurrency = _tc2?.currency || 'AED';
 
     const PLAN_PRICES = await getPlanPrices();
 
@@ -555,7 +559,7 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
     }
 
     // Get new price ID (dynamic if estimated_deliveries > 0)
-    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries);
+    const newPriceId = await getOrCreateStripePrice(plan, billing_cycle, estimated_deliveries, tenantCurrency.toLowerCase());
 
     // Build update params
     const updateParams = {
@@ -604,7 +608,7 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
         // Payment method failed (declined, insufficient funds, etc.)
         // Revert the subscription back to the previous price
         try {
-          const revertPriceId = await getOrCreateStripePrice(sub.plan, sub.billing_cycle || 'monthly', 0);
+          const revertPriceId = await getOrCreateStripePrice(sub.plan, sub.billing_cycle || 'monthly', 0, tenantCurrency.toLowerCase());
           await stripe.subscriptions.update(sub.stripe_subscription_id, {
             items: [{ id: currentItem.id, price: revertPriceId }],
             proration_behavior: 'none',
@@ -702,11 +706,13 @@ router.post('/upgrade-subscription', authMiddleware, async (req, res) => {
 async function logBillingAudit(tenantId, subscriptionId, details) {
   const invoiceNumber = `PRO-${tenantId}-${Date.now().toString(36).toUpperCase()}`;
   const notes = JSON.stringify(details);
+  const [_tc] = await query('SELECT currency FROM tenants WHERE id = ?', [tenantId]);
+  const auditCurrency = _tc?.currency || 'AED';
 
   await execute(
     `INSERT INTO platform_invoices (tenant_id, subscription_id, invoice_number, amount, currency, status, billing_period_start, billing_period_end, paid_at, payment_method, notes)
-     VALUES (?, ?, ?, 0, 'AED', 'paid', CURDATE(), CURDATE(), NOW(), 'stripe_proration', ?)`,
-    [tenantId, subscriptionId, invoiceNumber, notes]
+     VALUES (?, ?, ?, 0, ?, 'paid', CURDATE(), CURDATE(), NOW(), 'stripe_proration', ?)`,
+    [tenantId, subscriptionId, invoiceNumber, auditCurrency, notes]
   );
 
   console.log(`[Billing Audit] ${invoiceNumber} — ${details.type}: ${details.previous_plan} → ${details.new_plan}`);
@@ -812,10 +818,11 @@ async function sendInvoiceEmails(tenantId, plan, billingCycle, planConfig) {
   const recipients = await getInvoiceRecipients(tenantId);
   if (recipients.size === 0) return;
 
-  const [tenant] = await query('SELECT id, name, slug, email FROM tenants WHERE id = ?', [tenantId]);
+  const [tenant] = await query('SELECT id, name, slug, email, currency FROM tenants WHERE id = ?', [tenantId]);
   if (!tenant) return;
   const admins = await query("SELECT email, full_name FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
 
+  const tenantCurrency = tenant?.currency || 'AED';
   const planName = getPlanName(null, plan);
   const priceAED = billingCycle === 'yearly'
     ? (planConfig.yearly / 100).toFixed(2)
@@ -838,8 +845,8 @@ async function sendInvoiceEmails(tenantId, plan, billingCycle, planConfig) {
       Below is your invoice for your records.
     </p>
     ${buildInvoiceBoxHtml(invoiceNumber, invoiceDate, tenant.name, [
-      { description: `Traseallo ${planName}`, cycle: cycleLabel, amount: `AED ${priceAED}` },
-    ], `AED ${priceAED}`)}
+      { description: `Traseallo ${planName}`, cycle: cycleLabel, amount: `${tenantCurrency} ${priceAED}` },
+    ], `${tenantCurrency} ${priceAED}`)}
     <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:18px 22px;margin:0 0 24px;">
       <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#166534;">&#10003; Plan Activated: ${planName}</p>
       <p style="margin:0;font-size:13px;color:#166534;">
@@ -863,10 +870,11 @@ async function sendProrationInvoiceEmail(tenantId, previousPlan, newPlan, billin
   const recipients = await getInvoiceRecipients(tenantId);
   if (recipients.size === 0) return;
 
-  const [tenant] = await query('SELECT id, name, slug, email FROM tenants WHERE id = ?', [tenantId]);
+  const [tenant] = await query('SELECT id, name, slug, email, currency FROM tenants WHERE id = ?', [tenantId]);
   if (!tenant) return;
   const admins = await query("SELECT email, full_name FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1", [tenantId]);
 
+  const tenantCurrency = tenant?.currency || 'AED';
   const prevName = getPlanName(null, previousPlan);
   const newName = getPlanName(null, newPlan);
   const cycleLabel = billingCycle === 'yearly' ? 'Annual' : 'Monthly';
@@ -889,7 +897,7 @@ async function sendProrationInvoiceEmail(tenantId, previousPlan, newPlan, billin
       <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#1e40af;">&#128260; Proration Applied</p>
       <p style="margin:0;font-size:13px;color:#1e40af;">
         You were only charged the <strong>prorated difference</strong> for the remaining days in this billing period.
-        Your next full billing cycle will be at the new plan rate of <strong>AED ${newPriceAED}/${billingCycle === 'yearly' ? 'year' : 'month'}</strong>.
+        Your next full billing cycle will be at the new plan rate of <strong>${tenantCurrency} ${newPriceAED}/${billingCycle === 'yearly' ? 'year' : 'month'}</strong>.
       </p>
     </div>
 
@@ -1374,7 +1382,7 @@ export async function handleStripeEvent(event) {
       const invoice = event.data.object;
       const [sub] = await query(
         `SELECT s.tenant_id, s.plan, s.billing_cycle, s.price_monthly, s.price_yearly,
-                s.current_period_end, t.name AS tenant_name, t.email AS tenant_email
+                s.current_period_end, t.name AS tenant_name, t.email AS tenant_email, t.currency
          FROM subscriptions s
          JOIN tenants t ON t.id = s.tenant_id
          WHERE s.stripe_customer_id = ? AND s.status = 'active'
@@ -1404,7 +1412,7 @@ export async function handleStripeEvent(event) {
               </div>
               <div style="display:flex;justify-content:space-between;">
                 <span style="color:#6b7280;">Amount</span>
-                <strong style="color:#f97316;">AED ${Number(amount).toFixed(2)}</strong>
+                <strong style="color:#f97316;">${sub.currency || 'AED'} ${Number(amount).toFixed(2)}</strong>
               </div>
             </div>
             <p>Your payment method on file will be charged automatically. If you need to update your payment method or change your plan, visit your settings:</p>
