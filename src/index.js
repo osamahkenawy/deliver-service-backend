@@ -182,6 +182,14 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+// ── Root + robots.txt (prevent Googlebot 401) ────────────────
+app.get('/', (_req, res) => {
+  res.json({ success: true, message: 'Trasealla Solutions API', version: '1.0.0' });
+});
+app.get('/robots.txt', (_req, res) => {
+  res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+});
+
 // ── Public routes (no tenant needed) ─────────────────────
 // Public invoice PDF download — QR code scanning (no auth/tenant required)
 app.use('/api/invoices/public', invoicePublicRouter);
