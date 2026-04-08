@@ -956,6 +956,76 @@ router.delete('/email-templates/:id', verifySuperAdmin, async (req, res) => {
   }
 });
 
+// Toggle template active/inactive
+router.patch('/email-templates/:id/toggle', verifySuperAdmin, async (req, res) => {
+  try {
+    await execute('UPDATE sa_email_templates SET is_active = NOT is_active WHERE id = ?', [req.params.id]);
+    const rows = await query('SELECT is_active FROM sa_email_templates WHERE id = ?', [req.params.id]);
+    await logAudit(req, 'template_toggled', 'email_template', parseInt(req.params.id), { is_active: rows[0]?.is_active });
+    res.json({ success: true, is_active: rows[0]?.is_active });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to toggle template' });
+  }
+});
+
+// Duplicate template
+router.post('/email-templates/:id/duplicate', verifySuperAdmin, async (req, res) => {
+  try {
+    const rows = await query('SELECT * FROM sa_email_templates WHERE id = ?', [req.params.id]);
+    if (!rows?.length) return res.status(404).json({ error: 'Template not found' });
+    const t = rows[0];
+    const newSlug = `${t.slug}_copy_${Date.now()}`;
+    const result = await execute(
+      'INSERT INTO sa_email_templates (name, slug, subject, body, variables, category, is_active) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [`${t.name} (Copy)`, newSlug, t.subject, t.body, t.variables, t.category, false]
+    );
+    await logAudit(req, 'template_duplicated', 'email_template', result.insertId, { source_id: t.id });
+    res.status(201).json({ id: result.insertId, slug: newSlug, success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to duplicate template' });
+  }
+});
+
+// Fetch all available recipients grouped by source
+router.get('/email-templates/recipients', verifySuperAdmin, async (req, res) => {
+  try {
+    const search = req.query.search ? `%${req.query.search}%` : null;
+    const source = req.query.source || 'all';
+
+    let tenants = [], contacts = [], trials = [];
+
+    if (source === 'all' || source === 'tenants') {
+      const tenantQuery = search
+        ? 'SELECT id, name, email, status FROM tenants WHERE email IS NOT NULL AND email != "" AND (name LIKE ? OR email LIKE ?) ORDER BY name'
+        : 'SELECT id, name, email, status FROM tenants WHERE email IS NOT NULL AND email != "" ORDER BY name';
+      tenants = await query(tenantQuery, search ? [search, search] : []);
+    }
+
+    if (source === 'all' || source === 'contacts') {
+      const contactQuery = search
+        ? 'SELECT id, first_name, last_name, email, status FROM landing_contacts WHERE email IS NOT NULL AND email != "" AND (first_name LIKE ? OR last_name LIKE ? OR email LIKE ?) ORDER BY created_at DESC'
+        : 'SELECT id, first_name, last_name, email, status FROM landing_contacts WHERE email IS NOT NULL AND email != "" ORDER BY created_at DESC';
+      contacts = await query(contactQuery, search ? [search, search, search] : []);
+    }
+
+    if (source === 'all' || source === 'trials') {
+      const trialQuery = search
+        ? 'SELECT id, first_name, last_name, email, company_name, status FROM trial_requests WHERE email IS NOT NULL AND email != "" AND (first_name LIKE ? OR last_name LIKE ? OR email LIKE ? OR company_name LIKE ?) ORDER BY created_at DESC'
+        : 'SELECT id, first_name, last_name, email, company_name, status FROM trial_requests WHERE email IS NOT NULL AND email != "" ORDER BY created_at DESC';
+      trials = await query(trialQuery, search ? [search, search, search, search] : []);
+    }
+
+    res.json({
+      tenants: (tenants || []).map(t => ({ id: t.id, name: t.name, email: t.email, type: 'tenant', status: t.status })),
+      contacts: (contacts || []).map(c => ({ id: c.id, name: `${c.first_name} ${c.last_name}`.trim(), email: c.email, type: 'contact', status: c.status })),
+      trials: (trials || []).map(t => ({ id: t.id, name: `${t.first_name} ${t.last_name}`.trim(), email: t.email, company: t.company_name, type: 'trial', status: t.status })),
+    });
+  } catch (error) {
+    console.error('Fetch recipients error:', error);
+    res.status(500).json({ error: 'Failed to fetch recipients' });
+  }
+});
+
 // Send test email
 router.post('/email-templates/:id/test', verifySuperAdmin, async (req, res) => {
   try {
@@ -966,18 +1036,91 @@ router.post('/email-templates/:id/test', verifySuperAdmin, async (req, res) => {
     if (!templates?.length) return res.status(404).json({ error: 'Template not found' });
 
     const template = templates[0];
-    // Replace variables with sample data
     let body = template.body;
+    let subject = template.subject;
     const vars = JSON.parse(template.variables || '[]');
     for (const v of vars) {
-      body = body.replace(new RegExp(`{{${v}}}`, 'g'), `[Sample: ${v}]`);
+      const re = new RegExp(`\\{\\{${v}\\}\\}`, 'g');
+      body = body.replace(re, `[Sample: ${v}]`);
+      subject = subject.replace(re, `[Sample: ${v}]`);
     }
 
-    await sendNotificationEmail({ to, subject: `[TEST] ${template.subject}`, title: template.subject, body });
+    await sendNotificationEmail({ to, subject: `[TEST] ${subject}`, title: subject, body });
     await logAudit(req, 'template_test_sent', 'email_template', parseInt(req.params.id), { to });
     res.json({ success: true, message: `Test email sent to ${to}` });
   } catch (error) {
+    console.error('Test email error:', error);
     res.status(500).json({ error: 'Failed to send test email' });
+  }
+});
+
+// Send template email to selected recipients
+router.post('/email-templates/:id/send', verifySuperAdmin, async (req, res) => {
+  try {
+    const { recipients, customVariables } = req.body;
+    if (!recipients || !Array.isArray(recipients) || recipients.length === 0) {
+      return res.status(400).json({ error: 'At least one recipient is required' });
+    }
+
+    // Limit bulk send to 100 recipients at a time
+    if (recipients.length > 100) {
+      return res.status(400).json({ error: 'Maximum 100 recipients per send' });
+    }
+
+    const templates = await query('SELECT * FROM sa_email_templates WHERE id = ?', [req.params.id]);
+    if (!templates?.length) return res.status(404).json({ error: 'Template not found' });
+    if (!templates[0].is_active) return res.status(400).json({ error: 'Template is disabled. Enable it before sending.' });
+
+    const template = templates[0];
+    const vars = JSON.parse(template.variables || '[]');
+    const results = { sent: 0, failed: 0, errors: [] };
+
+    for (const recipient of recipients) {
+      try {
+        let body = template.body;
+        let subject = template.subject;
+
+        // Build variable map for this recipient
+        const varMap = {
+          tenant_name: recipient.name || '',
+          name: recipient.name || '',
+          first_name: (recipient.name || '').split(' ')[0] || '',
+          last_name: (recipient.name || '').split(' ').slice(1).join(' ') || '',
+          email: recipient.email || '',
+          company_name: recipient.company || recipient.name || '',
+          ...(customVariables || {}),
+        };
+
+        for (const v of vars) {
+          const re = new RegExp(`\\{\\{${v}\\}\\}`, 'g');
+          const replacement = varMap[v] || customVariables?.[v] || '';
+          body = body.replace(re, replacement);
+          subject = subject.replace(re, replacement);
+        }
+
+        const result = await sendNotificationEmail({
+          to: recipient.email,
+          subject,
+          title: subject,
+          body,
+        });
+
+        if (result.success) results.sent++;
+        else { results.failed++; results.errors.push({ email: recipient.email, error: result.error }); }
+      } catch (err) {
+        results.failed++;
+        results.errors.push({ email: recipient.email, error: err.message });
+      }
+    }
+
+    await logAudit(req, 'template_bulk_sent', 'email_template', parseInt(req.params.id), {
+      total: recipients.length, sent: results.sent, failed: results.failed,
+    });
+
+    res.json({ success: true, ...results });
+  } catch (error) {
+    console.error('Send email error:', error);
+    res.status(500).json({ error: 'Failed to send emails' });
   }
 });
 
