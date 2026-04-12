@@ -11,6 +11,7 @@ import { initDatabase, execute, query } from './lib/database.js';
 import { startScheduledReports } from './lib/scheduled-reports.js';
 import { startTrialEnforcer } from './lib/trial-enforcer.js';
 import { startDataRetention } from './lib/data-retention.js';
+import { startDeliveryDelayChecker } from './lib/delivery-delay-checker.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -387,6 +388,8 @@ async function start() {
       startTrialEnforcer();
       // D.5 — Start daily data retention enforcement cron
       startDataRetention();
+      // D.6 — Start delivery delay checker (every 30 min)
+      startDeliveryDelayChecker();
     });
   } catch (error) {
     console.error('Failed to start server:', error);

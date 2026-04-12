@@ -96,7 +96,7 @@ router.get('/orders', async (req, res) => {
       `SELECT o.id, o.order_number, o.status, o.order_type, o.category,
               o.recipient_name, o.recipient_phone, o.recipient_address, o.recipient_emirate,
               o.payment_method, o.cod_amount, o.delivery_fee, o.discount, o.total_amount,
-              o.tracking_token, o.awb_number, o.created_at, o.scheduled_at,
+              o.tracking_token, o.awb_number, o.created_at, o.scheduled_at, o.delivered_at,
               d.full_name as driver_name
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
