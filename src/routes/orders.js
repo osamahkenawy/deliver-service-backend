@@ -167,7 +167,7 @@ router.get('/', async (req, res) => {
        LEFT JOIN drivers d ON o.driver_id = d.id
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
-       ${where} ORDER BY o.created_at DESC LIMIT ${lim} OFFSET ${offset}`,
+       ${where} ORDER BY COALESCE(o.delivered_at, o.updated_at, o.created_at) DESC LIMIT ${lim} OFFSET ${offset}`,
       params
     );
     return res.json({ success: true, data: orders, pagination: { total, page: pg, limit: lim } });
