@@ -168,7 +168,6 @@ router.get('/', async (req, res) => {
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
        ${where} ORDER BY
-         CASE WHEN o.status IN ('pending','confirmed','assigned','accepted','picked_up','in_transit') THEN 0 ELSE 1 END ASC,
          GREATEST(COALESCE(o.delivered_at, o.created_at), COALESCE(o.failed_at, o.created_at), o.created_at) DESC
        LIMIT ${lim} OFFSET ${offset}`,
       params
