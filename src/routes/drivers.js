@@ -156,8 +156,8 @@ router.get('/me', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const recentOrders = await query(
-      `SELECT id, order_number, status, recipient_name, recipient_emirate, delivery_fee, created_at
-       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 15`,
+      `SELECT id, order_number, status, recipient_name, recipient_emirate, delivery_fee, created_at, delivered_at
+       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY COALESCE(delivered_at, created_at) DESC LIMIT 50`,
       [driver.id, req.tenantId]
     );
     return res.json({ success: true, data: { ...driver, recent_orders: recentOrders } });
@@ -190,8 +190,8 @@ router.get('/:id', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
 
     const recentOrders = await query(
-      `SELECT id, order_number, status, recipient_name, recipient_emirate, delivery_fee, created_at
-       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 15`,
+      `SELECT id, order_number, status, recipient_name, recipient_emirate, delivery_fee, created_at, delivered_at
+       FROM orders WHERE driver_id = ? AND tenant_id = ? ORDER BY COALESCE(delivered_at, created_at) DESC LIMIT 50`,
       [req.params.id, req.tenantId]
     );
     return res.json({ success: true, data: { ...driver, recent_orders: recentOrders } });

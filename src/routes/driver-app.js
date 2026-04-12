@@ -1193,6 +1193,78 @@ router.post('/pickups/:orderId/arrived', async (req, res) => {
 });
 
 /**
+ * POST /api/driver-app/pickups/:orderId/proof-photo
+ * Upload pickup proof photo — saves to pickup_proof_url (NOT proof_of_delivery_url)
+ */
+router.post('/pickups/:orderId/proof-photo', proofUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      'SELECT id FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
+      [req.params.orderId, req.tenantId, driver.id, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    await ensureDeliveryPhotosTable();
+
+    const url = `/uploads/proofs/${req.file.filename}`;
+    const { caption, lat, lng } = req.body;
+
+    // Insert into delivery_photos as pickup_proof type
+    await execute(
+      `INSERT INTO delivery_photos (tenant_id, order_id, stop_id, driver_id, photo_url, photo_type, caption, lat, lng)
+       VALUES (?, ?, NULL, ?, ?, 'pickup_proof', ?, ?, ?)`,
+      [req.tenantId, order.id, driver.id, url, caption || null, lat || null, lng || null]
+    );
+
+    // Update pickup_proof_url (NOT proof_of_delivery_url)
+    await execute('UPDATE orders SET pickup_proof_url = ? WHERE id = ?', [url, order.id]);
+
+    return res.json({ success: true, url, message: 'Pickup proof photo uploaded' });
+  } catch (err) {
+    console.error('[DriverApp] pickup proof-photo upload error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Photo upload failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/pickups/:orderId/signature
+ * Upload pickup/merchant signature — saves to pickup_signature_url (NOT signature_url)
+ */
+router.post('/pickups/:orderId/signature', signatureUpload.single('file'), async (req, res) => {
+  try {
+    const driver = await getDriver(req);
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+
+    const [order] = await query(
+      'SELECT id FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
+      [req.params.orderId, req.tenantId, driver.id, driver.id]
+    );
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+
+    let url;
+    if (!req.file && req.body?.signature) {
+      url = await saveBase64Signature(req.body.signature, `pickup_${order.id}`);
+    } else if (req.file) {
+      url = `/uploads/signatures/${req.file.filename}`;
+    } else {
+      return res.status(400).json({ success: false, message: 'No file or signature data provided' });
+    }
+
+    // Update pickup_signature_url (NOT signature_url which is for recipient)
+    await execute('UPDATE orders SET pickup_signature_url = ? WHERE id = ?', [url, order.id]);
+
+    return res.json({ success: true, url, message: 'Pickup signature uploaded' });
+  } catch (err) {
+    console.error('[DriverApp] pickup signature upload error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Signature upload failed' });
+  }
+});
+
+/**
  * POST /api/driver-app/pickups/:orderId/confirm
  * Confirm pickup — packages collected
  * Body: { barcode_scanned, notes, lat, lng, scanned_packages: [barcode1, barcode2] }
