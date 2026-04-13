@@ -1301,6 +1301,13 @@ router.patch('/:id/assign-driver', async (req, res) => {
       [driver_id]
     );
 
+    // Track assignment in order_assignments table (for assigned_at timestamp)
+    await execute('UPDATE order_assignments SET is_current = FALSE WHERE order_id = ?', [req.params.id]);
+    await execute(
+      'INSERT INTO order_assignments (order_id, driver_id, assigned_by, assigned_at, is_current) VALUES (?, ?, ?, NOW(), TRUE)',
+      [req.params.id, driver_id, req.user.id]
+    );
+
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
       [req.params.id, 'assigned', req.user.id, `Assigned to driver: ${driver.full_name}`]
