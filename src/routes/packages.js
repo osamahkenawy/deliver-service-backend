@@ -403,7 +403,8 @@ router.get('/order/:orderId', async (req, res) => {
       `SELECT o.id, o.order_number, o.tracking_token, o.master_tracking, o.status,
               o.total_packages, o.delivered_packages,
               o.sender_name, o.sender_phone, o.sender_address,
-              o.scheduled_at,
+              DATE_ADD(o.created_at, INTERVAL 4 HOUR) AS created_at,
+              DATE_ADD(o.scheduled_at, INTERVAL 4 HOUR) AS scheduled_at,
               DATE_ADD(COALESCE(oa.assigned_at, osl.created_at, o.created_at), INTERVAL 4 HOUR) AS assigned_at
        FROM orders o
        LEFT JOIN order_assignments oa ON oa.order_id = o.id AND oa.driver_id = o.driver_id AND oa.is_current = TRUE
