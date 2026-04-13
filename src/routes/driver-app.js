@@ -949,10 +949,18 @@ router.get('/orders/:id', async (req, res) => {
 
     const [order] = await query(
       `SELECT o.*, c.full_name AS client_name, c.phone AS client_phone,
-              z.name AS zone_name
+              z.name AS zone_name,
+              COALESCE(oa.assigned_at, osl.assigned_log_time, o.created_at) AS assigned_at
        FROM orders o
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN order_assignments oa ON oa.order_id = o.id AND oa.driver_id = o.driver_id AND oa.is_current = TRUE
+       LEFT JOIN (
+         SELECT order_id, MIN(created_at) AS assigned_log_time 
+         FROM order_status_logs 
+         WHERE status = 'assigned'
+         GROUP BY order_id
+       ) osl ON osl.order_id = o.id
        WHERE o.id = ? AND o.tenant_id = ? AND (o.driver_id = ? OR o.pickup_driver_id = ?)`,
       [req.params.id, req.tenantId, driver.id, driver.id]
     );
