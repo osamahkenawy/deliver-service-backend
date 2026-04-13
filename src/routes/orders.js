@@ -164,7 +164,7 @@ router.get('/', async (req, res) => {
       `SELECT o.*, d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type,
               c.full_name as client_name, z.name as zone_name,
               DATE_ADD(o.created_at, INTERVAL 4 HOUR) AS created_at,
-              DATE_ADD(o.scheduled_at, INTERVAL 4 HOUR) AS scheduled_at,
+              o.scheduled_at,
               DATE_ADD(COALESCE(oa.assigned_at, osl_assign.created_at, o.created_at), INTERVAL 4 HOUR) AS assigned_at
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
@@ -465,7 +465,7 @@ router.get('/:id', async (req, res) => {
               c.full_name as client_name, c.phone as client_phone, c.company_name,
               z.name as zone_name,
               DATE_ADD(o.created_at, INTERVAL 4 HOUR) AS created_at,
-              DATE_ADD(o.scheduled_at, INTERVAL 4 HOUR) AS scheduled_at,
+              o.scheduled_at,
               DATE_ADD(COALESCE(oa.assigned_at, osl_assign.created_at, o.created_at), INTERVAL 4 HOUR) AS assigned_at
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
