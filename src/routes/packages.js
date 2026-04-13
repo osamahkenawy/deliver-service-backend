@@ -404,7 +404,7 @@ router.get('/order/:orderId', async (req, res) => {
               o.total_packages, o.delivered_packages,
               o.sender_name, o.sender_phone, o.sender_address,
               o.scheduled_at,
-              COALESCE(oa.assigned_at, osl.created_at, o.created_at) AS assigned_at
+              DATE_ADD(COALESCE(oa.assigned_at, osl.created_at, o.created_at), INTERVAL 4 HOUR) AS assigned_at
        FROM orders o
        LEFT JOIN order_assignments oa ON oa.order_id = o.id AND oa.driver_id = o.driver_id AND oa.is_current = TRUE
        LEFT JOIN (SELECT order_id, MIN(created_at) AS created_at FROM order_status_logs WHERE status = 'assigned' GROUP BY order_id) osl ON osl.order_id = o.id
