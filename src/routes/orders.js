@@ -162,11 +162,14 @@ router.get('/', async (req, res) => {
     const [{ total }] = await query(`SELECT COUNT(*) as total FROM orders o ${where}`, params);
     const orders = await query(
       `SELECT o.*, d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type,
-              c.full_name as client_name, z.name as zone_name
+              c.full_name as client_name, z.name as zone_name,
+              COALESCE(oa.assigned_at, osl_assign.created_at, o.created_at) AS assigned_at
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN order_assignments oa ON oa.order_id = o.id AND oa.driver_id = o.driver_id AND oa.is_current = TRUE
+       LEFT JOIN (SELECT order_id, MIN(created_at) AS created_at FROM order_status_logs WHERE status = 'assigned' GROUP BY order_id) osl_assign ON osl_assign.order_id = o.id
        ${where} ORDER BY
          GREATEST(COALESCE(o.delivered_at, o.created_at), COALESCE(o.failed_at, o.created_at), o.created_at) DESC
        LIMIT ${lim} OFFSET ${offset}`,
@@ -458,11 +461,14 @@ router.get('/:id', async (req, res) => {
     const [order] = await query(
       `SELECT o.*, d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.vehicle_plate,
               c.full_name as client_name, c.phone as client_phone, c.company_name,
-              z.name as zone_name
+              z.name as zone_name,
+              COALESCE(oa.assigned_at, osl_assign.created_at, o.created_at) AS assigned_at
        FROM orders o
        LEFT JOIN drivers d ON o.driver_id = d.id
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN order_assignments oa ON oa.order_id = o.id AND oa.driver_id = o.driver_id AND oa.is_current = TRUE
+       LEFT JOIN (SELECT order_id, MIN(created_at) AS created_at FROM order_status_logs WHERE status = 'assigned' GROUP BY order_id) osl_assign ON osl_assign.order_id = o.id
        WHERE o.id = ? AND o.tenant_id = ?`,
       [req.params.id, req.tenantId]
     );
