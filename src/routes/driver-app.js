@@ -908,11 +908,13 @@ router.get('/orders', async (req, res) => {
               o.signature_url, o.proof_of_delivery_url,
               o.calculated_distance_km, o.priority, o.estimated_delivery_at,
               o.created_at, o.picked_up_at, o.delivered_at, o.failed_at,
+              oa.assigned_at,
               c.full_name AS client_name, c.phone AS client_phone,
               z.name AS zone_name
        FROM orders o
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN order_assignments oa ON oa.order_id = o.id AND oa.driver_id = o.driver_id AND oa.is_current = TRUE
        WHERE ${where}
        ORDER BY ${orderBy}
        LIMIT ? OFFSET ?`,
