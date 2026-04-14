@@ -38,6 +38,7 @@ import { authMiddleware, generateToken } from '../middleware/auth.js';
 import { loadSubscription } from '../middleware/plan-gate.js';
 import { recordDriverEarning, getFinancialConfig, computeDriverEarning } from '../lib/financial.js';
 import { uploadToS3 } from '../lib/s3.js';
+import { sendEmail, buildEmailTemplate, getTenantBranding, getLogoCidAttachment } from '../lib/email.js';
 
 const router = express.Router();
 
@@ -305,9 +306,67 @@ router.post('/forgot-password', async (req, res) => {
       [otp, expires, user.id]
     );
 
-    // In production: send OTP via SMS/email service
-    // For dev: log it
-    console.log(`[DriverApp] Password reset OTP for ${user.username}: ${otp}`);
+    // Send OTP via email
+    const driverEmail = user.email;
+    if (driverEmail) {
+      // Get driver's tenant for branding
+      const driverRows = await query(
+        `SELECT d.tenant_id FROM drivers d WHERE d.user_id = ?`,
+        [user.id]
+      );
+      const tenantId = driverRows[0]?.tenant_id || null;
+      const branding = await getTenantBranding(tenantId);
+      const cidLogo = getLogoCidAttachment();
+
+      const emailHtml = buildEmailTemplate({
+        logoUrl: branding.isSystem ? cidLogo.src : branding.logoUrl,
+        logoAlt: branding.name,
+        accentColor: '#0d9488',
+        title: 'Password Reset Code',
+        bodyHtml: `
+          <p style="color:#6b7280;line-height:1.75;margin-bottom:16px;">
+            Hi ${user.full_name || user.username},
+          </p>
+          <p style="color:#6b7280;line-height:1.75;margin-bottom:16px;">
+            You requested to reset your password. Use the following code in the Driver App:
+          </p>
+          <div style="background:#f0fdfa;border-radius:8px;padding:24px;text-align:center;margin:24px 0;">
+            <span style="font-size:32px;font-weight:700;letter-spacing:8px;color:#0d9488;">${otp}</span>
+          </div>
+          <p style="color:#6b7280;line-height:1.75;margin-bottom:16px;">
+            This code will expire in <strong>15 minutes</strong>.
+          </p>
+          <p style="color:#9ca3af;font-size:14px;margin-top:24px;">
+            If you didn't request this, please ignore this email.
+          </p>
+        `,
+        footerName: branding.name,
+        isSystem: branding.isSystem,
+      });
+
+      sendEmail({
+        to: driverEmail,
+        subject: `Your Password Reset Code: ${otp}`,
+        html: emailHtml,
+        tenantId,
+        attachments: branding.isSystem ? [cidLogo.attachment] : [],
+      }).then(result => {
+        if (result.success) {
+          console.log(`[DriverApp] Password reset OTP email sent to ${driverEmail}`);
+        } else {
+          console.error(`[DriverApp] Failed to send OTP email to ${driverEmail}:`, result.error);
+        }
+      }).catch(err => {
+        console.error(`[DriverApp] Error sending OTP email:`, err.message);
+      });
+    } else {
+      console.log(`[DriverApp] No email for driver ${user.username}, cannot send OTP`);
+    }
+
+    // Also log in dev mode
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`[DriverApp] Password reset OTP for ${user.username}: ${otp}`);
+    }
 
     return res.json({
       success: true,
