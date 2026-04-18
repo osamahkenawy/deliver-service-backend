@@ -39,6 +39,7 @@ import { loadSubscription } from '../middleware/plan-gate.js';
 import { recordDriverEarning, getFinancialConfig, computeDriverEarning } from '../lib/financial.js';
 import { uploadToS3 } from '../lib/s3.js';
 import { sendEmail, buildEmailTemplate, getTenantBranding, getLogoCidAttachment } from '../lib/email.js';
+import { detectZone } from '../lib/zone-detect.js';
 
 const router = express.Router();
 
@@ -811,6 +812,13 @@ router.post('/orders/:id/accept', async (req, res) => {
       `UPDATE orders SET status = 'accepted', accepted_at = NOW() WHERE id = ?`,
       [order.id]
     );
+
+    // Mark driver as busy now that they explicitly accepted
+    await execute(
+      "UPDATE drivers SET status = 'busy' WHERE id = ? AND status = 'available'",
+      [driver.id]
+    );
+
     // Log status
     await execute(
       `INSERT INTO order_status_logs (order_id, status, changed_by, note)
@@ -851,6 +859,16 @@ router.post('/orders/:id/reject', async (req, res) => {
       `UPDATE orders SET driver_id = NULL, status = 'pending' WHERE id = ?`,
       [order.id]
     );
+
+    // Release driver back to available if they have no other active orders
+    const [activeCount] = await query(
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','picked_up','in_transit')",
+      [driver.id]
+    );
+    if (!activeCount?.cnt || activeCount.cnt === 0) {
+      await execute("UPDATE drivers SET status = 'available' WHERE id = ? AND status = 'busy'", [driver.id]);
+    }
+
     // Log rejection
     await execute(
       `INSERT INTO order_status_logs (order_id, status, changed_by, note)
@@ -2608,6 +2626,16 @@ router.post('/location', async (req, res) => {
       'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading, accuracy) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [driver.id, order_id || null, lat, lng, speed || null, heading || null, accuracy || null]
     );
+
+    // Auto-detect zone from GPS if driver has none assigned
+    try {
+      if (!driver.zone_id) {
+        const zoneId = await detectZone(req.tenantId, parseFloat(lat), parseFloat(lng));
+        if (zoneId) {
+          await execute('UPDATE drivers SET zone_id = ? WHERE id = ?', [zoneId, driver.id]);
+        }
+      }
+    } catch (_) { /* zone detection not critical */ }
 
     return res.json({ success: true, message: 'Location updated' });
   } catch (err) {

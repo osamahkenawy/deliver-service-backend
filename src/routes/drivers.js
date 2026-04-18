@@ -6,6 +6,7 @@ import { getIO } from '../lib/socket.js';
 import { sendNotificationEmail } from '../lib/email.js';
 import { getUsageStats } from '../middleware/plan-gate.js';
 import { config } from '../config.js';
+import { detectZone } from '../lib/zone-detect.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -392,6 +393,17 @@ router.patch('/:id/location', async (req, res) => {
       'INSERT INTO driver_locations (driver_id, order_id, lat, lng, speed, heading) VALUES (?, ?, ?, ?, ?, ?)',
       [req.params.id, order_id || null, lat, lng, speed ?? null, heading ?? null]
     );
+
+    // Auto-detect zone from GPS if driver has none assigned
+    try {
+      const [drv] = await query('SELECT zone_id FROM drivers WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
+      if (drv && !drv.zone_id) {
+        const zoneId = await detectZone(req.tenantId, parseFloat(lat), parseFloat(lng));
+        if (zoneId) {
+          await execute('UPDATE drivers SET zone_id = ? WHERE id = ?', [zoneId, req.params.id]);
+        }
+      }
+    } catch (_) { /* zone detection not critical */ }
 
     // Emit real-time location update
     try {

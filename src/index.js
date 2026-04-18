@@ -12,6 +12,8 @@ import { startScheduledReports } from './lib/scheduled-reports.js';
 import { startTrialEnforcer } from './lib/trial-enforcer.js';
 import { startDataRetention } from './lib/data-retention.js';
 import { startDeliveryDelayChecker } from './lib/delivery-delay-checker.js';
+import { startAcceptanceTimeout } from './lib/acceptance-timeout.js';
+import { startStaleDriverChecker } from './lib/stale-driver-checker.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -390,6 +392,10 @@ async function start() {
       startDataRetention();
       // D.6 — Start delivery delay checker (every 30 min)
       startDeliveryDelayChecker();
+      // D.7 — Start acceptance timeout checker (every 5 min)
+      startAcceptanceTimeout();
+      // D.8 — Start stale driver checker (every 10 min)
+      startStaleDriverChecker();
     });
   } catch (error) {
     console.error('Failed to start server:', error);

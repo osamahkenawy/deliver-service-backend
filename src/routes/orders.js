@@ -1305,11 +1305,8 @@ router.patch('/:id/assign-driver', async (req, res) => {
       [driver_id, driver_id, req.params.id, req.tenantId]
     );
 
-    // Mark driver as busy (now has an active order)
-    await execute(
-      "UPDATE drivers SET status = 'busy' WHERE id = ?",
-      [driver_id]
-    );
+    // NOTE: Driver stays in current status until they explicitly accept.
+    // Status changes to 'busy' in POST /api/driver-app/orders/:id/accept
 
     // Track assignment in order_assignments table (for assigned_at timestamp)
     await execute('UPDATE order_assignments SET is_current = FALSE WHERE order_id = ?', [req.params.id]);
