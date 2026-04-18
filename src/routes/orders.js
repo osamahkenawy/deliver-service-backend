@@ -3,7 +3,7 @@ import xss from 'xss';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { sendSMS, interpolate } from '../lib/sms.js';
-import { notifyOrderStatus } from '../lib/notify.js';
+import { notifyOrderStatus, notifyDriverAssigned } from '../lib/notify.js';
 import { dispatchWebhook, orderStatusToEvent } from '../lib/webhook-dispatcher.js';
 import { createInvoiceFromOrder } from './invoices.js';
 import { getFinancialConfig, computeOrderFinancials, recordDriverEarning } from '../lib/financial.js';
@@ -1343,6 +1343,10 @@ router.patch('/:id/assign-driver', async (req, res) => {
         console.error('⚠️ Failed to auto-assign AWB:', awbErr.message);
       }
     }
+
+    // Notify driver via push notification (FCM + Web Push) + email + SMS to recipient
+    notifyDriverAssigned({ order, driver, tenantId: req.tenantId })
+      .catch(e => console.error('[assign-driver] notify error:', e.message));
 
     return res.json({ success: true, message: `Order assigned to ${driver.full_name}`, driver_id });
   } catch (err) {

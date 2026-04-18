@@ -82,6 +82,8 @@ init_server() {
 
   # ── 2. Clone repos ─────────────────────────────────────────
   log "Step 2: Cloning repositories..."
+  git config --global --add safe.directory "$BACKEND_DIR" 2>/dev/null || true
+  git config --global --add safe.directory "$FRONTEND_DIR" 2>/dev/null || true
 
   if [ -d "$BACKEND_DIR/.git" ]; then
     warn "Backend repo exists, pulling latest..."
@@ -363,6 +365,8 @@ update_deploy() {
 
   # 1. Source already synced via rsync from Mac (or pull if running directly on server)
   log "Step 1: Ensuring latest code..."
+  git config --global --add safe.directory "$BACKEND_DIR" 2>/dev/null || true
+  git config --global --add safe.directory "$FRONTEND_DIR" 2>/dev/null || true
   if [[ -d "$BACKEND_DIR/.git" ]]; then
     cd "$BACKEND_DIR" && git pull origin main 2>/dev/null || true
     ok "Backend updated (git)"
