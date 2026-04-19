@@ -222,6 +222,7 @@ router.post('/optimize-driver/:driverId', async (req, res) => {
         })),
         total_distance_km: result.total_distance_km,
         total_duration_min: result.total_duration_min,
+        polyline: result.polyline || [],
       },
     });
   } catch (err) {

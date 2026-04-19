@@ -138,7 +138,8 @@ router.get('/stats', async (req, res) => {
 router.get('/', async (req, res) => {
   try {
     const { status, driver_id, client_id, zone_id, date_from, date_to,
-            order_type, payment_method, search, page = 1, limit = 50 } = req.query;
+            order_type, payment_method, search, page = 1, limit = 50,
+            sort_by, sort_dir } = req.query;
     const pg = parseInt(page, 10) || 1;
     const lim = parseInt(limit, 10) || 50;
     const offset = (pg - 1) * lim;
@@ -172,8 +173,12 @@ router.get('/', async (req, res) => {
        LEFT JOIN zones z ON o.zone_id = z.id
        LEFT JOIN order_assignments oa ON oa.order_id = o.id AND oa.driver_id = o.driver_id AND oa.is_current = TRUE
        LEFT JOIN (SELECT order_id, MIN(created_at) AS created_at FROM order_status_logs WHERE status = 'assigned' GROUP BY order_id) osl_assign ON osl_assign.order_id = o.id
-       ${where} ORDER BY
-         GREATEST(COALESCE(o.delivered_at, o.created_at), COALESCE(o.failed_at, o.created_at), o.created_at) DESC
+       ${where} ORDER BY ${(() => {
+         const validCols = { date:'o.created_at', cod:'o.cod_amount', zone:'z.name', status:'o.status', recipient:'o.recipient_name', order_number:'o.order_number', delivered_at:'o.delivered_at' };
+         const col = validCols[sort_by];
+         if (col) { const d = sort_dir === 'asc' ? 'ASC' : 'DESC'; return `${col} ${d}`; }
+         return 'GREATEST(COALESCE(o.delivered_at, o.created_at), COALESCE(o.failed_at, o.created_at), o.created_at) DESC';
+       })()}
        LIMIT ${lim} OFFSET ${offset}`,
       params
     );  
@@ -637,12 +642,11 @@ router.post('/', async (req, res) => {
     const VALID_ORDER_TYPES = ['standard', 'express', 'same_day', 'scheduled', 'return'];
     const VALID_CATEGORIES  = ['parcel', 'document', 'food', 'grocery', 'medicine', 'electronics', 'fragile', 'other'];
     const VALID_PAY_METHODS = ['cod', 'prepaid', 'credit', 'wallet'];
-    const VALID_EMIRATES    = ['Dubai','Abu Dhabi','Sharjah','Ajman','Umm Al Quwain','Ras Al Khaimah','Fujairah'];
 
     const _order_type = (!order_type || !VALID_ORDER_TYPES.includes(order_type)) ? 'standard' : order_type;
     const _category   = (!category   || !VALID_CATEGORIES.includes(category))    ? 'parcel'   : category;
     const _payment_method = (!payment_method || !VALID_PAY_METHODS.includes(payment_method)) ? 'cod' : payment_method;
-    const recipient_emirate = (rawRecipientEmirate && VALID_EMIRATES.includes(rawRecipientEmirate)) ? rawRecipientEmirate : 'Dubai';
+    const recipient_emirate = rawRecipientEmirate ? String(rawRecipientEmirate).slice(0, 100) : null;
 
     // Coerce numeric fields — empty strings from forms must become numbers/null
     const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0   : parseFloat(cod_amount)   || 0;
@@ -1375,12 +1379,11 @@ router.put('/:id', async (req, res) => {
     const VALID_ORDER_TYPES = ['standard', 'express', 'same_day', 'scheduled', 'return'];
     const VALID_CATEGORIES  = ['parcel', 'document', 'food', 'grocery', 'medicine', 'electronics', 'fragile', 'other'];
     const VALID_PAY_METHODS = ['cod', 'prepaid', 'credit', 'wallet'];
-    const VALID_EMIRATES    = ['Dubai','Abu Dhabi','Sharjah','Ajman','Umm Al Quwain','Ras Al Khaimah','Fujairah'];
 
     const _order_type = (!order_type || !VALID_ORDER_TYPES.includes(order_type)) ? 'standard' : order_type;
     const _category   = (!category   || !VALID_CATEGORIES.includes(category))    ? 'parcel'   : category;
     const _payment_method = (!payment_method || !VALID_PAY_METHODS.includes(payment_method)) ? 'cod' : payment_method;
-    const _recipient_emirate = (recipient_emirate && VALID_EMIRATES.includes(recipient_emirate)) ? recipient_emirate : 'Dubai';
+    const _recipient_emirate = recipient_emirate ? String(recipient_emirate).slice(0, 100) : null;
 
     // Coerce numeric fields (same as POST)
     const _cod_amount   = cod_amount   === '' || cod_amount   == null ? 0    : parseFloat(cod_amount)   || 0;

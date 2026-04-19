@@ -94,6 +94,7 @@ async function createTables() {
       logo_url_white VARCHAR(500),
       address TEXT,
       city VARCHAR(100),
+      emirate VARCHAR(100),
       country VARCHAR(100) DEFAULT 'UAE',
       timezone VARCHAR(50) DEFAULT 'Asia/Dubai',
       currency VARCHAR(10) DEFAULT 'AED',
@@ -479,6 +480,14 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE zones ADD COLUMN radius DECIMAL(10,2) DEFAULT 5000 AFTER polygon`); } catch (e) {}
   try { await execute(`ALTER TABLE zones ADD COLUMN center_lat DECIMAL(10,7) DEFAULT NULL AFTER radius`); } catch (e) {}
   try { await execute(`ALTER TABLE zones ADD COLUMN center_lng DECIMAL(10,7) DEFAULT NULL AFTER center_lat`); } catch (e) {}
+
+  // ── Tenants table: ensure emirate column is VARCHAR (not ENUM) for multi-country support ──
+  try { await execute(`ALTER TABLE tenants ADD COLUMN emirate VARCHAR(100) DEFAULT NULL AFTER city`); } catch (e) {}
+  try { await execute(`ALTER TABLE tenants MODIFY COLUMN emirate VARCHAR(100) DEFAULT NULL`); } catch (e) {}
+
+  // ── Orders/Clients: ensure emirate columns are VARCHAR for multi-country support ──
+  try { await execute(`ALTER TABLE orders MODIFY COLUMN recipient_emirate VARCHAR(100) DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE clients MODIFY COLUMN emirate VARCHAR(100) DEFAULT NULL`); } catch (e) {}
 
   // ── Orders table: add missing columns used by routes but not in original CREATE TABLE ──
   try { await execute(`ALTER TABLE orders ADD COLUMN recipient_email VARCHAR(255) DEFAULT NULL AFTER recipient_phone`); } catch (e) {}

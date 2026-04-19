@@ -50,9 +50,12 @@ router.get('/', async (req, res) => {
     const active = await query(
       `SELECT o.*, o.recipient_lat, o.recipient_lng,
               o.total_packages, o.delivered_packages,
-              d.full_name as driver_name, d.phone as driver_phone
+              d.full_name as driver_name, d.phone as driver_phone,
+              z.name as zone_name, c.full_name as client_name
        FROM orders o
        JOIN drivers d ON o.driver_id = d.id
+       LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN clients c ON o.client_id = c.id
        WHERE o.tenant_id = ? AND o.status IN ('assigned','accepted','picked_up','in_transit')
        ORDER BY o.updated_at DESC`,
       [req.tenantId]
