@@ -39,7 +39,8 @@ import { loadSubscription } from '../middleware/plan-gate.js';
 import { recordDriverEarning, getFinancialConfig, computeDriverEarning } from '../lib/financial.js';
 import { uploadToS3 } from '../lib/s3.js';
 import { sendEmail, buildEmailTemplate, getTenantBranding, getLogoCidAttachment } from '../lib/email.js';
-import { detectZone } from '../lib/zone-detect.js';
+import { detectZone, haversineMeters } from '../lib/zone-detect.js';
+import { getIO } from '../lib/socket.js';
 
 const router = express.Router();
 
@@ -2636,6 +2637,123 @@ router.post('/location', async (req, res) => {
         }
       }
     } catch (_) { /* zone detection not critical */ }
+
+    // ── Geofence arrival auto-detection ─────────────────────────
+    // Check if driver is within radius of pickup or delivery point
+    try {
+      const dLat = parseFloat(lat), dLng = parseFloat(lng);
+      if (Number.isFinite(dLat) && Number.isFinite(dLng)) {
+        // Read configurable radius (default 200 meters)
+        const [radiusSetting] = await query(
+          "SELECT value FROM settings WHERE tenant_id = ? AND `key` = 'geofence_radius_meters'",
+          [req.tenantId]
+        );
+        const RADIUS = parseInt(radiusSetting?.value, 10) || 200;
+
+        // Get all active orders for this driver
+        const activeOrders = await query(
+          `SELECT id, order_number, status, pickup_status,
+                  sender_lat, sender_lng, recipient_lat, recipient_lng,
+                  is_multi_stop
+           FROM orders
+           WHERE driver_id = ? AND tenant_id = ?
+             AND status IN ('accepted','picked_up','in_transit')`,
+          [driver.id, req.tenantId]
+        );
+
+        for (const ord of activeOrders) {
+          // ── Pickup geofence: auto-mark "driver_arrived" at pickup ──
+          if (ord.status === 'accepted' && ord.sender_lat && ord.sender_lng &&
+              (!ord.pickup_status || ord.pickup_status === 'en_route_to_pickup' || ord.pickup_status === 'pending_pickup')) {
+            const distPickup = haversineMeters(dLat, dLng, parseFloat(ord.sender_lat), parseFloat(ord.sender_lng));
+            if (distPickup <= RADIUS) {
+              await execute(
+                "UPDATE orders SET pickup_status = 'driver_arrived' WHERE id = ? AND pickup_status != 'driver_arrived' AND pickup_status != 'picked_up'",
+                [ord.id]
+              );
+              await execute(
+                'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+                [ord.id, ord.status, driver.user_id || driver.id, `Geofence: arrived at pickup (${Math.round(distPickup)}m)`, dLat, dLng]
+              );
+              // Update pickup_requests if exists
+              await execute(
+                `UPDATE pickup_requests SET status = 'arrived', arrived_at = NOW(), lat = ?, lng = ?
+                 WHERE order_id = ? AND tenant_id = ? AND status NOT IN ('picked_up','failed','cancelled','arrived')
+                 ORDER BY id DESC LIMIT 1`,
+                [dLat, dLng, ord.id, req.tenantId]
+              );
+              try {
+                const io = getIO();
+                io.to(`tenant:${req.tenantId}`).emit('order:geofence-arrival', {
+                  orderId: ord.id, orderNumber: ord.order_number,
+                  type: 'pickup', distance: Math.round(distPickup),
+                  driverId: driver.id, timestamp: new Date().toISOString(),
+                });
+              } catch (_) {}
+            }
+          }
+
+          // ── Delivery geofence: auto-mark arrival at delivery for single-stop ──
+          if (!ord.is_multi_stop && ord.recipient_lat && ord.recipient_lng &&
+              (ord.status === 'picked_up' || ord.status === 'in_transit')) {
+            const distDelivery = haversineMeters(dLat, dLng, parseFloat(ord.recipient_lat), parseFloat(ord.recipient_lng));
+            if (distDelivery <= RADIUS) {
+              // Log arrival — don't auto-deliver (driver still needs to confirm + capture POD)
+              await execute(
+                'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+                [ord.id, ord.status, driver.user_id || driver.id, `Geofence: arrived at delivery (${Math.round(distDelivery)}m)`, dLat, dLng]
+              );
+              try {
+                const io = getIO();
+                io.to(`tenant:${req.tenantId}`).emit('order:geofence-arrival', {
+                  orderId: ord.id, orderNumber: ord.order_number,
+                  type: 'delivery', distance: Math.round(distDelivery),
+                  driverId: driver.id, timestamp: new Date().toISOString(),
+                });
+              } catch (_) {}
+            }
+          }
+
+          // ── Multi-stop geofence: auto-mark current stop as arrived ──
+          if (ord.is_multi_stop && (ord.status === 'picked_up' || ord.status === 'in_transit')) {
+            const [nextStop] = await query(
+              `SELECT id, lat, lng, sequence_number, contact_name
+               FROM order_stops
+               WHERE order_id = ? AND status = 'pending' AND lat IS NOT NULL AND lng IS NOT NULL
+               ORDER BY sequence_number ASC LIMIT 1`,
+              [ord.id]
+            );
+            if (nextStop) {
+              const distStop = haversineMeters(dLat, dLng, parseFloat(nextStop.lat), parseFloat(nextStop.lng));
+              if (distStop <= RADIUS) {
+                await execute(
+                  "UPDATE order_stops SET status = 'arrived', arrived_at = NOW() WHERE id = ? AND status = 'pending'",
+                  [nextStop.id]
+                );
+                await execute(
+                  'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+                  [ord.id, ord.status, driver.user_id || driver.id,
+                   `Geofence: arrived at stop #${nextStop.sequence_number} "${nextStop.contact_name || ''}" (${Math.round(distStop)}m)`,
+                   dLat, dLng]
+                );
+                try {
+                  const io = getIO();
+                  io.to(`tenant:${req.tenantId}`).emit('order:geofence-arrival', {
+                    orderId: ord.id, orderNumber: ord.order_number,
+                    type: 'stop', stopId: nextStop.id, stopNumber: nextStop.sequence_number,
+                    distance: Math.round(distStop),
+                    driverId: driver.id, timestamp: new Date().toISOString(),
+                  });
+                } catch (_) {}
+              }
+            }
+          }
+        }
+      }
+    } catch (geoErr) {
+      console.error('[DriverApp] geofence check error:', geoErr.message);
+      /* geofence is non-critical — don't fail the location update */
+    }
 
     return res.json({ success: true, message: 'Location updated' });
   } catch (err) {
