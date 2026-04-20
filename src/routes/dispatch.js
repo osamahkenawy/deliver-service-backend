@@ -19,7 +19,8 @@ router.get('/', async (req, res) => {
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
        WHERE o.tenant_id = ? AND o.status IN ('pending','confirmed') AND o.driver_id IS NULL
-       ORDER BY o.scheduled_at ASC, o.created_at ASC`,
+       ORDER BY o.scheduled_at ASC, o.created_at ASC
+       LIMIT 500`,
       [req.tenantId]
     );
     const drivers = await query(
@@ -57,7 +58,25 @@ router.get('/', async (req, res) => {
        LEFT JOIN zones z ON o.zone_id = z.id
        LEFT JOIN clients c ON o.client_id = c.id
        WHERE o.tenant_id = ? AND o.status IN ('assigned','accepted','picked_up','in_transit')
-       ORDER BY o.updated_at DESC`,
+       ORDER BY o.updated_at DESC
+       LIMIT 500`,
+      [req.tenantId]
+    );
+    // ── Completed / delivered / failed orders updated today ──
+    const completed = await query(
+      `SELECT o.id, o.order_number, o.status, o.recipient_name, o.recipient_address,
+              o.recipient_area, o.recipient_emirate, o.payment_method, o.cod_amount,
+              o.total_packages, o.delivered_packages, o.updated_at, o.created_at,
+              d.full_name as driver_name,
+              z.name as zone_name, c.full_name as client_name
+       FROM orders o
+       LEFT JOIN drivers d ON o.driver_id = d.id
+       LEFT JOIN zones z ON o.zone_id = z.id
+       LEFT JOIN clients c ON o.client_id = c.id
+       WHERE o.tenant_id = ? AND o.status IN ('delivered','completed','failed','cancelled','returned')
+         AND DATE(o.updated_at) = CURDATE()
+       ORDER BY o.updated_at DESC
+       LIMIT 100`,
       [req.tenantId]
     );
     // ── Fetch packages + stops for all orders (unassigned + active) ──
@@ -107,6 +126,7 @@ router.get('/', async (req, res) => {
       available_drivers: drivers,
       all_drivers: allDrivers,
       active_deliveries: attachData(active),
+      completed_today: completed,
     }});
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to load dispatch board' });
@@ -330,6 +350,11 @@ router.post('/auto-assign', async (req, res) => {
       "UPDATE orders SET driver_id = ?, status = 'assigned' WHERE id = ? AND tenant_id = ?",
       [best.id, order_id, req.tenantId]
     );
+
+    // Store driver-to-pickup ETA
+    if (best.etaMin && best.etaMin < 999) {
+      await execute('UPDATE orders SET driver_eta_min = ? WHERE id = ?', [best.etaMin, order_id]).catch(() => {});
+    }
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
       [order_id, 'assigned', req.user.id, `Auto-assigned to ${best.full_name} (${best.distKm < 999 ? best.distKm.toFixed(1) + ' km / ' + (best.etaMin ? best.etaMin.toFixed(0) + ' min' : '?') + ' away' : 'same zone'})`]
@@ -378,6 +403,13 @@ router.post('/auto-assign', async (req, res) => {
 // Auto-assigns all unassigned pending/confirmed orders to nearest available drivers
 router.post('/auto-assign-all', async (req, res) => {
   try {
+    // Read configurable max orders per driver (default 5)
+    const [maxSetting] = await query(
+      "SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'max_orders_per_driver'",
+      [req.tenantId]
+    );
+    const maxOrdersPerDriver = maxSetting ? parseInt(maxSetting.value, 10) || 5 : 5;
+
     const unassigned = await query(
       "SELECT * FROM orders WHERE tenant_id = ? AND status IN ('pending','confirmed') AND driver_id IS NULL ORDER BY created_at ASC",
       [req.tenantId]
@@ -435,7 +467,7 @@ router.post('/auto-assign-all', async (req, res) => {
       const order = unassigned[oi];
       const oCoord = orderCoords[oi];
 
-      const available = drivers.filter(d => driverLoad[d.id] < 5); // max 5 per driver in batch
+      const available = drivers.filter(d => driverLoad[d.id] < maxOrdersPerDriver); // configurable per tenant
       if (!available.length) break;
 
       const scored = available.map(d => {
@@ -469,6 +501,33 @@ router.post('/auto-assign-all', async (req, res) => {
         "UPDATE orders SET driver_id = ?, status = 'assigned' WHERE id = ?",
         [best.id, order.id]
       );
+
+      // Store driver-to-pickup ETA from OSRM matrix
+      if (distMatrix && oCoord.valid) {
+        const driverIdx = distMatrix.driverMap.findIndex(dm => dm.id === best.id);
+        const orderCol = distMatrix.orderIndices[oi];
+        if (driverIdx >= 0 && orderCol >= 0) {
+          const etaMin = distMatrix.matrix.durations_min[driverIdx]?.[orderCol];
+          if (etaMin != null && etaMin < 999) {
+            await execute('UPDATE orders SET driver_eta_min = ? WHERE id = ?', [etaMin, order.id]).catch(() => {});
+          }
+        }
+      }
+
+      // Compute and store pickup→delivery route
+      try {
+        const pLat = parseFloat(order.sender_lat || order.pickup_lat);
+        const pLng = parseFloat(order.sender_lng || order.pickup_lng);
+        const dLat = parseFloat(order.recipient_lat);
+        const dLng = parseFloat(order.recipient_lng);
+        if (!isNaN(pLat) && !isNaN(pLng) && !isNaN(dLat) && !isNaN(dLng)) {
+          const routeData = await getRoute(pLat, pLng, dLat, dLng);
+          await execute(
+            'UPDATE orders SET route_distance_km = ?, route_duration_min = ?, route_polyline = ? WHERE id = ?',
+            [routeData.distance_km, routeData.duration_min, JSON.stringify(routeData.polyline), order.id]
+          );
+        }
+      } catch { /* route storage is best-effort */ }
       await execute(
         'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
         [order.id, 'assigned', req.user.id, `Batch auto-assigned to ${best.full_name}`]

@@ -22,7 +22,7 @@ router.post('/login', async (req, res) => {
              t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
              t.industry as tenant_type, t.currency as tenant_currency,
-             t.country as tenant_country, dr.id as driver_id
+             t.country as tenant_country, t.company_lat, t.company_lng, dr.id as driver_id
       FROM users u
       LEFT JOIN tenants t ON u.tenant_id = t.id
       LEFT JOIN drivers dr ON dr.user_id = u.id
@@ -122,6 +122,8 @@ router.post('/login', async (req, res) => {
       status: userData.tenant_status,
       currency: userData.tenant_currency || 'AED',
       country: userData.tenant_country || 'UAE',
+      company_lat: userData.company_lat || null,
+      company_lng: userData.company_lng || null,
     };
     const response = { success: true, data: { ...userData, tenant, token, role_name, permitted_modules } };
     if (subscription_warning) response.subscription_warning = subscription_warning;
@@ -145,8 +147,7 @@ router.post('/driver-login', async (req, res) => {
       `SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.full_name,
               u.role, u.is_active, u.avatar_url,
               t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
-              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
-              d.id as driver_id
+              t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,              t.company_lat, t.company_lng,              d.id as driver_id
        FROM users u
        LEFT JOIN tenants t ON u.tenant_id = t.id
        LEFT JOIN drivers d ON d.user_id = u.id
@@ -209,6 +210,8 @@ router.post('/driver-login', async (req, res) => {
           slug: user.tenant_slug,
           logo_url: user.tenant_logo,
           logo_url_white: user.tenant_logo_white,
+          company_lat: user.company_lat || null,
+          company_lng: user.company_lng || null,
         },
       },
       driver: driver ? {
@@ -249,7 +252,7 @@ router.get('/session', authMiddleware, async (req, res) => {
               t.name as tenant_name, t.slug as tenant_slug, t.industry as tenant_type,
               t.status as tenant_status, t.logo_url as tenant_logo,
               t.logo_url_white as tenant_logo_white, t.currency as tenant_currency,
-              t.country as tenant_country, dr.id as driver_id
+              t.country as tenant_country, t.company_lat, t.company_lng, dr.id as driver_id
        FROM users u
        LEFT JOIN tenants t ON u.tenant_id = t.id
        LEFT JOIN drivers dr ON dr.user_id = u.id
@@ -315,6 +318,8 @@ router.get('/session', authMiddleware, async (req, res) => {
       status: user.tenant_status,
       currency: user.tenant_currency || 'AED',
       country: user.tenant_country || 'UAE',
+      company_lat: user.company_lat || null,
+      company_lng: user.company_lng || null,
     };
     return res.json({ success: true, data: { ...user, tenant, role_name, permitted_modules } });
   } catch (err) {
