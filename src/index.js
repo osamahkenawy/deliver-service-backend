@@ -12,6 +12,7 @@ import { startScheduledReports } from './lib/scheduled-reports.js';
 import { startTrialEnforcer } from './lib/trial-enforcer.js';
 import { startDataRetention } from './lib/data-retention.js';
 import { startDeliveryDelayChecker } from './lib/delivery-delay-checker.js';
+import { startNotificationCleanup } from './lib/notification-cleanup.js';
 import { startAcceptanceTimeout } from './lib/acceptance-timeout.js';
 import { startStaleDriverChecker } from './lib/stale-driver-checker.js';
 
@@ -392,6 +393,8 @@ async function start() {
       startDataRetention();
       // D.6 — Start delivery delay checker (every 30 min)
       startDeliveryDelayChecker();
+      // D.6b — Start notification table cleanup (daily 03:15)
+      startNotificationCleanup();
       // D.7 — Start acceptance timeout checker (every 5 min)
       startAcceptanceTimeout();
       // D.8 — Start stale driver checker (every 10 min)

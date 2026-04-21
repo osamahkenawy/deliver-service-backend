@@ -22,9 +22,10 @@ router.get('/', async (req, res) => {
     const offset = (pg - 1) * lim;
     let where = 'WHERE n.tenant_id = ?';
     const params = [req.tenantId];
-    if (type)    { where += ' AND n.type = ?';   params.push(type); }
-    if (channel) { where += ' AND n.type = ?';   params.push(channel); }
-    if (status)  { where += ' AND n.status = ?'; params.push(status); }
+    // N17: `type` and `channel` both filter by n.type. Accept either, but apply only once.
+    const channelFilter = type || channel;
+    if (channelFilter) { where += ' AND n.type = ?';   params.push(channelFilter); }
+    if (status)        { where += ' AND n.status = ?'; params.push(status); }
 
     const [{ total }] = await query(`SELECT COUNT(*) as total FROM notifications n ${where}`, params);
     const notifications = await query(
@@ -182,6 +183,10 @@ router.post('/sms-test', async (req, res) => {
     if (!phone || !message) {
       return res.status(400).json({ success: false, message: 'phone and message required' });
     }
+    // N15: validate E.164 (+ followed by 8–15 digits) before hitting Twilio
+    if (!/^\+[1-9]\d{7,14}$/.test(String(phone).trim())) {
+      return res.status(400).json({ success: false, message: 'phone must be in E.164 format (e.g. +971501234567)' });
+    }
     const result = await sendSMS(phone, message);
     const status = result.success ? 'sent' : 'failed';
     await execute(
@@ -230,6 +235,10 @@ router.post('/email-test', async (req, res) => {
     const { to, subject, message, order_id } = req.body;
     if (!to || !message) {
       return res.status(400).json({ success: false, message: 'to (email) and message required' });
+    }
+    // N16: basic email format validation
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(to).trim())) {
+      return res.status(400).json({ success: false, message: 'to must be a valid email address' });
     }
     const result = await sendNotificationEmail({
       to,

@@ -30,6 +30,25 @@ import { getIO } from './socket.js';
  */
 export async function createInAppNotification({ tenantId, userId, title, body, type = 'info', icon = '🔔', link = null, orderId = null }) {
   try {
+    // ── N7: insert-time dedup ──
+    // For order-scoped notifications, suppress if an identical
+    // (user_id, order_id, type) row was created in the last hour.
+    // Prevents racing crons / endpoints from inserting duplicates.
+    if (orderId) {
+      try {
+        const dup = await query(
+          `SELECT id FROM user_notifications
+            WHERE user_id = ? AND order_id = ? AND type = ?
+              AND created_at > DATE_SUB(NOW(), INTERVAL 1 HOUR)
+            LIMIT 1`,
+          [userId, orderId, type]
+        );
+        if (dup && dup.length) {
+          return { success: true, id: dup[0].id, deduped: true };
+        }
+      } catch (_) { /* table or columns may not exist yet — proceed */ }
+    }
+
     const result = await execute(
       `INSERT INTO user_notifications (tenant_id, user_id, title, body, type, icon, link, order_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,

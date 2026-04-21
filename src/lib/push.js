@@ -61,10 +61,23 @@ export async function ensurePushTable() {
       read_at       TIMESTAMP    NULL,
       KEY idx_un_user     (user_id, is_read),
       KEY idx_un_tenant   (tenant_id),
+      KEY idx_un_dedup    (user_id, order_id, type, created_at),
+      KEY idx_un_history  (order_id, type, created_at),
+      KEY idx_un_cleanup  (is_read, created_at),
       FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id)   REFERENCES users(id)   ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
   `).catch(() => {});
+
+  // Idempotent index migration for pre-existing user_notifications tables.
+  // Wrapped in try/catch so we don't fail startup if the index already exists.
+  for (const stmt of [
+    'ALTER TABLE user_notifications ADD INDEX idx_un_dedup (user_id, order_id, type, created_at)',
+    'ALTER TABLE user_notifications ADD INDEX idx_un_history (order_id, type, created_at)',
+    'ALTER TABLE user_notifications ADD INDEX idx_un_cleanup (is_read, created_at)',
+  ]) {
+    await execute(stmt).catch(() => { /* index already exists */ });
+  }
 }
 
 /**

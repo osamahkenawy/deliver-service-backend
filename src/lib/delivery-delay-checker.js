@@ -20,12 +20,19 @@ import { sendFCMToUser } from './firebase.js';
 import { getIO } from './socket.js';
 
 let cronJob = null;
+let isRunning = false; // re-entry guard — if a tick is still running, skip the next
 
 // Thresholds (in hours)
 const DELAY_THRESHOLDS = {
   assigned_no_pickup: 6,    // Assigned/accepted but not picked up after 6h
   in_transit_too_long: 3,   // Picked up / in transit but not delivered after 3h
 };
+
+// Hard caps to keep memory + DB pressure bounded under load
+const MAX_ORDERS_PER_TICK = 500;     // never process more than this in one cron run
+const HISTORY_CHUNK_SIZE  = 200;     // chunk size for `WHERE order_id IN (...)`
+const ADMIN_CACHE_TTL_MS  = 5 * 60_000; // cache admin lookup per tenant for 5 min
+const tenantAdminCache = new Map();  // Map<tenantId, { ids:number[], at:number }>
 
 /**
  * Start the delay-checker cron (every 30 minutes)
@@ -34,11 +41,20 @@ export function startDeliveryDelayChecker() {
   if (cronJob) return;
 
   cronJob = cron.schedule('*/30 * * * *', async () => {
+    if (isRunning) {
+      console.warn('[DelayChecker] Previous run still in progress — skipping this tick.');
+      return;
+    }
+    isRunning = true;
+    const startedAt = Date.now();
     console.log('[DelayChecker] Running delivery delay check…');
     try {
       await checkDeliveryDelays();
     } catch (err) {
       console.error('[DelayChecker] Error:', err.message);
+    } finally {
+      isRunning = false;
+      console.log(`[DelayChecker] Tick finished in ${Date.now() - startedAt}ms`);
     }
   });
 
@@ -122,25 +138,90 @@ async function checkDeliveryDelays() {
     return;
   }
 
-  console.log(`[DelayChecker] Found ${allDelayed.size} delayed order(s). Sending notifications…`);
+  // ── N2: Stop alerting on stale orders (> MAX_AGE_HOURS old).
+  //        These are abandoned/lost — not "delayed". Should be cleaned up
+  //        by the stale-order job, not flooded into the inbox.
+  const MAX_AGE_HOURS = 48;
+  for (const [orderId, order] of [...allDelayed]) {
+    const ageHours = (Date.now() - new Date(order.created_at).getTime()) / 36e5;
+    if (ageHours > MAX_AGE_HOURS) {
+      allDelayed.delete(orderId);
+    }
+  }
 
-  // ── Check which orders were already notified recently (within last 2 hours) ──
+  if (allDelayed.size === 0) {
+    console.log('[DelayChecker] All delayed orders are stale (>48h) — skipping.');
+    return;
+  }
+
+  console.log(`[DelayChecker] Found ${allDelayed.size} delayed order(s). Applying escalation…`);
+
+  // Hard cap: never process more than MAX_ORDERS_PER_TICK in a single tick.
+  // Anything truncated will be picked up next run.
+  if (allDelayed.size > MAX_ORDERS_PER_TICK) {
+    console.warn(`[DelayChecker] Capping ${allDelayed.size} orders → ${MAX_ORDERS_PER_TICK} for this tick.`);
+    const trimmed = new Map();
+    let i = 0;
+    for (const [id, o] of allDelayed) {
+      if (i++ >= MAX_ORDERS_PER_TICK) break;
+      trimmed.set(id, o);
+    }
+    allDelayed.clear();
+    for (const [id, o] of trimmed) allDelayed.set(id, o);
+  }
+
+  // ── N1: Escalation backoff. Notify once, then 4h, 12h, 24h, then stop.
+  //        Look up how many alerts already exist per order and the latest
+  //        timestamp; only fire if the required gap has elapsed.
   const orderIds = [...allDelayed.keys()];
-  let recentlyNotified = new Set();
+  // Map<orderId, { count, lastNotifiedMs }>
+  const history = new Map();
   try {
-    const recent = await query(
-      `SELECT DISTINCT order_id FROM user_notifications
-       WHERE type = 'delivery_delay' AND order_id IN (${orderIds.map(() => '?').join(',')})
-         AND created_at > DATE_SUB(NOW(), INTERVAL 2 HOUR)`,
-      orderIds
-    );
-    recentlyNotified = new Set(recent.map(r => r.order_id));
+    // Chunk the IN() to keep prepared-statement param count + plan size sane.
+    for (let i = 0; i < orderIds.length; i += HISTORY_CHUNK_SIZE) {
+      const chunk = orderIds.slice(i, i + HISTORY_CHUNK_SIZE);
+      const rows = await query(
+        `SELECT order_id, COUNT(*) AS cnt, MAX(created_at) AS last_at
+           FROM user_notifications
+          WHERE type = 'delivery_delay'
+            AND order_id IN (${chunk.map(() => '?').join(',')})
+          GROUP BY order_id`,
+        chunk
+      );
+      for (const r of rows) {
+        history.set(r.order_id, {
+          count: Number(r.cnt) || 0,
+          lastNotifiedMs: r.last_at ? new Date(r.last_at).getTime() : 0,
+        });
+      }
+    }
   } catch (_) { /* table may not have type column — proceed anyway */ }
 
+  // Required gap (ms) before sending the Nth+1 alert
+  const ESCALATION_GAPS_MS = [
+    0,             // 1st alert: send immediately
+    4  * 3600_000, // 2nd alert: 4h after 1st
+    12 * 3600_000, // 3rd alert: 12h after 2nd
+    24 * 3600_000, // 4th alert: 24h after 3rd
+  ];
+  const MAX_ALERTS_PER_ORDER = ESCALATION_GAPS_MS.length;
+
   let notifiedCount = 0;
+  let suppressedDup = 0;
+  let suppressedMax = 0;
 
   for (const [orderId, order] of allDelayed) {
-    if (recentlyNotified.has(orderId)) continue;
+    const h = history.get(orderId) || { count: 0, lastNotifiedMs: 0 };
+
+    if (h.count >= MAX_ALERTS_PER_ORDER) {
+      suppressedMax++;
+      continue;
+    }
+    const requiredGap = ESCALATION_GAPS_MS[h.count];
+    if (h.lastNotifiedMs && (Date.now() - h.lastNotifiedMs) < requiredGap) {
+      suppressedDup++;
+      continue;
+    }
 
     try {
       await notifyDelay(order);
@@ -150,7 +231,9 @@ async function checkDeliveryDelays() {
     }
   }
 
-  console.log(`[DelayChecker] Sent delay notifications for ${notifiedCount} order(s).`);
+  console.log(
+    `[DelayChecker] Notified ${notifiedCount} | suppressed (within backoff) ${suppressedDup} | suppressed (max alerts reached) ${suppressedMax}`
+  );
 }
 
 /**
@@ -159,10 +242,11 @@ async function checkDeliveryDelays() {
 async function notifyDelay(order) {
   const { tenant_id: tenantId, driver_user_id: driverUserId, order_number: orderNumber, driver_name: driverName } = order;
 
-  const driverTitle = '⏰ Delivery Delayed';
+  // N12: plain titles (no emoji) — UI renders the icon separately.
+  const driverTitle = 'Delivery Delayed';
   const driverBody = `Order ${orderNumber} to ${order.recipient_name || 'customer'} is delayed. ${order.detail}. Please update the status or contact dispatch.`;
 
-  const adminTitle = '⚠️ Delivery Delay Alert';
+  const adminTitle = 'Delivery Delay Alert';
   const adminBody = `Order ${orderNumber} — ${driverName || 'Unassigned driver'}: ${order.detail}`;
 
   // ── Notify driver (in-app + push + FCM) ──
@@ -173,7 +257,7 @@ async function notifyDelay(order) {
       title: driverTitle,
       body: driverBody,
       type: 'delivery_delay',
-      icon: '⏰',
+      icon: 'clock',
       link: '/driver/orders',
       orderId: order.id,
     }).catch(() => {});
@@ -183,7 +267,7 @@ async function notifyDelay(order) {
       body: driverBody,
       url: '/driver/orders',
       tag: `delay-${order.id}`,
-      data: { orderId: order.id, orderNumber },
+      data: { orderId: order.id, orderNumber, route: 'OrderDetails', type: 'delivery_delay' },
     }).catch(() => {});
 
     await sendFCMToUser(driverUserId, {
@@ -191,15 +275,27 @@ async function notifyDelay(order) {
       body: driverBody,
       url: '/driver/orders',
       tag: `delay-${order.id}`,
-      data: { orderId: order.id, orderNumber },
+      data: { orderId: String(order.id), orderNumber, route: 'OrderDetails', type: 'delivery_delay' },
     }).catch(() => {});
   }
 
   // ── Notify tenant admin/ops team (in-app + push + FCM) ──
-  const admins = await query(
-    "SELECT id FROM users WHERE tenant_id = ? AND role IN ('admin', 'manager', 'dispatcher')",
-    [tenantId]
-  );
+  // N6: limit to admin + manager only. Dispatchers also see live alerts via
+  //     the Socket.io tenant room emit at the bottom of this function, so
+  //     they don't need a personal notification row each.
+  // Cache admin lookup per tenant to avoid repeating the same SELECT for
+  // every delayed order in a busy tenant.
+  const cached = tenantAdminCache.get(tenantId);
+  let admins;
+  if (cached && (Date.now() - cached.at) < ADMIN_CACHE_TTL_MS) {
+    admins = cached.ids.map(id => ({ id }));
+  } else {
+    admins = await query(
+      "SELECT id FROM users WHERE tenant_id = ? AND role IN ('admin', 'manager')",
+      [tenantId]
+    );
+    tenantAdminCache.set(tenantId, { ids: admins.map(a => a.id), at: Date.now() });
+  }
 
   for (const admin of admins) {
     await createInAppNotification({
@@ -208,7 +304,7 @@ async function notifyDelay(order) {
       title: adminTitle,
       body: adminBody,
       type: 'delivery_delay',
-      icon: '⚠️',
+      icon: 'warning',
       link: `/orders`,
       orderId: order.id,
     }).catch(() => {});
