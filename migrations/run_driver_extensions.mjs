@@ -5,6 +5,7 @@
  *
  * Usage:  node delivery-service-backend/migrations/run_driver_extensions.mjs
  */
+import 'dotenv/config';
 import { execute, query } from '../src/lib/database.js';
 
 const DDL = {

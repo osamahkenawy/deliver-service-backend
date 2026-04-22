@@ -5,6 +5,7 @@
  *
  * Usage:  node delivery-service-backend/migrations/run_drivers_perf_indexes.mjs
  */
+import 'dotenv/config';
 import { execute } from '../src/lib/database.js';
 
 const indexes = [
