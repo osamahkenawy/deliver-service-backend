@@ -12,14 +12,17 @@ router.use(authMiddleware);
 // ═══════════════════════════════════════════════════════════════
 
 // GET /api/driver-earnings/my — Driver's own earnings (for mobile app)
+// P6 — default limit raised to 50, response now includes total/pages.
 router.get('/my', async (req, res) => {
   try {
     // Find the driver record for the current user
     const [driver] = await query('SELECT id FROM drivers WHERE user_id = ? AND tenant_id = ?', [req.user.id, req.tenantId]);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { date_from, date_to, status: earningStatus, page = 1, limit = 20 } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const { date_from, date_to, status: earningStatus, page = 1, limit = 50 } = req.query;
+    const lim = Math.min(parseInt(limit) || 50, 200);
+    const pg = parseInt(page) || 1;
+    const offset = (pg - 1) * lim;
 
     let where = 'de.tenant_id = ? AND de.driver_id = ?';
     const params = [req.tenantId, driver.id];
@@ -34,7 +37,7 @@ router.get('/my', async (req, res) => {
        LEFT JOIN orders o ON de.order_id = o.id
        WHERE ${where}
        ORDER BY de.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, parseInt(limit), offset]
+      [...params, lim, offset]
     );
     const [{ total }] = await query(`SELECT COUNT(*) as total FROM driver_earnings de WHERE ${where}`, params);
 
@@ -48,18 +51,27 @@ router.get('/my', async (req, res) => {
       [req.tenantId, driver.id]
     );
 
-    return res.json({ success: true, data: earnings, summary, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+    const totalNum = parseInt(total) || 0;
+    return res.json({
+      success: true,
+      data: earnings,
+      summary,
+      pagination: { page: pg, limit: lim, total: totalNum, pages: Math.max(1, Math.ceil(totalNum / lim)) },
+    });
   } catch (err) {
     console.error('Driver earnings /my error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch your earnings' });
   }
 });
 
-// GET /api/driver-earnings — list earnings for drivers
+// GET /api/driver-earnings — list earnings for drivers (admin)
+// P6 — default limit raised to 50, response now includes total/pages.
 router.get('/', async (req, res) => {
   try {
-    const { driver_id, status, date_from, date_to, page = 1, limit = 20 } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const { driver_id, status, date_from, date_to, page = 1, limit = 50 } = req.query;
+    const lim = Math.min(parseInt(limit) || 50, 200);
+    const pg = parseInt(page) || 1;
+    const offset = (pg - 1) * lim;
 
     let where = 'de.tenant_id = ?';
     const params = [req.tenantId];
@@ -76,11 +88,16 @@ router.get('/', async (req, res) => {
        LEFT JOIN orders o ON de.order_id = o.id
        WHERE ${where}
        ORDER BY de.created_at DESC LIMIT ? OFFSET ?`,
-      [...params, parseInt(limit), offset]
+      [...params, lim, offset]
     );
     const [{ total }] = await query(`SELECT COUNT(*) as total FROM driver_earnings de WHERE ${where}`, params);
 
-    return res.json({ success: true, data: earnings, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+    const totalNum = parseInt(total) || 0;
+    return res.json({
+      success: true,
+      data: earnings,
+      pagination: { page: pg, limit: lim, total: totalNum, pages: Math.max(1, Math.ceil(totalNum / lim)) },
+    });
   } catch (err) {
     console.error('Driver earnings error:', err);
     return res.status(500).json({ success: false, message: 'Failed to fetch driver earnings' });

@@ -7,44 +7,94 @@ import { sendNotificationEmail } from '../lib/email.js';
 import { getUsageStats } from '../middleware/plan-gate.js';
 import { config } from '../config.js';
 import { detectZone } from '../lib/zone-detect.js';
+import { validatePhone, validateStatus, VALID_DRIVER_STATUSES } from '../lib/driver-validation.js';
 
 const router = express.Router();
 router.use(authMiddleware);
 
+// Allowed sort columns for the driver list (F3). Whitelisted to avoid SQL injection.
+const DRIVER_SORTS = {
+  status:        "d.status = 'available' DESC, d.full_name ASC",
+  name:          'd.full_name ASC',
+  rating:        'd.rating DESC, d.full_name ASC',
+  deliveries:    'total_orders DESC, d.full_name ASC',
+  joined:        'd.joined_at DESC',
+  last_ping:     'last_ping DESC',
+  created:       'd.created_at DESC',
+};
+
+// S3 — strip script/style tags + on*= attributes from free-text fields stored on a driver.
+// Notes are rendered as plain text in the CRM, but defence-in-depth keeps stored XSS out of the DB.
+function sanitizeNotes(s) {
+  if (s == null) return null;
+  if (typeof s !== 'string') return null;
+  return s
+    .replace(/<\s*script[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, '')
+    .replace(/<\s*style[^>]*>[\s\S]*?<\s*\/\s*style\s*>/gi, '')
+    .replace(/\son\w+\s*=\s*"[^"]*"/gi, '')
+    .replace(/\son\w+\s*=\s*'[^']*'/gi, '')
+    .replace(/javascript:/gi, '')
+    .slice(0, 5000);
+}
+
 // GET /api/drivers — list all drivers for the tenant
+// B1/P1 fix: replaced 5 correlated subqueries with a single LEFT JOIN to a per-driver aggregate.
+// F2 fix: search now also matches d.email and u.username.
+// F3 fix: optional ?sort= dropdown (whitelisted column map).
 router.get('/', async (req, res) => {
   try {
-    const { status, zone_id, search, page = 1, limit = 50 } = req.query;
+    const { status, zone_id, search, page = 1, limit = 50, sort, is_active } = req.query;
     const pg = parseInt(page, 10) || 1;
-    const lim = parseInt(limit, 10) || 50;
+    const lim = Math.min(parseInt(limit, 10) || 50, 200); // hard cap 200
     const offset = (pg - 1) * lim;
     let where = 'WHERE d.tenant_id = ?';
     const params = [req.tenantId];
 
     if (status) { where += ' AND d.status = ?'; params.push(status); }
     if (zone_id) { where += ' AND d.zone_id = ?'; params.push(zone_id); }
+    if (is_active === '0' || is_active === 'false') where += ' AND d.is_active = 0';
+    else if (is_active === '1' || is_active === 'true') where += ' AND d.is_active = 1';
     if (search) {
-      where += ' AND (d.full_name LIKE ? OR d.phone LIKE ? OR d.vehicle_plate LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      where += ' AND (d.full_name LIKE ? OR d.phone LIKE ? OR d.vehicle_plate LIKE ? OR d.email LIKE ? OR u.username LIKE ?)';
+      const term = `%${search}%`;
+      params.push(term, term, term, term, term);
     }
 
+    const orderBy = DRIVER_SORTS[sort] || DRIVER_SORTS.status;
+
     const [{ total }] = await query(
-      `SELECT COUNT(*) as total FROM drivers d ${where}`, params
+      `SELECT COUNT(*) as total FROM drivers d LEFT JOIN users u ON d.user_id = u.id ${where}`, params
     );
+
     const drivers = await query(
-      `SELECT d.*, z.name as zone_name,
-              u.username as username,
-              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'in_transit') as active_orders,
-              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id) as total_orders,
-              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as delivered_orders,
-              (SELECT COUNT(*) FROM orders o WHERE o.driver_id = d.id AND DATE(o.created_at) = CURDATE()) as orders_today,
-              (SELECT SUM(o.delivery_fee) FROM orders o WHERE o.driver_id = d.id AND o.status = 'delivered') as total_earned,
-              (SELECT recorded_at FROM driver_locations dl WHERE dl.driver_id = d.id ORDER BY dl.recorded_at DESC LIMIT 1) as last_ping
+      `SELECT d.*, z.name as zone_name, u.username as username,
+              COALESCE(stats.active_orders, 0)    as active_orders,
+              COALESCE(stats.total_orders, 0)     as total_orders,
+              COALESCE(stats.delivered_orders, 0) as delivered_orders,
+              COALESCE(stats.orders_today, 0)     as orders_today,
+              COALESCE(stats.total_earned, 0)     as total_earned,
+              dlp.last_ping
        FROM drivers d
        LEFT JOIN zones z ON d.zone_id = z.id
        LEFT JOIN users u ON d.user_id = u.id
-       ${where} ORDER BY d.status = 'available' DESC, d.full_name ASC LIMIT ${lim} OFFSET ${offset}`,
-      params
+       LEFT JOIN (
+         SELECT driver_id,
+                SUM(status = 'in_transit')                                           AS active_orders,
+                COUNT(*)                                                              AS total_orders,
+                SUM(status = 'delivered')                                            AS delivered_orders,
+                SUM(DATE(created_at) = CURDATE())                                    AS orders_today,
+                SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END)     AS total_earned
+         FROM orders
+         WHERE tenant_id = ? AND driver_id IS NOT NULL
+         GROUP BY driver_id
+       ) stats ON stats.driver_id = d.id
+       LEFT JOIN (
+         SELECT driver_id, MAX(recorded_at) as last_ping
+         FROM driver_locations
+         GROUP BY driver_id
+       ) dlp ON dlp.driver_id = d.id
+       ${where} ORDER BY ${orderBy} LIMIT ${lim} OFFSET ${offset}`,
+      [req.tenantId, ...params]
     );
     return res.json({ success: true, data: drivers, pagination: { total: parseInt(total), page: pg, limit: lim } });
   } catch (err) {
@@ -53,9 +103,25 @@ router.get('/', async (req, res) => {
   }
 });
 
+// Helper: parse optional ?bbox=lat1,lng1,lat2,lng2 viewport filter (P2)
+function bboxClause(bbox) {
+  if (!bbox || typeof bbox !== 'string') return { sql: '', params: [] };
+  const parts = bbox.split(',').map(parseFloat);
+  if (parts.length !== 4 || parts.some(Number.isNaN)) return { sql: '', params: [] };
+  const [lat1, lng1, lat2, lng2] = parts;
+  const minLat = Math.min(lat1, lat2), maxLat = Math.max(lat1, lat2);
+  const minLng = Math.min(lng1, lng2), maxLng = Math.max(lng1, lng2);
+  return {
+    sql: ' AND dl.lat BETWEEN ? AND ? AND dl.lng BETWEEN ? AND ?',
+    params: [minLat, maxLat, minLng, maxLng],
+  };
+}
+
 // GET /api/drivers/live-locations — all active drivers with latest GPS (for live map)
+// P2 fix: optional ?bbox= viewport filter to avoid shipping all 500+ drivers each poll.
 router.get('/live-locations', async (req, res) => {
   try {
+    const bb = bboxClause(req.query.bbox);
     const drivers = await query(
       `SELECT d.id, d.full_name, d.phone, d.vehicle_type, d.status, d.zone_id,
               z.name as zone_name,
@@ -94,8 +160,8 @@ router.get('/live-locations', async (req, res) => {
          WHERE os.status IN ('pending','arrived')
            AND os.id = (SELECT MIN(os2.id) FROM order_stops os2 WHERE os2.order_id = os.order_id AND os2.status IN ('pending','arrived'))
        ) ast ON ast.order_id = ao.order_id
-       WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'`,
-      [req.tenantId]
+       WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status != 'offline'${bb.sql}`,
+      [req.tenantId, ...bb.params]
     );
     const [offlineRow] = await query(
       'SELECT COUNT(*) as cnt FROM drivers WHERE tenant_id = ? AND is_active = TRUE AND status = ?',
@@ -171,6 +237,8 @@ router.get('/me', async (req, res) => {
 // GET /api/drivers/:id
 router.get('/:id', async (req, res) => {
   try {
+    // P5 — hint to browsers/proxies that this is short-lived per-tenant data
+    res.set('Cache-Control', 'private, max-age=30');
     const [driver] = await query(
       `SELECT d.*, z.name as zone_name,
               u.username as username,
@@ -240,6 +308,25 @@ async function createDriverAccount(tenantId, { full_name, phone, email, password
 // POST /api/drivers
 router.post('/', async (req, res) => {
   try {
+    // Validate body shape FIRST so a 400 (bad request) takes precedence over a
+    // 403 (plan limit) — clients shouldn't be told to "upgrade" when their
+    // payload is malformed.
+    const {
+      full_name, phone, email, vehicle_type, vehicle_plate, vehicle_model,
+      vehicle_color, zone_id, national_id, license_number, notes, joined_at, status
+    } = req.body;
+    if (!full_name || !phone) {
+      return res.status(400).json({ success: false, message: 'Name and phone required' });
+    }
+    // B3 — strict E.164 phone validation
+    const ph = validatePhone(phone);
+    if (!ph.ok) return res.status(400).json({ success: false, message: ph.message });
+    const normalizedPhone = ph.value;
+    // Email format (if provided)
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ success: false, message: 'Invalid email format' });
+    }
+
     // D.2 — Check user limit before creating (drivers count as users)
     if (req.subscription && !req.subscription.bypass) {
       const tenantId = req.tenantId || req.user?.tenant_id;
@@ -258,30 +345,17 @@ router.post('/', async (req, res) => {
       }
     }
 
-    const {
-      full_name, phone, email, vehicle_type, vehicle_plate, vehicle_model,
-      vehicle_color, zone_id, national_id, license_number, notes, joined_at, status
-    } = req.body;
-    if (!full_name || !phone) {
-      return res.status(400).json({ success: false, message: 'Name and phone required' });
-    }
-    // Phone format: digits, spaces, dashes, parens, plus sign, 7-20 chars
-    const phoneClean = phone.replace(/[\s\-()]/g, '');
-    if (!/^\+?\d{7,20}$/.test(phoneClean)) {
-      return res.status(400).json({ success: false, message: 'Invalid phone number format' });
-    }
-    // Email format (if provided)
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
-      return res.status(400).json({ success: false, message: 'Invalid email format' });
-    }
-    const VALID_STATUSES = ['available', 'busy', 'on_break', 'offline'];
-    const safeStatus = VALID_STATUSES.includes(status) ? status : 'offline';
-    // Duplicate check
+    const safeStatus = VALID_DRIVER_STATUSES.includes(status) ? status : 'offline';
+    // B9 — duplicate phone check across ALL rows (not only active),
+    // so soft-deleted drivers don't allow phone reuse without an explicit restore.
     const [dupCheck] = await query(
-      'SELECT id FROM drivers WHERE tenant_id = ? AND phone = ? AND is_active = TRUE', [req.tenantId, phone]
+      'SELECT id, is_active FROM drivers WHERE tenant_id = ? AND phone = ? LIMIT 1', [req.tenantId, normalizedPhone]
     );
     if (dupCheck) {
-      return res.status(409).json({ success: false, message: 'A driver with this phone number already exists' });
+      const msg = dupCheck.is_active
+        ? 'A driver with this phone number already exists'
+        : 'A previously deactivated driver has this phone number. Restore that record from the inactive list instead of creating a duplicate.';
+      return res.status(409).json({ success: false, message: msg, existing_driver_id: dupCheck.id, is_active: !!dupCheck.is_active });
     }
 
     // 1. Auto-create a user account for the driver
@@ -298,7 +372,7 @@ router.post('/', async (req, res) => {
       `INSERT INTO drivers (tenant_id, full_name, phone, email, vehicle_type, vehicle_plate,
         vehicle_model, vehicle_color, zone_id, national_id, license_number, notes, joined_at, status, user_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [req.tenantId, full_name, phone, email || null, vehicle_type || 'motorcycle',
+      [req.tenantId, full_name, normalizedPhone, email || null, vehicle_type || 'motorcycle',
        vehicle_plate || null, vehicle_model || null, vehicle_color || null,
        zone_id || null, national_id || null, license_number || null, notes || null, joined_at || null,
        safeStatus, account?.userId || null]
@@ -353,38 +427,153 @@ router.put('/:id', async (req, res) => {
       full_name, phone, email, vehicle_type, vehicle_plate, vehicle_model,
       vehicle_color, zone_id, status, national_id, license_number, notes, is_active
     } = req.body;
+    // B3 — validate phone if provided
+    let normalizedPhone = phone;
+    if (phone) {
+      const ph = validatePhone(phone);
+      if (!ph.ok) return res.status(400).json({ success: false, message: ph.message });
+      normalizedPhone = ph.value;
+    }
+    // B4 — whitelist status
+    const safeStatus = VALID_DRIVER_STATUSES.includes(status) ? status : 'offline';
+    // S3 — strip raw HTML tags from free-text notes before persisting
+    const safeNotes = sanitizeNotes(notes);
     await execute(
       `UPDATE drivers SET full_name=?, phone=?, email=?, vehicle_type=?, vehicle_plate=?,
        vehicle_model=?, vehicle_color=?, zone_id=?, status=?, national_id=?, license_number=?,
        notes=?, is_active=? WHERE id = ? AND tenant_id = ?`,
-      [full_name, phone, email || null, vehicle_type || 'motorcycle', vehicle_plate || null,
-       vehicle_model || null, vehicle_color || null, zone_id || null, status || 'offline',
-       national_id || null, license_number || null, notes || null,
+      [full_name, normalizedPhone, email || null, vehicle_type || 'motorcycle', vehicle_plate || null,
+       vehicle_model || null, vehicle_color || null, zone_id || null, safeStatus,
+       national_id || null, license_number || null, safeNotes,
        is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
     );
-    const [driver] = await query('SELECT * FROM drivers WHERE id = ?', [req.params.id]);
+    const [driver] = await query('SELECT * FROM drivers WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     return res.json({ success: true, data: driver });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to update driver' });
   }
 });
 
+// PATCH /api/drivers/bulk-status — set status on multiple drivers in one call (F5)
+// Body: { ids: [1,2,3], status: 'on_break', force: false }
+router.patch('/bulk-status', async (req, res) => {
+  try {
+    const { ids, status, force } = req.body || {};
+    if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ success: false, message: 'ids[] required' });
+    if (ids.length > 200) {
+      return res.status(400).json({ success: false, message: 'Max 200 ids per bulk-status request' });
+    }
+    const v = validateStatus(status);
+    if (!v.ok) return res.status(400).json({ success: false, message: v.message });
+    const safeIds = ids.map(n => parseInt(n, 10)).filter(Boolean);
+    if (!safeIds.length) return res.status(400).json({ success: false, message: 'ids[] required' });
+
+    // Confirm tenant ownership
+    const placeholders = safeIds.map(() => '?').join(',');
+    const owned = await query(
+      `SELECT id FROM drivers WHERE id IN (${placeholders}) AND tenant_id = ?`,
+      [...safeIds, req.tenantId]
+    );
+    const ownedIds = owned.map(r => r.id);
+    if (!ownedIds.length) return res.status(404).json({ success: false, message: 'No matching drivers' });
+
+    // Optional safety: skip drivers with active orders unless force=true
+    let blocked = [];
+    if (status === 'offline' && !force) {
+      const active = await query(
+        `SELECT driver_id, COUNT(*) as cnt FROM orders
+         WHERE driver_id IN (${ownedIds.map(() => '?').join(',')}) AND tenant_id = ?
+           AND status IN ('assigned','accepted','picked_up','in_transit')
+         GROUP BY driver_id`,
+        [...ownedIds, req.tenantId]
+      );
+      blocked = active.map(r => r.driver_id);
+    }
+    const toUpdate = ownedIds.filter(id => !blocked.includes(id));
+    if (toUpdate.length) {
+      const ph2 = toUpdate.map(() => '?').join(',');
+      await execute(
+        `UPDATE drivers SET status = ? WHERE id IN (${ph2}) AND tenant_id = ?`,
+        [status, ...toUpdate, req.tenantId]
+      );
+    }
+    return res.json({
+      success: true,
+      updated: toUpdate.length,
+      blocked,
+      message: `${toUpdate.length} driver(s) updated${blocked.length ? `, ${blocked.length} skipped (active orders)` : ''}`,
+    });
+  } catch (err) {
+    console.error('[drivers] bulk-status error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to bulk update' });
+  }
+});
+
 // PATCH /api/drivers/:id/status
+// B4 fix: whitelist status, prevent setting 'offline' while active orders exist
+// (unless ?force=1 is passed by an explicit admin override).
 router.patch('/:id/status', async (req, res) => {
   try {
-    const { status } = req.body;
+    const { status, force } = req.body || {};
+    const v = validateStatus(status);
+    if (!v.ok) return res.status(400).json({ success: false, message: v.message });
+
+    // Verify driver belongs to this tenant
+    const [driver] = await query(
+      'SELECT id, status FROM drivers WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!driver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    if (status === 'offline' && !force) {
+      const [active] = await query(
+        "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND tenant_id = ? AND status IN ('assigned','accepted','picked_up','in_transit')",
+        [driver.id, req.tenantId]
+      );
+      if (active && active.cnt > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `Cannot set offline — driver has ${active.cnt} active order(s). Reassign first or pass { force: true } to override.`,
+          active_orders: active.cnt,
+        });
+      }
+    }
+
     await execute(
       'UPDATE drivers SET status = ? WHERE id = ? AND tenant_id = ?',
-      [status, req.params.id, req.tenantId]
+      [status, driver.id, req.tenantId]
     );
-    return res.json({ success: true, message: 'Status updated' });
+    return res.json({ success: true, message: 'Status updated', status });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to update status' });
   }
 });
 
+// S2 fix: assert the :id in the URL belongs to the authenticated user + tenant
+// to prevent forged-JWT GPS spoofing of other drivers.
+async function assertOwnDriver(req, res, next) {
+  try {
+    const drvId = parseInt(req.params.id, 10);
+    if (!drvId) return res.status(400).json({ success: false, message: 'Invalid driver id' });
+    // Admin/manager roles may update any driver in their tenant; drivers may only update their own row.
+    const role = req.user?.role;
+    const isAdminish = ['admin', 'super_admin', 'manager', 'dispatcher'].includes(role);
+    let row;
+    if (isAdminish) {
+      [row] = await query('SELECT id FROM drivers WHERE id = ? AND tenant_id = ?', [drvId, req.tenantId]);
+    } else {
+      [row] = await query('SELECT id FROM drivers WHERE id = ? AND user_id = ? AND tenant_id = ?', [drvId, req.user.id, req.tenantId]);
+    }
+    if (!row) return res.status(403).json({ success: false, message: 'Forbidden — you cannot update this driver' });
+    next();
+  } catch (e) {
+    console.error('[drivers] assertOwnDriver error:', e.message);
+    return res.status(500).json({ success: false, message: 'Authorization check failed' });
+  }
+}
+
 // PATCH /api/drivers/:id/location — driver GPS ping
-router.patch('/:id/location', async (req, res) => {
+router.patch('/:id/location', assertOwnDriver, async (req, res) => {
   try {
     const { lat, lng, speed, heading, order_id } = req.body;
     if (lat == null || lng == null) return res.status(400).json({ success: false, message: 'lat and lng required' });
@@ -437,7 +626,7 @@ router.patch('/:id/location', async (req, res) => {
 });
 
 // POST /api/drivers/:id/location — alias so mobile apps can use POST
-router.post('/:id/location', async (req, res) => {
+router.post('/:id/location', assertOwnDriver, async (req, res) => {
   try {
     const { latitude, longitude, lat, lng, accuracy, speed, heading, order_id } = req.body;
     const dLat = lat ?? latitude;
@@ -490,16 +679,26 @@ router.get('/:id/location', async (req, res) => {
 });
 
 // GET /api/drivers/:id/location-history — GPS trail for a time range (for path replay)
+// B7 fix: enforce tenant scoping so cross-tenant guess of driver_id can't leak GPS history.
+// B11 fix: cap limit at 500 (was 2000) and support cursor-based pagination via ?cursor= (id).
 router.get('/:id/location-history', async (req, res) => {
   try {
-    const { from, to, limit = 500 } = req.query;
-    const lim = Math.min(Math.max(parseInt(limit) || 500, 1), 2000);
+    // Tenant scope check: driver must belong to req.tenantId
+    const [tenantDriver] = await query(
+      'SELECT id FROM drivers WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!tenantDriver) return res.status(404).json({ success: false, message: 'Driver not found' });
+
+    const { from, to, cursor } = req.query;
+    const lim = Math.min(Math.max(parseInt(req.query.limit) || 500, 1), 500);
 
     let where = 'WHERE driver_id = ?';
     const params = [req.params.id];
 
-    if (from) { where += ' AND recorded_at >= ?'; params.push(from); }
-    if (to)   { where += ' AND recorded_at <= ?'; params.push(to); }
+    if (from)   { where += ' AND recorded_at >= ?'; params.push(from); }
+    if (to)     { where += ' AND recorded_at <= ?'; params.push(to); }
+    if (cursor) { where += ' AND id > ?';           params.push(parseInt(cursor) || 0); }
 
     const trail = await query(
       `SELECT id, driver_id, order_id, lat, lng, speed, heading, recorded_at
@@ -508,7 +707,8 @@ router.get('/:id/location-history', async (req, res) => {
        LIMIT ${lim}`,
       params
     );
-    return res.json({ success: true, data: trail, count: trail.length });
+    const nextCursor = trail.length === lim ? trail[trail.length - 1].id : null;
+    return res.json({ success: true, data: trail, count: trail.length, next_cursor: nextCursor });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch location history' });
   }

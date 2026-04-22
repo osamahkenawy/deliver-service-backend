@@ -15,6 +15,7 @@ import { startDeliveryDelayChecker } from './lib/delivery-delay-checker.js';
 import { startNotificationCleanup } from './lib/notification-cleanup.js';
 import { startAcceptanceTimeout } from './lib/acceptance-timeout.js';
 import { startStaleDriverChecker } from './lib/stale-driver-checker.js';
+import { startDocExpiryCron } from './lib/doc-expiry-cron.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -72,6 +73,7 @@ import webhooksRoutes from './routes/webhooks.js';
 import uploadsRoutes from './routes/uploads.js';
 import auditRoutes from './routes/audit.js';
 import driverEarningsRoutes from './routes/driver-earnings.js';
+import driverDocumentsRoutes from './routes/driver-documents.js';
 import disputesRoutes from './routes/disputes.js';
 import financialAdvancedRoutes from './routes/financial-advanced.js';
 import clientAuthRoutes from './routes/client-auth.js';
@@ -349,6 +351,7 @@ app.use('/api/webhooks', requireRole('admin'), requireFeature('api_access'), web
 app.use('/api/uploads', requireRole('admin', 'dispatcher', 'driver'), uploadsRoutes);
 app.use('/api/audit', requireRole('admin'), auditRoutes);
 app.use('/api/driver-earnings', requireRole('admin', 'dispatcher', 'driver'), driverEarningsRoutes);
+app.use('/api/driver-documents', requireRole('admin', 'dispatcher', 'manager'), driverDocumentsRoutes);
 app.use('/api/disputes', requireRole('admin', 'dispatcher'), disputesRoutes);
 app.use('/api/financial', requireRole('admin'), requireFeature('advanced_reporting'), financialAdvancedRoutes);
 app.use('/api/client-portal', requireRole('client'), clientPortalRoutes);
@@ -399,6 +402,8 @@ async function start() {
       startAcceptanceTimeout();
       // D.8 — Start stale driver checker (every 10 min)
       startStaleDriverChecker();
+      // M15 — Driver document expiry reminders (daily 08:00)
+      startDocExpiryCron();
     });
   } catch (error) {
     console.error('Failed to start server:', error);

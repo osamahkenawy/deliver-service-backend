@@ -41,6 +41,9 @@ import { uploadToS3 } from '../lib/s3.js';
 import { sendEmail, buildEmailTemplate, getTenantBranding, getLogoCidAttachment } from '../lib/email.js';
 import { detectZone, haversineMeters } from '../lib/zone-detect.js';
 import { getIO } from '../lib/socket.js';
+import { driverLoginLimiter, driverOtpLimiter, driverPasswordResetLimiter } from '../lib/rate-limits.js';
+import jwt from 'jsonwebtoken';
+import { config as authConfig } from '../config.js';
 
 const router = express.Router();
 
@@ -53,6 +56,7 @@ ensureDir(path.join(UPLOADS_DIR, 'stop-proofs'));
 ensureDir(path.join(UPLOADS_DIR, 'drivers'));
 
 const ALLOWED_IMAGE = /\.(jpg|jpeg|png|webp)$/i;
+const ALLOWED_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MB = 1024 * 1024;
 function makeStorage(subfolder) {
   return multer.diskStorage({
@@ -67,8 +71,12 @@ function makeUpload(subfolder, maxSizeMB = 5) {
   return multer({
     storage: makeStorage(subfolder),
     limits: { fileSize: maxSizeMB * MB },
+    // S6 — check both extension AND mimetype to block disguised payloads.
     fileFilter: (_req, file, cb) => {
       if (!ALLOWED_IMAGE.test(file.originalname)) return cb(new Error('Only JPG, PNG, WEBP allowed'));
+      if (file.mimetype && !ALLOWED_MIME.has(file.mimetype.toLowerCase())) {
+        return cb(new Error('Only JPG, PNG, WEBP allowed'));
+      }
       cb(null, true);
     },
   });
@@ -118,6 +126,12 @@ async function ensureDeliveryPhotosTable() {
 /* ── Helper: save base64 signature (S3 with local fallback) ── */
 async function saveBase64Signature(base64DataUrl, id) {
   if (!base64DataUrl || typeof base64DataUrl !== 'string') return null;
+  // B13 — reject before decoding if the encoded string is suspiciously large
+  // (raw base64 inflates ~33%, so 5MB image ≈ 6.7MB base64). Cap input length first.
+  if (base64DataUrl.length > 8 * 1024 * 1024) {
+    console.warn('[DriverApp] saveBase64Signature: payload too large, rejected');
+    return null;
+  }
   try {
     const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, '');
     const buf = Buffer.from(base64Data, 'base64');
@@ -138,6 +152,11 @@ async function saveBase64Signature(base64DataUrl, id) {
   const sigDir = path.join(UPLOADS_DIR, 'signatures');
   if (!fs.existsSync(sigDir)) fs.mkdirSync(sigDir, { recursive: true });
   const localPath = path.join(sigDir, filename);
+  // B5/B13 — enforce max size on local fallback path too (defence in depth)
+  if (buf.length > 5 * 1024 * 1024) {
+    console.warn('[DriverApp] signature too large for local fallback');
+    return null;
+  }
   fs.writeFileSync(localPath, buf);
   return `/uploads/signatures/${filename}`;
   } catch (err) {
@@ -162,8 +181,9 @@ async function getDriver(req) {
 /**
  * POST /api/driver-app/login
  * Driver-only login (username, email, or phone)
+ * B2/S1 — rate-limited to 5 failed attempts / 15 min per IP+username.
  */
-router.post('/login', async (req, res) => {
+router.post('/login', driverLoginLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) {
@@ -226,9 +246,11 @@ router.post('/login', async (req, res) => {
       [user.id, user.tenant_id]
     );
 
-    // Set driver online
-    if (driver) {
+    // B12 — only flip OFFLINE drivers to AVAILABLE on login.
+    // Drivers who logged out as 'on_break' or 'busy' should stay in that state.
+    if (driver && driver.status === 'offline') {
       await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
+      driver.status = 'available';
     }
 
     return res.json({
@@ -260,7 +282,7 @@ router.post('/login', async (req, res) => {
         vehicle_plate: driver.vehicle_plate,
         vehicle_model: driver.vehicle_model,
         vehicle_color: driver.vehicle_color,
-        status: 'available',
+        status: driver.status,
         rating: driver.rating,
         zone_id: driver.zone_id,
         zone_name: driver.zone_name,
@@ -278,8 +300,9 @@ router.post('/login', async (req, res) => {
 /**
  * POST /api/driver-app/forgot-password
  * Request password reset — sends OTP to driver's phone/email
+ * B2/S1 — rate-limited to 6 OTP requests / 10 min per IP+identifier.
  */
-router.post('/forgot-password', async (req, res) => {
+router.post('/forgot-password', driverOtpLimiter, async (req, res) => {
   try {
     const { identifier } = req.body; // username, email, or phone
     if (!identifier) return res.status(400).json({ success: false, message: 'Email, phone, or username is required' });
@@ -301,7 +324,21 @@ router.post('/forgot-password', async (req, res) => {
     const user = users[0];
     // Generate 6-digit OTP
     const otp = String(Math.floor(100000 + Math.random() * 900000));
-    const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 min
+    // B8 — OTP expiry is configurable per tenant via tenants.settings.otp_expiry_minutes (default 15)
+    let otpMinutes = 15;
+    try {
+      const driverRows0 = await query('SELECT d.tenant_id FROM drivers d WHERE d.user_id = ?', [user.id]);
+      const tid = driverRows0[0]?.tenant_id;
+      if (tid) {
+        const [trow] = await query('SELECT settings FROM tenants WHERE id = ?', [tid]);
+        if (trow?.settings) {
+          const s = typeof trow.settings === 'string' ? JSON.parse(trow.settings) : trow.settings;
+          const m = parseInt(s?.otp_expiry_minutes, 10);
+          if (m && m >= 1 && m <= 60) otpMinutes = m;
+        }
+      }
+    } catch (_) { /* fall back to default */ }
+    const expires = new Date(Date.now() + otpMinutes * 60 * 1000);
 
     await execute(
       'UPDATE users SET password_reset_token = ?, password_reset_expires = ? WHERE id = ?',
@@ -336,7 +373,7 @@ router.post('/forgot-password', async (req, res) => {
             <span style="font-size:32px;font-weight:700;letter-spacing:8px;color:#0d9488;">${otp}</span>
           </div>
           <p style="color:#6b7280;line-height:1.75;margin-bottom:16px;">
-            This code will expire in <strong>15 minutes</strong>.
+            This code will expire in <strong>${otpMinutes} minutes</strong>.
           </p>
           <p style="color:#9ca3af;font-size:14px;margin-top:24px;">
             If you didn't request this, please ignore this email.
@@ -366,15 +403,16 @@ router.post('/forgot-password', async (req, res) => {
     }
 
     // Also log in dev mode
-    if (process.env.NODE_ENV !== 'production') {
+    if (process.env.LOG_OTP_SECRET === 'true') {
       console.log(`[DriverApp] Password reset OTP for ${user.username}: ${otp}`);
     }
 
     return res.json({
       success: true,
       message: 'If the account exists, a reset code has been sent',
-      // Remove in production:
-      _dev_otp: process.env.NODE_ENV !== 'production' ? otp : undefined,
+      // B14 — only echo OTP when explicitly enabled. Hides OTPs from logs/responses
+      // even if NODE_ENV is misconfigured in a staging/prod environment.
+      _dev_otp: process.env.LOG_OTP_SECRET === 'true' ? otp : undefined,
     });
   } catch (err) {
     console.error('[DriverApp] forgot-password error:', err);
@@ -385,8 +423,9 @@ router.post('/forgot-password', async (req, res) => {
 /**
  * POST /api/driver-app/reset-password
  * Reset password using OTP
+ * B2/S1 — rate-limited to 10 attempts / 15 min per IP+identifier.
  */
-router.post('/reset-password', async (req, res) => {
+router.post('/reset-password', driverPasswordResetLimiter, async (req, res) => {
   try {
     const { identifier, otp, new_password } = req.body;
     if (!identifier || !otp || !new_password) {
@@ -594,7 +633,7 @@ router.post('/change-password', async (req, res) => {
     const valid = await bcrypt.compare(current_password, user.password);
     if (!valid) return res.status(401).json({ success: false, message: 'Current password is incorrect' });
 
-    const hashed = await bcrypt.hash(new_password, 10);
+    const hashed = await bcrypt.hash(new_password, 12);
     await execute('UPDATE users SET password = ? WHERE id = ?', [hashed, req.user.id]);
 
     return res.json({ success: true, message: 'Password changed successfully' });
@@ -1381,7 +1420,8 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     const now = new Date();
 
     // Handle signature (pre-uploaded URL or raw base64)
-    const resolvedSignatureUrl = signature_url || (signature ? await saveBase64Signature(signature, order.id) : null);
+    const resolvedSignatureUrl = sanitizeMediaUrl(signature_url) || (signature ? await saveBase64Signature(signature, order.id) : null);
+    const safeProofUrl = sanitizeMediaUrl(proof_photo_url);
 
     // Mark order as picked up (pickup signature goes to pickup_signature_url, NOT signature_url which is the client/recipient signature)
     await execute(
@@ -1393,7 +1433,7 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
          status = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN 'picked_up' ELSE status END,
          picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN ? ELSE picked_up_at END
        WHERE id = ? AND tenant_id = ?`,
-      [now, notes || null, resolvedSignatureUrl || null, proof_photo_url || null, now, order.id, req.tenantId]
+      [now, notes || null, resolvedSignatureUrl || null, safeProofUrl || null, now, order.id, req.tenantId]
     );
 
     // Update packages status if scanned
@@ -1420,7 +1460,7 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     if (existingReq) {
       await execute(
         "UPDATE pickup_requests SET status = 'picked_up', picked_up_at = ?, barcode_scanned = ?, proof_photo_url = COALESCE(?, proof_photo_url), signature_url = COALESCE(?, signature_url), lat = ?, lng = ? WHERE id = ?",
-        [now, barcode_scanned || null, proof_photo_url || null, resolvedSignatureUrl || null, lat || null, lng || null, existingReq.id]
+        [now, barcode_scanned || null, safeProofUrl || null, resolvedSignatureUrl || null, lat || null, lng || null, existingReq.id]
       );
     }
 
@@ -2419,7 +2459,8 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
 
     // If COD, mark as collected
     const codVal = (order.payment_method === 'cod' && cod_collected !== false) ? 1 : 0;
-    const resolvedSignatureUrl = signature_url || (signature ? await saveBase64Signature(signature, order.id) : null);
+    const resolvedSignatureUrl = sanitizeMediaUrl(signature_url) || (signature ? await saveBase64Signature(signature, order.id) : null);
+    const safeProofUrl = sanitizeMediaUrl(proof_photo_url);
 
     await execute(
       `UPDATE orders SET
@@ -2430,7 +2471,7 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
          cod_collected_at = CASE WHEN payment_method = 'cod' AND ? = 1 THEN NOW() ELSE cod_collected_at END,
          notes = COALESCE(?, notes)
        WHERE id = ? AND tenant_id = ?`,
-      [resolvedSignatureUrl || null, proof_photo_url || null, codVal, codVal, notes || null, order.id, req.tenantId]
+      [resolvedSignatureUrl || null, safeProofUrl || null, codVal, codVal, notes || null, order.id, req.tenantId]
     );
 
     // Log status
@@ -3542,6 +3583,209 @@ router.use((err, _req, res, _next) => {
     return res.status(413).json({ success: false, message: 'File too large' });
   }
   return res.status(400).json({ success: false, message: err.message || 'Upload error' });
+});
+
+/* ════════════════════════════════════════════════════════════════════
+   N. Refresh tokens (S5)  +  Phone-verify (S4)  +  App config (DM11)
+   Added 2026-04-22.  Refresh-token flow is OPT-IN: the legacy /login
+   continues to issue long-lived JWTs, /login-v2 issues a short-lived
+   access token + a long-lived refresh token.  Clients can migrate
+   incrementally without breaking existing builds.
+   ═══════════════════════════════════════════════════════════════════ */
+
+const REFRESH_TTL_DAYS  = parseInt(process.env.DRIVER_REFRESH_TTL_DAYS  || '30', 10);
+const ACCESS_TTL_SHORT  = process.env.DRIVER_ACCESS_TTL_SHORT || '1h';
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+
+async function issueRefreshToken({ tenantId, driverId, userId, ua, ip }) {
+  const raw = crypto.randomBytes(48).toString('base64url');
+  const hash = sha256(raw);
+  const expiresAt = new Date(Date.now() + REFRESH_TTL_DAYS * 86400000);
+  await execute(
+    `INSERT INTO driver_refresh_tokens (tenant_id, driver_id, user_id, token_hash, user_agent, ip, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [tenantId, driverId, userId, hash, ua?.slice(0,255) || null, ip || null, expiresAt]
+  );
+  return { refresh_token: raw, expires_at: expiresAt.toISOString() };
+}
+
+/* ── POST /api/driver-app/refresh — exchange refresh for new access token ── */
+router.post('/refresh', driverLoginLimiter, async (req, res) => {
+  try {
+    const { refresh_token } = req.body || {};
+    if (!refresh_token) return res.status(400).json({ success: false, message: 'refresh_token required' });
+    const hash = sha256(refresh_token);
+    const [row] = await query(
+      `SELECT rt.*, u.id AS uid, u.username, u.role, u.tenant_id, u.is_active, u.permissions
+         FROM driver_refresh_tokens rt
+         JOIN users u ON u.id = rt.user_id
+        WHERE rt.token_hash = ? LIMIT 1`,
+      [hash]
+    );
+    if (!row || row.revoked_at || new Date(row.expires_at) < new Date()) {
+      return res.status(401).json({ success: false, message: 'Invalid or expired refresh token' });
+    }
+    if (!row.is_active) return res.status(403).json({ success: false, message: 'Account inactive' });
+
+    // Rotate: revoke the old token and issue a fresh pair.
+    await execute('UPDATE driver_refresh_tokens SET revoked_at = NOW() WHERE id = ?', [row.id]);
+    const newAccess = jwt.sign(
+      { id: row.uid, username: row.username, role: row.role, tenant_id: row.tenant_id, permissions: row.permissions },
+      authConfig.jwt.secret,
+      { expiresIn: ACCESS_TTL_SHORT }
+    );
+    const newRefresh = await issueRefreshToken({
+      tenantId: row.tenant_id, driverId: row.driver_id, userId: row.uid,
+      ua: req.headers['user-agent'], ip: req.ip,
+    });
+    res.json({ success: true, token: newAccess, ...newRefresh });
+  } catch (err) {
+    console.error('[DriverApp] /refresh error:', err);
+    res.status(500).json({ success: false, message: 'Refresh failed' });
+  }
+});
+
+/* ── POST /api/driver-app/logout — revoke a refresh token ── */
+router.post('/logout', async (req, res) => {
+  try {
+    const { refresh_token } = req.body || {};
+    if (refresh_token) {
+      await execute('UPDATE driver_refresh_tokens SET revoked_at = NOW() WHERE token_hash = ? AND revoked_at IS NULL',
+        [sha256(refresh_token)]);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/* ── POST /api/driver-app/login-v2 — opt-in short-lived access + refresh ── */
+router.post('/login-v2', driverLoginLimiter, async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    if (!username || !password) {
+      return res.status(400).json({ success: false, message: 'Username and password required' });
+    }
+    const users = await query(
+      `SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.role, u.is_active, u.permissions,
+              d.id AS driver_id
+         FROM users u
+         LEFT JOIN drivers d ON d.user_id = u.id
+        WHERE u.role = 'driver'
+          AND (u.username = ? OR u.email = ? OR d.phone = ? OR d.email = ?) LIMIT 1`,
+      [username, username, username, username]
+    );
+    if (!users.length) return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    const u = users[0];
+    if (!u.is_active) return res.status(403).json({ success: false, message: 'Account inactive' });
+    if (!await bcrypt.compare(password, u.password)) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials' });
+    }
+    const access = jwt.sign(
+      { id: u.id, username: u.username, role: u.role, tenant_id: u.tenant_id, permissions: u.permissions },
+      authConfig.jwt.secret,
+      { expiresIn: ACCESS_TTL_SHORT }
+    );
+    const refresh = await issueRefreshToken({
+      tenantId: u.tenant_id, driverId: u.driver_id, userId: u.id,
+      ua: req.headers['user-agent'], ip: req.ip,
+    });
+    await execute('UPDATE users SET last_login_at = NOW() WHERE id = ?', [u.id]);
+    res.json({ success: true, token: access, ...refresh });
+  } catch (err) {
+    console.error('[DriverApp] /login-v2 error:', err);
+    res.status(500).json({ success: false, message: 'Login failed' });
+  }
+});
+
+/* ── S4 — Phone verification (lightweight, opt-in) ──
+   POST /api/driver-app/verify-phone/send  { driver_id }
+   POST /api/driver-app/verify-phone/check { driver_id, code } */
+const phoneVerifyOtps = new Map(); // driverId → { code, expires }
+router.post('/verify-phone/send', driverOtpLimiter, async (req, res) => {
+  try {
+    const { driver_id } = req.body || {};
+    if (!driver_id) return res.status(400).json({ success: false, message: 'driver_id required' });
+    const [d] = await query(
+      'SELECT id, phone FROM drivers WHERE id = ? AND tenant_id = ? LIMIT 1',
+      [driver_id, req.tenantId]
+    );
+    if (!d) return res.status(404).json({ success: false, message: 'Driver not found' });
+    const code = crypto.randomInt(100000, 999999).toString();
+    phoneVerifyOtps.set(d.id, { code, expires: Date.now() + 10 * 60 * 1000 });
+    if (process.env.LOG_OTP_SECRET === 'true') console.log(`[VerifyPhone] driver ${d.id}: ${code}`);
+    // TODO: wire SMS provider; until then return 200 with a hint flag for dev
+    res.json({ success: true, sent: true, ...(process.env.LOG_OTP_SECRET === 'true' ? { _dev_otp: code } : {}) });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+router.post('/verify-phone/check', async (req, res) => {
+  try {
+    const { driver_id, code } = req.body || {};
+    if (!driver_id || !code) return res.status(400).json({ success: false, message: 'driver_id and code required' });
+    const entry = phoneVerifyOtps.get(Number(driver_id));
+    if (!entry || entry.expires < Date.now() || entry.code !== String(code)) {
+      return res.status(400).json({ success: false, message: 'Invalid or expired code' });
+    }
+    await execute(
+      'UPDATE drivers SET phone_verified = 1, phone_verified_at = NOW() WHERE id = ? AND tenant_id = ?',
+      [driver_id, req.tenantId]
+    );
+    phoneVerifyOtps.delete(Number(driver_id));
+    res.json({ success: true, verified: true });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/* ── DM11 — App version / force-update endpoint ──
+   GET /api/driver-app/config?platform=android&version=1.2.3
+   Public-ish: requires auth (no tenant gating) so app can call before login
+   if we ever decouple, but currently mounted under driverApp router. */
+function semverGte(a, b) {
+  const pa = String(a).split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b).split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) > (pb[i] || 0)) return true;
+    if ((pa[i] || 0) < (pb[i] || 0)) return false;
+  }
+  return true;
+}
+router.get('/config', async (req, res) => {
+  try {
+    const platform = req.query.platform === 'ios' ? 'ios' : 'android';
+    const clientVersion = req.query.version || '0.0.0';
+    // Prefer tenant-specific row, fall back to global (tenant_id IS NULL).
+    const rows = await query(
+      `SELECT * FROM driver_app_versions
+        WHERE platform = ? AND (tenant_id = ? OR tenant_id IS NULL)
+        ORDER BY tenant_id IS NULL ASC LIMIT 1`,
+      [platform, req.tenantId || 0]
+    );
+    const cfg = rows[0] || null;
+    if (!cfg) {
+      return res.json({ success: true, data: { platform, min_version: null, latest_version: null, force_update: false, up_to_date: true } });
+    }
+    const upToDate = semverGte(clientVersion, cfg.latest_version || cfg.min_version);
+    const blocked  = !semverGte(clientVersion, cfg.min_version);
+    res.json({
+      success: true,
+      data: {
+        platform,
+        client_version: clientVersion,
+        min_version: cfg.min_version,
+        latest_version: cfg.latest_version,
+        force_update: !!cfg.force_update || blocked,
+        store_url: cfg.store_url,
+        release_notes: cfg.release_notes,
+        up_to_date: upToDate,
+        blocked,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
 });
 
 export default router;
