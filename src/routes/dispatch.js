@@ -253,6 +253,48 @@ function haversineKm(lat1, lng1, lat2, lng2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+/* ─────────────────────────────────────────────────────────────────
+   Per-tenant auto-assign configuration
+   Reads from `settings` (key-value); all values optional.
+     max_orders_per_driver       INT   default 5
+     min_driver_rating           FLOAT default 0   (0 = disabled)
+     max_assign_distance_km      FLOAT default 0   (0 = unlimited)
+     enforce_vehicle_capacity    BOOL  default true
+───────────────────────────────────────────────────────────────── */
+async function loadAssignmentConfig(tenantId) {
+  const rows = await query(
+    "SELECT `key`, `value` FROM settings WHERE tenant_id = ? AND `key` IN " +
+      "('max_orders_per_driver','min_driver_rating','max_assign_distance_km','enforce_vehicle_capacity')",
+    [tenantId]
+  );
+  const map = Object.fromEntries(rows.map(r => [r.key, r.value]));
+  const num = (v, def) => {
+    const n = parseFloat(v);
+    return isNaN(n) ? def : n;
+  };
+  const bool = (v, def) => {
+    if (v == null) return def;
+    const s = String(v).toLowerCase();
+    return s === 'true' || s === '1' || s === 'yes';
+  };
+  return {
+    maxOrdersPerDriver: Math.max(1, parseInt(num(map.max_orders_per_driver, 5), 10)),
+    minRating: Math.max(0, num(map.min_driver_rating, 0)),
+    maxDistanceKm: Math.max(0, num(map.max_assign_distance_km, 0)),
+    enforceVehicleCapacity: bool(map.enforce_vehicle_capacity, true),
+  };
+}
+
+/* Pick the minimum vehicle class an order requires based on weight.
+   Heavier parcels exclude smaller vehicles. */
+function allowedVehicleTypes(order) {
+  const w = parseFloat(order.weight_kg) || 0;
+  if (w > 200) return ['truck'];
+  if (w > 50)  return ['van', 'truck'];
+  if (w > 20)  return ['car', 'van', 'truck'];
+  return ['motorcycle', 'car', 'van', 'truck'];
+}
+
 // POST /api/dispatch/auto-assign
 // Assigns the nearest available driver to a single order
 router.post('/auto-assign', async (req, res) => {
@@ -266,9 +308,12 @@ router.post('/auto-assign', async (req, res) => {
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found or already assigned' });
 
+    const cfg = await loadAssignmentConfig(req.tenantId);
+    const allowedVehicles = cfg.enforceVehicleCapacity ? allowedVehicleTypes(order) : null;
+
     // Get available drivers with their last known GPS location
     const drivers = await query(
-      `SELECT d.id, d.full_name, d.zone_id,
+      `SELECT d.id, d.full_name, d.zone_id, d.rating, d.vehicle_type,
               dl.lat as last_lat, dl.lng as last_lng,
               (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','accepted','picked_up','in_transit')) as active_orders
        FROM drivers d
@@ -284,13 +329,29 @@ router.post('/auto-assign', async (req, res) => {
       return res.status(409).json({ success: false, message: 'No available drivers at this time' });
     }
 
+    // Apply hard filters: capacity, min rating, max active-orders cap
+    const rejected = { capacity: 0, rating: 0, capped: 0 };
+    const eligibleDrivers = drivers.filter(d => {
+      if (allowedVehicles && !allowedVehicles.includes(d.vehicle_type)) { rejected.capacity++; return false; }
+      if (cfg.minRating > 0 && parseFloat(d.rating || 0) < cfg.minRating) { rejected.rating++; return false; }
+      if (d.active_orders >= cfg.maxOrdersPerDriver) { rejected.capped++; return false; }
+      return true;
+    });
+    if (!eligibleDrivers.length) {
+      return res.status(409).json({
+        success: false,
+        message: 'No eligible drivers (filtered by capacity / rating / load cap)',
+        data: { rejected, total_available: drivers.length },
+      });
+    }
+
     // Use pickup coords for distance (driver goes to pickup first), fallback to recipient
     const pickupLat = parseFloat(order.sender_lat || order.pickup_lat) || parseFloat(order.recipient_lat);
     const pickupLng = parseFloat(order.sender_lng || order.pickup_lng) || parseFloat(order.recipient_lng);
     const hasCoords = !isNaN(pickupLat) && !isNaN(pickupLng);
 
     // Score each driver using road distance from OSRM
-    const driversWithGPS = drivers.filter(d => d.last_lat && d.last_lng);
+    const driversWithGPS = eligibleDrivers.filter(d => d.last_lat && d.last_lng);
     let scored;
 
     if (hasCoords && driversWithGPS.length > 0) {
@@ -307,7 +368,7 @@ router.post('/auto-assign', async (req, res) => {
         });
       } catch (osrmErr) {
         console.warn('[Dispatch] OSRM matrix failed, fallback haversine:', osrmErr.message);
-        scored = drivers.map(d => {
+        scored = eligibleDrivers.map(d => {
           let distKm = 999;
           if (hasCoords && d.last_lat && d.last_lng) {
             distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), pickupLat, pickupLng);
@@ -319,7 +380,7 @@ router.post('/auto-assign', async (req, res) => {
       }
     } else {
       // No GPS or no order coords — use haversine/zone fallback
-      scored = drivers.map(d => {
+      scored = eligibleDrivers.map(d => {
         let distKm = 999;
         if (hasCoords && d.last_lat && d.last_lng) {
           distKm = haversineKm(parseFloat(d.last_lat), parseFloat(d.last_lng), pickupLat, pickupLng);
@@ -330,11 +391,24 @@ router.post('/auto-assign', async (req, res) => {
       });
       // Add drivers without GPS that weren't scored via matrix
       const matrixIds = new Set(scored.map(s => s.id));
-      const noGPS = drivers.filter(d => !matrixIds.has(d.id));
+      const noGPS = eligibleDrivers.filter(d => !matrixIds.has(d.id));
       noGPS.forEach(d => {
         const distKm = (order.zone_id && d.zone_id === order.zone_id) ? 0 : 999;
         scored.push({ ...d, distKm, etaMin: null, score: d.active_orders * 10 + distKm });
       });
+    }
+
+    // Apply max-distance filter (only when we actually have a real distance)
+    if (cfg.maxDistanceKm > 0) {
+      const within = scored.filter(s => s.distKm <= cfg.maxDistanceKm);
+      if (!within.length) {
+        return res.status(409).json({
+          success: false,
+          message: `No drivers within ${cfg.maxDistanceKm} km of pickup`,
+          data: { closest_km: scored.length ? Math.min(...scored.map(s => s.distKm)).toFixed(2) : null },
+        });
+      }
+      scored = within;
     }
 
     scored.sort((a, b) => a.score - b.score);
@@ -403,12 +477,8 @@ router.post('/auto-assign', async (req, res) => {
 // Auto-assigns all unassigned pending/confirmed orders to nearest available drivers
 router.post('/auto-assign-all', async (req, res) => {
   try {
-    // Read configurable max orders per driver (default 5)
-    const [maxSetting] = await query(
-      "SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'max_orders_per_driver'",
-      [req.tenantId]
-    );
-    const maxOrdersPerDriver = maxSetting ? parseInt(maxSetting.value, 10) || 5 : 5;
+    const cfg = await loadAssignmentConfig(req.tenantId);
+    const maxOrdersPerDriver = cfg.maxOrdersPerDriver;
 
     const unassigned = await query(
       "SELECT * FROM orders WHERE tenant_id = ? AND status IN ('pending','confirmed') AND driver_id IS NULL ORDER BY created_at ASC",
@@ -417,8 +487,9 @@ router.post('/auto-assign-all', async (req, res) => {
     if (!unassigned.length) return res.json({ success: true, message: 'No unassigned orders', assigned: 0 });
 
     const drivers = await query(
-      `SELECT d.id, d.full_name, d.zone_id,
-              dl.lat as last_lat, dl.lng as last_lng
+      `SELECT d.id, d.full_name, d.zone_id, d.rating, d.vehicle_type,
+              dl.lat as last_lat, dl.lng as last_lng,
+              (SELECT COUNT(*) FROM orders WHERE driver_id = d.id AND status IN ('assigned','accepted','picked_up','in_transit')) as active_orders
        FROM drivers d
        LEFT JOIN (
          SELECT driver_id, lat, lng FROM driver_locations
@@ -429,8 +500,16 @@ router.post('/auto-assign-all', async (req, res) => {
     );
     if (!drivers.length) return res.status(409).json({ success: false, message: 'No available drivers' });
 
+    // Pre-filter by min rating (vehicle capacity is per-order, applied below)
+    const ratingOk = cfg.minRating > 0
+      ? drivers.filter(d => parseFloat(d.rating || 0) >= cfg.minRating)
+      : drivers;
+    if (!ratingOk.length) {
+      return res.status(409).json({ success: false, message: `No drivers meet min rating ${cfg.minRating}` });
+    }
+
     // Pre-compute OSRM distance matrix: all drivers → all order pickup/recipient locations
-    const driversWithGPS = drivers.filter(d => d.last_lat && d.last_lng);
+    const driversWithGPS = ratingOk.filter(d => d.last_lat && d.last_lng);
     const orderCoords = unassigned.map(o => {
       const lat = parseFloat(o.sender_lat || o.pickup_lat) || parseFloat(o.recipient_lat);
       const lng = parseFloat(o.sender_lng || o.pickup_lng) || parseFloat(o.recipient_lng);
@@ -456,21 +535,31 @@ router.post('/auto-assign-all', async (req, res) => {
       }
     }
 
-    // Track active orders per driver in-memory during batch
+    // Track active orders per driver in-memory during batch — seed with EXISTING active orders
+    // so the cap is enforced across both pre-existing and newly-assigned work.
     const driverLoad = {};
-    drivers.forEach(d => { driverLoad[d.id] = 0; });
+    ratingOk.forEach(d => { driverLoad[d.id] = parseInt(d.active_orders, 10) || 0; });
 
     let assigned = 0;
+    const skipped = [];
     const results = [];
 
     for (let oi = 0; oi < unassigned.length; oi++) {
       const order = unassigned[oi];
       const oCoord = orderCoords[oi];
+      const allowedVehicles = cfg.enforceVehicleCapacity ? allowedVehicleTypes(order) : null;
 
-      const available = drivers.filter(d => driverLoad[d.id] < maxOrdersPerDriver); // configurable per tenant
-      if (!available.length) break;
+      const available = ratingOk.filter(d => {
+        if (driverLoad[d.id] >= maxOrdersPerDriver) return false;
+        if (allowedVehicles && !allowedVehicles.includes(d.vehicle_type)) return false;
+        return true;
+      });
+      if (!available.length) {
+        skipped.push({ order_id: order.id, order_number: order.order_number, reason: 'no_eligible_driver' });
+        continue;
+      }
 
-      const scored = available.map(d => {
+      let scored = available.map(d => {
         let distKm = 999;
         // Try OSRM matrix first
         if (distMatrix && oCoord.valid) {
@@ -489,6 +578,17 @@ router.post('/auto-assign-all', async (req, res) => {
         }
         return { ...d, distKm, score: driverLoad[d.id] * 10 + distKm };
       });
+
+      // Apply max-distance filter
+      if (cfg.maxDistanceKm > 0) {
+        const within = scored.filter(s => s.distKm <= cfg.maxDistanceKm);
+        if (!within.length) {
+          skipped.push({ order_id: order.id, order_number: order.order_number, reason: 'out_of_range' });
+          continue;
+        }
+        scored = within;
+      }
+
       scored.sort((a, b) => a.score - b.score);
       const best = scored[0];
 
@@ -542,7 +642,12 @@ router.post('/auto-assign-all', async (req, res) => {
 
       driverLoad[best.id]++;
       assigned++;
-      results.push({ order_id: order.id, order_number: order.order_number, driver: best.full_name });
+      results.push({
+        order_id: order.id,
+        order_number: order.order_number,
+        driver: best.full_name,
+        distance_km: best.distKm < 999 ? Number(best.distKm.toFixed(2)) : null,
+      });
 
       // Notify each driver per assignment
       notifyDriverAssigned({
@@ -550,12 +655,20 @@ router.post('/auto-assign-all', async (req, res) => {
       }).catch(() => {});
     }
 
-    // Mark loaded drivers as busy
+    // Mark drivers busy if they ended the batch carrying any active work
     for (const [driverId, load] of Object.entries(driverLoad)) {
       if (load > 0) await execute("UPDATE drivers SET status = 'busy' WHERE id = ?", [driverId]);
     }
 
-    return res.json({ success: true, message: `Auto-assigned ${assigned} orders`, assigned, results });
+    return res.json({
+      success: true,
+      message: `Auto-assigned ${assigned} orders` + (skipped.length ? `, ${skipped.length} skipped` : ''),
+      assigned,
+      skipped_count: skipped.length,
+      results,
+      skipped,
+      config: cfg,
+    });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Batch auto-assign failed' });
