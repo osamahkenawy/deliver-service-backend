@@ -165,6 +165,31 @@ async function saveBase64Signature(base64DataUrl, id) {
   }
 }
 
+/* ── Helper: sanitize a media URL coming from the mobile client ──
+   Accepts strings only. Returns null for empty / dangerous values.
+   Allows: https://…, http://… (origin host), and /uploads/… relative paths.
+   Rejects: javascript:, data:, file:, vbscript:, and anything else. */
+function sanitizeMediaUrl(value) {
+  if (!value || typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  // Hard cap — URLs longer than 2KB are almost certainly junk or an attempted DoS
+  if (trimmed.length > 2048) return null;
+  // Relative path under /uploads/ (our local fallback storage)
+  if (trimmed.startsWith('/uploads/') && !trimmed.includes('..')) return trimmed;
+  // Absolute http(s) URL
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      // eslint-disable-next-line no-new
+      new URL(trimmed);
+      return trimmed;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /* ── Helper: resolve driver record from JWT user ────────────── */
 async function getDriver(req) {
   const [driver] = await query(
