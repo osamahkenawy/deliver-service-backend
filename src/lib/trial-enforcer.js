@@ -17,6 +17,12 @@ import { sendEmail, buildEmailTemplate, getTenantBranding } from './email.js';
 
 let cronJob = null;
 
+// Super-admin contact for billing-issue digests & alerts.
+// Override via env: SUPER_ADMIN_EMAIL=ops@traseallo.com
+const SUPER_ADMIN_EMAIL = process.env.SUPER_ADMIN_EMAIL || 'info@traseallo.com';
+// Hard cut-off: after this many days past_due, suspend the tenant.
+const PAST_DUE_SUSPEND_AFTER_DAYS = Number(process.env.PAST_DUE_SUSPEND_AFTER_DAYS || 14);
+
 /**
  * Start the daily trial enforcement cron (runs at 2:00 AM server time)
  */
@@ -41,9 +47,20 @@ export function startTrialEnforcer() {
     } catch (err) {
       console.error('[CancellationEnforcer] Error:', err.message);
     }
+    let pastDueSummary = { reminders: 0, suspended: 0, errors: 0 };
+    try {
+      pastDueSummary = await enforcePastDueSubscriptions();
+    } catch (err) {
+      console.error('[PastDueEnforcer] Error:', err.message);
+    }
+    try {
+      await notifySuperAdminDailyDigest({ pastDueSummary });
+    } catch (err) {
+      console.error('[SuperAdminDigest] Error:', err.message);
+    }
   });
 
-  console.log('[TrialEnforcer] Cron scheduled — daily at 02:00 AM');
+  console.log('[TrialEnforcer] Cron scheduled — daily at 02:00 AM (super-admin: ' + SUPER_ADMIN_EMAIL + ')');
 }
 
 /**
@@ -132,9 +149,9 @@ export async function enforceTrialExpiry() {
           }
         }
 
-        // ── Case C: Already trial_expired, send periodic grace warnings (day 3, 5, 7) ──
+        // ── Case C: Already trial_expired, send DAILY grace warnings (every day 1-7) ──
         else if (row.sub_status === 'trial_expired' && daysOverdue >= 1 && daysOverdue <= 7) {
-          if ([3, 5, 7].includes(daysOverdue) && row.email) {
+          if (row.email) {
             const graceDaysLeft = 7 - daysOverdue;
             results.warned++;
             try {
@@ -347,6 +364,238 @@ async function enforceCancelledSubscriptions() {
     console.error('[CancellationEnforcer] Fatal error:', err.message);
   }
   return results;
+}
+
+/**
+ * Daily dunning for paid subscriptions in `past_due` (failed payment).
+ *
+ * Logic per tenant:
+ *  - Compute days_past_due = days since current_period_end (or updated_at if no period_end).
+ *  - Day 1..PAST_DUE_SUSPEND_AFTER_DAYS: send a DAILY reminder email to the tenant
+ *    asking them to update their payment method / retry payment.
+ *  - After PAST_DUE_SUSPEND_AFTER_DAYS days: mark subscription `suspended`,
+ *    update tenant status to `suspended`, and send a final notice.
+ */
+export async function enforcePastDueSubscriptions() {
+  const results = { reminders: 0, suspended: 0, errors: 0, tenants: [] };
+  try {
+    const rows = await query(`
+      SELECT s.id AS sub_id, s.tenant_id, s.plan, s.billing_cycle,
+             s.price_monthly, s.price_yearly,
+             s.current_period_end, s.updated_at,
+             GREATEST(
+               DATEDIFF(NOW(), COALESCE(s.current_period_end, s.updated_at)),
+               1
+             ) AS days_past_due,
+             t.name AS tenant_name, t.email AS tenant_email,
+             t.status AS tenant_status, t.currency
+      FROM subscriptions s
+      JOIN tenants t ON t.id = s.tenant_id
+      WHERE s.status = 'past_due'
+      ORDER BY s.updated_at ASC
+    `);
+
+    for (const row of rows) {
+      try {
+        const daysPastDue = Number(row.days_past_due) || 1;
+        const amount = row.billing_cycle === 'yearly' ? row.price_yearly : row.price_monthly;
+        const periodLabel = row.billing_cycle === 'yearly' ? 'annual' : 'monthly';
+        const planLabel = (row.plan || '').charAt(0).toUpperCase() + (row.plan || '').slice(1);
+
+        // ── Suspend after grace window ──
+        if (daysPastDue > PAST_DUE_SUSPEND_AFTER_DAYS) {
+          await execute("UPDATE subscriptions SET status = 'suspended' WHERE id = ?", [row.sub_id]);
+          if (row.tenant_status !== 'suspended') {
+            await execute("UPDATE tenants SET status = 'suspended' WHERE id = ?", [row.tenant_id]);
+          }
+          results.suspended++;
+          console.log(`[PastDueEnforcer] Suspended tenant ${row.tenant_id} (${row.tenant_name}) — ${daysPastDue} days past due`);
+
+          if (row.tenant_email) {
+            try {
+              const branding = await getTenantBranding(row.tenant_id);
+              const html = buildEmailTemplate(branding, `
+                <h2 style="color:#dc2626;">Account Suspended — Payment Failed</h2>
+                <p>Hi <strong>${row.tenant_name}</strong>,</p>
+                <p>We were unable to charge your payment method for <strong>${daysPastDue} consecutive days</strong>. Your account is now suspended.</p>
+                <p>Your data is safe. To restore service, please update your payment method:</p>
+                <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#dc2626;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Update Payment Method</a>
+                <p style="margin-top:20px;color:#6b7280;">Need help? Contact us at info@traseallo.com</p>
+              `);
+              await sendEmail({ to: row.tenant_email, subject: `🚫 Account Suspended — Payment Failed (${row.tenant_name})`, html });
+            } catch (e) { console.error('[PastDueEnforcer] Suspend email error:', e.message); }
+          }
+          results.tenants.push({ ...row, days_past_due: daysPastDue, action: 'suspended' });
+          continue;
+        }
+
+        // ── Daily reminder ──
+        if (row.tenant_email) {
+          try {
+            const daysLeft = PAST_DUE_SUSPEND_AFTER_DAYS - daysPastDue;
+            const branding = await getTenantBranding(row.tenant_id);
+            const html = buildEmailTemplate(branding, `
+              <h2 style="color:#dc2626;">Payment Failed — Action Required</h2>
+              <p>Hi <strong>${row.tenant_name}</strong>,</p>
+              <p>We were unable to process the latest payment for your <strong>${planLabel}</strong> ${periodLabel} subscription
+              ${amount ? `(<strong>${row.currency || 'AED'} ${Number(amount).toFixed(2)}</strong>)` : ''}.</p>
+              <p>This is day <strong>${daysPastDue}</strong> past due.
+              Your account will be <strong>suspended in ${daysLeft} day(s)</strong> if payment is not received.</p>
+              <p>Please update your payment method or retry the charge:</p>
+              <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Update Payment Method</a>
+              <p style="margin-top:20px;color:#6b7280;">If you've already updated your card, you can ignore this message — Stripe will retry automatically.</p>
+              <p style="color:#6b7280;">Questions? Contact us at info@traseallo.com</p>
+            `);
+            await sendEmail({
+              to: row.tenant_email,
+              subject: `🔴 Payment Failed — ${daysPastDue} day(s) past due — ${row.tenant_name}`,
+              html
+            });
+            results.reminders++;
+          } catch (e) {
+            console.error(`[PastDueEnforcer] Reminder email error for tenant ${row.tenant_id}:`, e.message);
+            results.errors++;
+          }
+        }
+        results.tenants.push({ ...row, days_past_due: daysPastDue, action: 'reminder' });
+      } catch (e) {
+        console.error(`[PastDueEnforcer] Error for tenant ${row.tenant_id}:`, e.message);
+        results.errors++;
+      }
+    }
+
+    if (results.reminders > 0 || results.suspended > 0) {
+      console.log(`[PastDueEnforcer] Complete — reminders: ${results.reminders}, suspended: ${results.suspended}, errors: ${results.errors}`);
+    }
+  } catch (err) {
+    console.error('[PastDueEnforcer] Fatal error:', err.message);
+  }
+  return results;
+}
+
+/**
+ * Daily digest email to the super admin (info@traseallo.com by default).
+ * Lists every tenant currently in a billing-issue state:
+ *  - past_due (payment failed)
+ *  - trial_expired
+ *  - suspended
+ *
+ * Sent every day, even if list is empty (so the admin knows the cron is alive).
+ * Set SUPER_ADMIN_DIGEST_SKIP_EMPTY=1 to skip empty digests.
+ */
+export async function notifySuperAdminDailyDigest({ pastDueSummary } = {}) {
+  try {
+    const pastDue = await query(`
+      SELECT s.id AS sub_id, s.tenant_id, s.plan, s.billing_cycle, s.current_period_end,
+             GREATEST(DATEDIFF(NOW(), COALESCE(s.current_period_end, s.updated_at)), 1) AS days_overdue,
+             t.name AS tenant_name, t.email AS tenant_email
+      FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id
+      WHERE s.status = 'past_due'
+      ORDER BY days_overdue DESC
+    `);
+    const trialExpired = await query(`
+      SELECT s.tenant_id, s.trial_end,
+             DATEDIFF(NOW(), s.trial_end) AS days_overdue,
+             t.name AS tenant_name, t.email AS tenant_email
+      FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id
+      WHERE s.status = 'trial_expired'
+      ORDER BY days_overdue DESC
+    `);
+    const suspended = await query(`
+      SELECT t.id AS tenant_id, t.name AS tenant_name, t.email AS tenant_email,
+             s.plan, s.status AS sub_status, s.updated_at,
+             DATEDIFF(NOW(), s.updated_at) AS days_suspended
+      FROM tenants t
+      LEFT JOIN subscriptions s ON s.tenant_id = t.id
+      WHERE t.status = 'suspended'
+      ORDER BY days_suspended DESC
+    `);
+
+    const total = pastDue.length + trialExpired.length + suspended.length;
+    if (total === 0 && process.env.SUPER_ADMIN_DIGEST_SKIP_EMPTY === '1') {
+      console.log('[SuperAdminDigest] No issues to report — skipping empty digest');
+      return { sent: false, total: 0 };
+    }
+
+    const renderTable = (title, rows, columns) => {
+      if (!rows.length) return `<h3 style="margin-top:24px;color:#16a34a;">✅ ${title}: none</h3>`;
+      const head = columns.map(c => `<th style="text-align:left;padding:8px;border-bottom:1px solid #e5e7eb;font-size:12px;color:#6b7280;text-transform:uppercase;">${c.label}</th>`).join('');
+      const body = rows.map(r => `<tr>${columns.map(c => `<td style="padding:8px;border-bottom:1px solid #f3f4f6;font-size:13px;">${c.value(r) ?? '—'}</td>`).join('')}</tr>`).join('');
+      return `
+        <h3 style="margin-top:24px;color:#dc2626;">⚠️ ${title} (${rows.length})</h3>
+        <table style="width:100%;border-collapse:collapse;margin-top:8px;">
+          <thead><tr>${head}</tr></thead>
+          <tbody>${body}</tbody>
+        </table>`;
+    };
+
+    const html = buildEmailTemplate(null, `
+      <h2 style="color:#111827;">Daily Billing Issues Digest</h2>
+      <p style="color:#6b7280;">${new Date().toUTCString()}</p>
+      <p>Total tenants requiring attention: <strong>${total}</strong></p>
+      ${renderTable('Past Due (payment failed)', pastDue, [
+        { label: 'Tenant', value: r => `<strong>${r.tenant_name}</strong><br><span style="color:#6b7280;font-size:11px;">${r.tenant_email || ''}</span>` },
+        { label: 'Plan', value: r => `${r.plan} / ${r.billing_cycle}` },
+        { label: 'Days overdue', value: r => `<span style="color:#dc2626;font-weight:600;">${r.days_overdue}</span>` },
+        { label: 'Period end', value: r => r.current_period_end ? new Date(r.current_period_end).toISOString().slice(0, 10) : '—' },
+      ])}
+      ${renderTable('Trial Expired', trialExpired, [
+        { label: 'Tenant', value: r => `<strong>${r.tenant_name}</strong><br><span style="color:#6b7280;font-size:11px;">${r.tenant_email || ''}</span>` },
+        { label: 'Trial end', value: r => r.trial_end ? new Date(r.trial_end).toISOString().slice(0, 10) : '—' },
+        { label: 'Days overdue', value: r => `<span style="color:#dc2626;font-weight:600;">${r.days_overdue}</span>` },
+      ])}
+      ${renderTable('Suspended', suspended, [
+        { label: 'Tenant', value: r => `<strong>${r.tenant_name}</strong><br><span style="color:#6b7280;font-size:11px;">${r.tenant_email || ''}</span>` },
+        { label: 'Plan', value: r => r.plan || '—' },
+        { label: 'Days suspended', value: r => r.days_suspended ?? '—' },
+      ])}
+      ${pastDueSummary ? `
+        <hr style="margin:24px 0;border:none;border-top:1px solid #e5e7eb;">
+        <p style="color:#6b7280;font-size:12px;">Today's dunning run: sent <strong>${pastDueSummary.reminders}</strong> reminder email(s), suspended <strong>${pastDueSummary.suspended}</strong> tenant(s), errors: <strong>${pastDueSummary.errors}</strong>.</p>` : ''}
+    `);
+
+    await sendEmail({
+      to: SUPER_ADMIN_EMAIL,
+      subject: `[Traseallo Billing] Daily digest — ${total} tenant(s) need attention`,
+      html
+    });
+    console.log(`[SuperAdminDigest] Sent daily digest to ${SUPER_ADMIN_EMAIL} — ${total} tenants flagged`);
+    return { sent: true, total, pastDue: pastDue.length, trialExpired: trialExpired.length, suspended: suspended.length };
+  } catch (err) {
+    console.error('[SuperAdminDigest] Error:', err.message);
+    return { sent: false, error: err.message };
+  }
+}
+
+/**
+ * Real-time alert to super admin when a payment fails (called from Stripe webhook).
+ * Keeps the admin in the loop the moment Stripe reports the failure.
+ */
+export async function notifySuperAdminPaymentFailed({ tenantId, tenantName, tenantEmail, plan, billingCycle, amount, currency, attemptCount, nextPaymentAttempt, hostedInvoiceUrl }) {
+  try {
+    const html = buildEmailTemplate(null, `
+      <h2 style="color:#dc2626;">Payment Failed</h2>
+      <p>A subscription payment just failed and the tenant has been moved to <strong>past_due</strong>.</p>
+      <table style="border-collapse:collapse;margin-top:8px;">
+        <tr><td style="padding:6px 12px;color:#6b7280;">Tenant:</td><td style="padding:6px 12px;"><strong>${tenantName || tenantId}</strong></td></tr>
+        <tr><td style="padding:6px 12px;color:#6b7280;">Email:</td><td style="padding:6px 12px;">${tenantEmail || '—'}</td></tr>
+        <tr><td style="padding:6px 12px;color:#6b7280;">Plan:</td><td style="padding:6px 12px;">${plan || '—'} / ${billingCycle || '—'}</td></tr>
+        <tr><td style="padding:6px 12px;color:#6b7280;">Amount:</td><td style="padding:6px 12px;">${amount ? `${currency || 'AED'} ${Number(amount).toFixed(2)}` : '—'}</td></tr>
+        <tr><td style="padding:6px 12px;color:#6b7280;">Attempt #:</td><td style="padding:6px 12px;">${attemptCount ?? '—'}</td></tr>
+        <tr><td style="padding:6px 12px;color:#6b7280;">Next retry:</td><td style="padding:6px 12px;">${nextPaymentAttempt ? new Date(nextPaymentAttempt * 1000).toUTCString() : '—'}</td></tr>
+      </table>
+      ${hostedInvoiceUrl ? `<p style="margin-top:16px;"><a href="${hostedInvoiceUrl}" style="color:#2563eb;">View invoice in Stripe →</a></p>` : ''}
+      <p style="color:#6b7280;font-size:12px;margin-top:16px;">Daily reminder emails to the customer will continue automatically. The tenant will be auto-suspended after ${PAST_DUE_SUSPEND_AFTER_DAYS} days past due.</p>
+    `);
+    await sendEmail({
+      to: SUPER_ADMIN_EMAIL,
+      subject: `[Traseallo Billing] Payment failed — ${tenantName || tenantId}`,
+      html
+    });
+    console.log(`[SuperAdminAlert] Sent payment-failed alert to ${SUPER_ADMIN_EMAIL} for tenant ${tenantId}`);
+  } catch (err) {
+    console.error('[SuperAdminAlert] Error:', err.message);
+  }
 }
 
 export function stopTrialEnforcer() {

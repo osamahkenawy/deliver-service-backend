@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query, execute } from '../lib/database.js';
 import { config } from '../config.js';
-import { sendNotificationEmail, sendEmail, getLogoCidAttachment } from '../lib/email.js';
+import { sendNotificationEmail, sendEmail, getLogoCidAttachment, buildEmailTemplate, getTenantBranding } from '../lib/email.js';
 
 const router = express.Router();
 
@@ -411,61 +411,154 @@ router.get('/stats', verifySuperAdmin, async (req, res) => {
 // Get all tenants
 router.get('/tenants', verifySuperAdmin, async (req, res) => {
   try {
-    const { status, search, page = 1, limit = 20 } = req.query;
-    const pg = parseInt(page, 10) || 1;
-    const lim = parseInt(limit, 10) || 20;
+    const { status, search, q, page = 1, limit = 20, sort_by = 'created_at', sort_dir = 'desc' } = req.query;
+    const pg = Math.max(parseInt(page, 10) || 1, 1);
+    const lim = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 200);
     const offset = (pg - 1) * lim;
+    const searchTerm = q || search;
 
-    let sql = `
-      SELECT t.*, 
+    // Whitelisted sort columns to prevent SQL injection
+    const sortColumnMap = {
+      created_at: 't.created_at',
+      name: 't.name',
+      status: 't.status',
+      updated_at: 't.updated_at',
+    };
+    const sortCol = sortColumnMap[sort_by] || 't.created_at';
+    const sortOrder = String(sort_dir).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+
+    // Latest subscription per tenant via correlated subquery (matches existing data pattern)
+    const baseSelect = `
+      SELECT t.*,
         (SELECT COUNT(*) FROM users WHERE tenant_id = t.id AND role != 'driver') as user_count,
         (SELECT COUNT(*) FROM users WHERE tenant_id = t.id AND role != 'driver' AND is_active = 1) as active_users,
         (SELECT COUNT(*) FROM drivers WHERE tenant_id = t.id) as driver_count,
-        (SELECT max_users FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as max_users,
-        (SELECT plan FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1) as plan
+        s.id AS subscription_id,
+        s.plan AS plan,
+        s.status AS subscription_status,
+        s.billing_cycle,
+        s.max_users,
+        s.price_monthly,
+        s.price_yearly,
+        s.current_period_end,
+        s.trial_end AS sub_trial_end,
+        s.stripe_customer_id,
+        s.stripe_subscription_id,
+        s.cancel_at_period_end,
+        s.cancel_at,
+        DATEDIFF(NOW(), s.current_period_end) AS days_past_due
       FROM tenants t
+      LEFT JOIN subscriptions s
+        ON s.id = (SELECT id FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1)
       WHERE 1=1
     `;
+
+    let sql = baseSelect;
     const params = [];
 
-    if (status) {
-      sql += ' AND t.status = ?';
-      params.push(status);
+    // status param accepts CSV like "trial,trial_expired"
+    // Special virtual statuses: "past_due" (subscription_status = 'past_due')
+    if (status && status !== 'all') {
+      const wanted = String(status).split(',').map(s => s.trim()).filter(Boolean);
+      const tenantStatuses = wanted.filter(s => s !== 'past_due');
+      const wantsPastDue = wanted.includes('past_due');
+      const orParts = [];
+      if (tenantStatuses.length) {
+        orParts.push(`t.status IN (${tenantStatuses.map(() => '?').join(',')})`);
+        params.push(...tenantStatuses);
+      }
+      if (wantsPastDue) orParts.push(`s.status = 'past_due'`);
+      if (orParts.length) sql += ' AND (' + orParts.join(' OR ') + ')';
     }
 
-    if (search) {
-      sql += ' AND (t.name LIKE ? OR t.email LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`);
+    if (searchTerm) {
+      sql += ' AND (t.name LIKE ? OR t.email LIKE ? OR t.slug LIKE ? OR t.subdomain LIKE ? OR t.domain LIKE ?)';
+      const like = `%${searchTerm}%`;
+      params.push(like, like, like, like, like);
     }
 
-    sql += ` ORDER BY t.created_at DESC LIMIT ${lim} OFFSET ${offset}`;
-
+    sql += ` ORDER BY ${sortCol} ${sortOrder} LIMIT ${lim} OFFSET ${offset}`;
     const tenants = await query(sql, params);
-    const countResult = await query('SELECT COUNT(*) as total FROM tenants');
 
-    // Parse settings JSON and expose allowed_modules at top level
+    // Build the same WHERE clause for COUNT
+    let countSql = `
+      SELECT COUNT(*) AS total
+      FROM tenants t
+      LEFT JOIN subscriptions s
+        ON s.id = (SELECT id FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1)
+      WHERE 1=1
+    `;
+    const countParams = [];
+    if (status && status !== 'all') {
+      const wanted = String(status).split(',').map(s => s.trim()).filter(Boolean);
+      const tenantStatuses = wanted.filter(s => s !== 'past_due');
+      const wantsPastDue = wanted.includes('past_due');
+      const orParts = [];
+      if (tenantStatuses.length) {
+        orParts.push(`t.status IN (${tenantStatuses.map(() => '?').join(',')})`);
+        countParams.push(...tenantStatuses);
+      }
+      if (wantsPastDue) orParts.push(`s.status = 'past_due'`);
+      if (orParts.length) countSql += ' AND (' + orParts.join(' OR ') + ')';
+    }
+    if (searchTerm) {
+      countSql += ' AND (t.name LIKE ? OR t.email LIKE ? OR t.slug LIKE ? OR t.subdomain LIKE ? OR t.domain LIKE ?)';
+      const like = `%${searchTerm}%`;
+      countParams.push(like, like, like, like, like);
+    }
+    const [countRow] = await query(countSql, countParams);
+
+    // Aggregate counts across ALL tenants (independent of filters/pagination) — used for status chips
+    const statRows = await query(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(t.status = 'active') AS active,
+        SUM(t.status = 'trial') AS trial,
+        SUM(t.status = 'trial_expired') AS trial_expired,
+        SUM(t.status = 'suspended') AS suspended,
+        SUM(t.status = 'cancelled') AS cancelled,
+        (SELECT COUNT(DISTINCT tenant_id) FROM subscriptions WHERE status = 'past_due') AS past_due
+      FROM tenants t
+    `);
+    const s = statRows[0] || {};
+    const stats = {
+      total: Number(s.total || 0),
+      active: Number(s.active || 0),
+      trial: Number(s.trial || 0),
+      trial_expired: Number(s.trial_expired || 0),
+      suspended: Number(s.suspended || 0),
+      cancelled: Number(s.cancelled || 0),
+      past_due: Number(s.past_due || 0),
+    };
+
     const tenantsWithModules = (tenants || []).map(t => {
       let settings = t.settings || {};
       if (typeof settings === 'string') {
         try { settings = JSON.parse(settings); } catch (e) { settings = {}; }
       }
-      // If no modules explicitly set, default to all modules enabled
       const allowedModules = settings.allowed_modules || DEFAULT_MODULE_IDS;
+      // Surface a single "effective_status" so the UI can distinguish past_due tenants
+      // (whose tenants.status is still 'active') from healthy ones.
+      let effective_status = t.status;
+      if (t.subscription_status === 'past_due' && t.status === 'active') effective_status = 'past_due';
       return {
         ...t,
         allowed_modules: allowedModules,
         module_count: allowedModules.length,
         user_count: (t.user_count || 0) + (t.driver_count || 0),
+        effective_status,
         settings,
       };
     });
 
     res.json({
       tenants: tenantsWithModules,
+      stats,
       pagination: {
         page: pg,
         limit: lim,
-        total: countResult[0]?.total || 0
+        total: Number(countRow?.total || 0),
+        total_pages: Math.max(1, Math.ceil(Number(countRow?.total || 0) / lim)),
       }
     });
   } catch (error) {
@@ -602,6 +695,180 @@ router.post('/tenants/:id/toggle-status', verifySuperAdmin, async (req, res) => 
 });
 
 /* ── Trial Management Endpoints (Scenario 8) ─────────────────── */
+
+// POST /super-admin/tenants/:id/send-payment-reminder — manually email a past_due / trial_expired tenant
+router.post('/tenants/:id/send-payment-reminder', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+    const [tenant] = await query(
+      `SELECT t.id, t.name, t.email, t.status,
+              s.status AS sub_status, s.plan, s.billing_cycle,
+              s.price_monthly, s.price_yearly, s.current_period_end,
+              GREATEST(DATEDIFF(NOW(), COALESCE(s.current_period_end, s.updated_at)), 1) AS days_past_due
+       FROM tenants t
+       LEFT JOIN subscriptions s
+         ON s.id = (SELECT id FROM subscriptions WHERE tenant_id = t.id ORDER BY id DESC LIMIT 1)
+       WHERE t.id = ?`,
+      [tenantId]
+    );
+    if (!tenant) return res.status(404).json({ success: false, error: 'Tenant not found' });
+    if (!tenant.email) return res.status(400).json({ success: false, error: 'Tenant has no email on file' });
+
+    const planLabel = (tenant.plan || '').charAt(0).toUpperCase() + (tenant.plan || '').slice(1);
+    const periodLabel = tenant.billing_cycle === 'yearly' ? 'annual' : 'monthly';
+    const amount = tenant.billing_cycle === 'yearly' ? tenant.price_yearly : tenant.price_monthly;
+    const daysPastDue = Number(tenant.days_past_due) || 0;
+
+    const branding = await getTenantBranding(tenantId);
+    const html = buildEmailTemplate(branding, `
+      <h2 style="color:#dc2626;">Action Required: Update Your Payment</h2>
+      <p>Hi <strong>${tenant.name}</strong>,</p>
+      <p>This is a reminder from the Traseallo team — your ${tenant.sub_status === 'past_due' ? 'subscription payment has failed' : 'subscription needs attention'}.</p>
+      ${tenant.plan ? `<p><strong>Plan:</strong> ${planLabel} (${periodLabel})${amount ? ` — <strong>AED ${Number(amount).toFixed(2)}</strong>` : ''}</p>` : ''}
+      ${daysPastDue > 0 ? `<p><strong>Days past due:</strong> ${daysPastDue}</p>` : ''}
+      <p>Please update your payment method to keep your account active:</p>
+      <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Update Payment Method</a>
+      <p style="margin-top:20px;color:#6b7280;">Need help? Contact us at info@traseallo.com</p>
+    `);
+    await sendEmail({
+      to: tenant.email,
+      subject: `🔴 Action Required — Update your Traseallo payment (${tenant.name})`,
+      html
+    });
+    console.log(`[SuperAdmin] Sent manual payment reminder to tenant ${tenantId} (${tenant.email})`);
+    res.json({ success: true, message: `Reminder email sent to ${tenant.email}` });
+  } catch (error) {
+    console.error('Send payment reminder error:', error);
+    res.status(500).json({ success: false, error: 'Failed to send reminder email' });
+  }
+});
+
+// GET /super-admin/tenants/:id/billing-history
+// Returns per-billing-period payment status (paid / unpaid / pending) for a tenant.
+// Useful for older tenants to show "Month X — Paid on Y" or "Month X — Unpaid".
+router.get('/tenants/:id/billing-history', verifySuperAdmin, async (req, res) => {
+  try {
+    const tenantId = req.params.id;
+    const [tenant] = await query(
+      'SELECT id, name, currency, created_at FROM tenants WHERE id = ?',
+      [tenantId]
+    );
+    if (!tenant) return res.status(404).json({ success: false, error: 'Tenant not found' });
+
+    const [sub] = await query(
+      `SELECT id, plan, billing_cycle, status, price_monthly, price_yearly,
+              trial_end, current_period_start, current_period_end, created_at
+       FROM subscriptions
+       WHERE tenant_id = ?
+       ORDER BY id DESC LIMIT 1`,
+      [tenantId]
+    );
+
+    // Fetch all billing audit / invoice rows for this tenant
+    const invoices = await query(
+      `SELECT id, invoice_number, amount, currency, status,
+              billing_period_start, billing_period_end, due_date, paid_at,
+              payment_method, notes, created_at
+       FROM platform_invoices
+       WHERE tenant_id = ?
+       ORDER BY COALESCE(billing_period_start, created_at) ASC`,
+      [tenantId]
+    );
+
+    // Build expected billing periods from the moment paid billing started.
+    // Anchor: trial_end (if exists) → falls back to subscription.created_at → tenant.created_at
+    const cycle = (sub?.billing_cycle === 'yearly') ? 'yearly' : 'monthly';
+    const unitPrice = cycle === 'yearly'
+      ? Number(sub?.price_yearly || 0)
+      : Number(sub?.price_monthly || 0);
+    const currency = tenant.currency || 'AED';
+
+    let anchor = sub?.trial_end ? new Date(sub.trial_end)
+               : sub?.created_at ? new Date(sub.created_at)
+               : new Date(tenant.created_at);
+    // If anchor is in the future (e.g. trial still running), no billing periods yet
+    const now = new Date();
+    const periods = [];
+    if (anchor && anchor <= now) {
+      // Normalize to first day of period
+      let cursor = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+      const endCap = new Date(now.getFullYear(), now.getMonth(), 1);
+      let safety = 0;
+      while (cursor <= endCap && safety < 240) { // cap 20 years
+        const periodStart = new Date(cursor);
+        const periodEnd = cycle === 'yearly'
+          ? new Date(cursor.getFullYear() + 1, cursor.getMonth(), 0)
+          : new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0);
+
+        // Find a paid invoice whose period overlaps this window
+        const matching = invoices.find(inv => {
+          if (inv.status !== 'paid') return false;
+          const ps = inv.billing_period_start ? new Date(inv.billing_period_start) : null;
+          const pp = inv.paid_at ? new Date(inv.paid_at) : null;
+          const ref = ps || pp;
+          if (!ref) return false;
+          return ref >= periodStart && ref <= periodEnd;
+        });
+
+        const isCurrent = (cursor.getFullYear() === now.getFullYear()
+                        && cursor.getMonth() === now.getMonth());
+
+        periods.push({
+          period_start: periodStart.toISOString().slice(0, 10),
+          period_end: periodEnd.toISOString().slice(0, 10),
+          label: cycle === 'yearly'
+            ? String(periodStart.getFullYear())
+            : periodStart.toLocaleString('en-US', { month: 'short', year: 'numeric' }),
+          paid: !!matching,
+          current: isCurrent,
+          invoice: matching ? {
+            id: matching.id,
+            invoice_number: matching.invoice_number,
+            amount: Number(matching.amount),
+            currency: matching.currency,
+            paid_at: matching.paid_at,
+            payment_method: matching.payment_method,
+          } : null,
+          expected_amount: unitPrice || null,
+          currency,
+        });
+
+        if (cycle === 'yearly') cursor = new Date(cursor.getFullYear() + 1, cursor.getMonth(), 1);
+        else cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
+        safety++;
+      }
+    }
+
+    const totalPaid = invoices
+      .filter(i => i.status === 'paid')
+      .reduce((s, i) => s + Number(i.amount || 0), 0);
+    const paidCount = periods.filter(p => p.paid).length;
+    const unpaidCount = periods.filter(p => !p.paid && !p.current).length;
+
+    return res.json({
+      success: true,
+      tenant: { id: tenant.id, name: tenant.name, currency },
+      subscription: sub ? {
+        id: sub.id, plan: sub.plan, billing_cycle: cycle, status: sub.status,
+        price_monthly: sub.price_monthly, price_yearly: sub.price_yearly,
+        trial_end: sub.trial_end, created_at: sub.created_at,
+      } : null,
+      summary: {
+        total_periods: periods.length,
+        paid_periods: paidCount,
+        unpaid_periods: unpaidCount,
+        total_paid_amount: totalPaid,
+        currency,
+        cycle,
+      },
+      periods,
+      invoices, // raw audit rows for advanced display
+    });
+  } catch (error) {
+    console.error('Billing history error:', error);
+    res.status(500).json({ success: false, error: 'Failed to load billing history' });
+  }
+});
 
 // POST /super-admin/tenants/:id/extend-trial — extend a tenant's trial
 router.post('/tenants/:id/extend-trial', verifySuperAdmin, async (req, res) => {

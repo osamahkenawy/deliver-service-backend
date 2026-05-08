@@ -14,6 +14,7 @@ import Stripe from 'stripe';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { sendEmail, buildEmailTemplate, getTenantBranding } from '../lib/email.js';
+import { notifySuperAdminPaymentFailed } from '../lib/trial-enforcer.js';
 import { config } from '../config.js';
 
 const router = express.Router();
@@ -1330,7 +1331,11 @@ export async function handleStripeEvent(event) {
     case 'invoice.payment_failed': {
       const invoice = event.data.object;
       const [sub] = await query(
-        'SELECT tenant_id FROM subscriptions WHERE stripe_customer_id = ?',
+        `SELECT s.tenant_id, s.plan, s.billing_cycle, s.price_monthly, s.price_yearly,
+                t.name AS tenant_name, t.email AS tenant_email, t.currency
+         FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.stripe_customer_id = ?
+         ORDER BY s.id DESC LIMIT 1`,
         [invoice.customer]
       );
       if (sub) {
@@ -1339,6 +1344,23 @@ export async function handleStripeEvent(event) {
           [invoice.customer]
         );
         console.log(`[Stripe] Payment failed for tenant ${sub.tenant_id} — marked as past_due`);
+
+        // Real-time alert to super admin (info@traseallo.com).
+        // The daily cron will continue to send reminders to the customer.
+        const amount = invoice.amount_due ? invoice.amount_due / 100
+          : (sub.billing_cycle === 'yearly' ? sub.price_yearly : sub.price_monthly);
+        notifySuperAdminPaymentFailed({
+          tenantId: sub.tenant_id,
+          tenantName: sub.tenant_name,
+          tenantEmail: sub.tenant_email,
+          plan: sub.plan,
+          billingCycle: sub.billing_cycle,
+          amount,
+          currency: (invoice.currency || sub.currency || 'AED').toUpperCase(),
+          attemptCount: invoice.attempt_count,
+          nextPaymentAttempt: invoice.next_payment_attempt,
+          hostedInvoiceUrl: invoice.hosted_invoice_url,
+        }).catch(e => console.error('[Stripe] super-admin alert failed:', e.message));
       }
       break;
     }
