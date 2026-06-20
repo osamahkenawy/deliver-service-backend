@@ -270,10 +270,10 @@ router.get('/dashboard', verifySuperAdmin, async (req, res) => {
     try {
       // Expiring trials (within 7 days)
       const expiringTrials = await query(`
-        SELECT id, name, trial_end FROM tenants
-        WHERE status = 'trial' AND trial_end IS NOT NULL
-          AND trial_end BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 7 DAY)
-        ORDER BY trial_end ASC LIMIT 5
+        SELECT id, name, trial_ends_at AS trial_end FROM tenants
+        WHERE status = 'trial' AND trial_ends_at IS NOT NULL
+          AND trial_ends_at BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 7 DAY)
+        ORDER BY trial_ends_at ASC LIMIT 5
       `);
       (expiringTrials || []).forEach(t => {
         alerts.push({ type: 'warning', title: 'Trial Expiring', message: `${t.name} trial ends ${t.trial_end}`, link: `/super-admin/tenants/${t.id}` });

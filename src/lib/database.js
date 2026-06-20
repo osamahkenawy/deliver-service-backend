@@ -134,6 +134,9 @@ async function createTables() {
       cancelled_at DATETIME,
       cancel_at_period_end TINYINT(1) DEFAULT 0,
       cancel_at DATETIME DEFAULT NULL,
+      trial_end DATETIME DEFAULT NULL,
+      trial_days INT DEFAULT NULL,
+      trial_extended TINYINT(1) DEFAULT 0,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
       INDEX idx_tenant (tenant_id),
@@ -480,6 +483,11 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE zones ADD COLUMN radius DECIMAL(10,2) DEFAULT 5000 AFTER polygon`); } catch (e) {}
   try { await execute(`ALTER TABLE zones ADD COLUMN center_lat DECIMAL(10,7) DEFAULT NULL AFTER radius`); } catch (e) {}
   try { await execute(`ALTER TABLE zones ADD COLUMN center_lng DECIMAL(10,7) DEFAULT NULL AFTER center_lat`); } catch (e) {}
+
+  // ── Subscriptions table: add trial tracking columns missing from original schema ──
+  try { await execute(`ALTER TABLE subscriptions ADD COLUMN trial_end DATETIME DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE subscriptions ADD COLUMN trial_days INT DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE subscriptions ADD COLUMN trial_extended TINYINT(1) DEFAULT 0`); } catch (e) {}
 
   // ── Tenants table: ensure emirate column is VARCHAR (not ENUM) for multi-country support ──
   try { await execute(`ALTER TABLE tenants ADD COLUMN emirate VARCHAR(100) DEFAULT NULL AFTER city`); } catch (e) {}
