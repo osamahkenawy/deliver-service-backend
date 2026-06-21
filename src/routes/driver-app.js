@@ -204,6 +204,85 @@ async function getDriver(req) {
    ╚═══════════════════════════════════════════════════════════════╝ */
 
 /**
+ * POST /api/driver-app/apply
+ * Self-registration — driver submits an application.
+ * No tenant required; super-admin assigns the company later.
+ */
+router.post('/apply', async (req, res) => {
+  try {
+    // Ensure the applications table exists (idempotent migration)
+    await execute(`
+      CREATE TABLE IF NOT EXISTS driver_applications (
+        id                INT AUTO_INCREMENT PRIMARY KEY,
+        full_name         VARCHAR(150) NOT NULL,
+        email             VARCHAR(200) NOT NULL,
+        phone             VARCHAR(50)  DEFAULT NULL,
+        password_hash     VARCHAR(255) NOT NULL,
+        vehicle_type      VARCHAR(80)  DEFAULT NULL,
+        preferred_company VARCHAR(200) DEFAULT NULL,
+        notes             TEXT         DEFAULT NULL,
+        status            ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+        reviewed_by       INT          DEFAULT NULL,
+        assigned_tenant_id INT         DEFAULT NULL,
+        created_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_email (email)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    // Add preferred_company column if it was created without it (existing installs)
+    await execute(`
+      ALTER TABLE driver_applications
+      ADD COLUMN IF NOT EXISTS preferred_company VARCHAR(200) DEFAULT NULL
+    `).catch(() => {});
+    await execute(`
+      ALTER TABLE driver_applications
+      ADD COLUMN IF NOT EXISTS assigned_tenant_id INT DEFAULT NULL
+    `).catch(() => {});
+
+    const { full_name, email, phone, password, vehicle_type, preferred_company, notes } = req.body;
+
+    // Basic validation
+    if (!full_name || !full_name.trim())
+      return res.status(400).json({ success: false, message: 'Full name is required' });
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()))
+      return res.status(400).json({ success: false, message: 'A valid email is required' });
+    if (!password || password.length < 6)
+      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+
+    // Check for duplicate email
+    const [existing] = await query(
+      'SELECT id FROM driver_applications WHERE email = ?', [email.trim().toLowerCase()]
+    );
+    if (existing)
+      return res.status(409).json({ success: false, message: 'An application with this email already exists' });
+
+    const password_hash = await bcrypt.hash(password, 12);
+
+    await execute(
+      `INSERT INTO driver_applications (full_name, email, phone, password_hash, vehicle_type, preferred_company, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        full_name.trim(),
+        email.trim().toLowerCase(),
+        phone ? phone.trim() : null,
+        password_hash,
+        vehicle_type ? vehicle_type.trim() : null,
+        preferred_company ? preferred_company.trim() : null,
+        notes ? notes.trim() : null,
+      ]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: 'Application submitted successfully. Our team will review it and assign you to a company shortly.',
+    });
+  } catch (err) {
+    console.error('[DriverApp] apply error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to submit application' });
+  }
+});
+
+/**
  * POST /api/driver-app/login
  * Driver-only login (username, email, or phone)
  * B2/S1 — rate-limited to 5 failed attempts / 15 min per IP+username.

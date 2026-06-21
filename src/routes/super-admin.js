@@ -2021,4 +2021,126 @@ router.delete('/barcodes/:id', verifySuperAdmin, async (req, res) => {
   }
 });
 
+// ═══════════════════════════════════════════════════════════════
+//  DRIVER APPLICATIONS
+// ═══════════════════════════════════════════════════════════════
+
+// GET /api/super-admin/driver-applications — list applications with filters + pagination
+router.get('/driver-applications', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status = 'all', search = '', page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const conditions = [];
+    const params = [];
+
+    if (status !== 'all') {
+      conditions.push('da.status = ?');
+      params.push(status);
+    }
+    if (search.trim()) {
+      conditions.push('(da.full_name LIKE ? OR da.email LIKE ? OR da.phone LIKE ? OR da.preferred_company LIKE ?)');
+      const s = `%${search.trim()}%`;
+      params.push(s, s, s, s);
+    }
+
+    const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
+
+    const [{ total }] = await query(
+      `SELECT COUNT(*) AS total FROM driver_applications da ${where}`,
+      params
+    );
+
+    const rows = await query(
+      `SELECT da.id, da.full_name, da.email, da.phone, da.vehicle_type,
+              da.preferred_company, da.status, da.created_at, da.updated_at,
+              da.assigned_tenant_id, t.name AS assigned_tenant_name
+         FROM driver_applications da
+         LEFT JOIN tenants t ON t.id = da.assigned_tenant_id
+         ${where}
+         ORDER BY da.created_at DESC
+         LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit), offset]
+    );
+
+    res.json({ success: true, data: rows, total, page: parseInt(page), limit: parseInt(limit) });
+  } catch (err) {
+    console.error('[SuperAdmin] driver-applications list error:', err);
+    res.status(500).json({ success: false, error: 'Failed to fetch driver applications' });
+  }
+});
+
+// GET /api/super-admin/driver-applications/:id — single application
+router.get('/driver-applications/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const [row] = await query(
+      `SELECT da.id, da.full_name, da.email, da.phone, da.vehicle_type, da.preferred_company,
+              da.notes, da.status, da.reviewed_by, da.assigned_tenant_id,
+              da.created_at, da.updated_at, t.name AS assigned_tenant_name
+         FROM driver_applications da
+         LEFT JOIN tenants t ON t.id = da.assigned_tenant_id
+         WHERE da.id = ?`,
+      [req.params.id]
+    );
+    if (!row) return res.status(404).json({ success: false, error: 'Application not found' });
+    res.json({ success: true, data: row });
+  } catch (err) {
+    console.error('[SuperAdmin] driver-application detail error:', err);
+    res.status(500).json({ success: false, error: 'Failed to fetch application' });
+  }
+});
+
+// PUT /api/super-admin/driver-applications/:id — approve / reject / assign tenant
+router.put('/driver-applications/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status, assigned_tenant_id } = req.body;
+    const allowed = ['pending', 'approved', 'rejected'];
+    if (status && !allowed.includes(status))
+      return res.status(400).json({ success: false, error: 'Invalid status' });
+
+    if (!status && assigned_tenant_id === undefined)
+      return res.status(400).json({ success: false, error: 'Nothing to update' });
+
+    const sets = [];
+    const params = [];
+
+    if (status) { sets.push('status = ?'); params.push(status); }
+    if (assigned_tenant_id !== undefined) {
+      sets.push('assigned_tenant_id = ?');
+      params.push(assigned_tenant_id || null);
+    }
+    sets.push('reviewed_by = ?');
+    params.push(req.user.id);
+
+    params.push(req.params.id);
+    await execute(`UPDATE driver_applications SET ${sets.join(', ')} WHERE id = ?`, params);
+
+    const [updated] = await query(
+      `SELECT da.id, da.full_name, da.email, da.phone, da.vehicle_type, da.preferred_company,
+              da.notes, da.status, da.reviewed_by, da.assigned_tenant_id,
+              da.created_at, da.updated_at, t.name AS assigned_tenant_name
+         FROM driver_applications da
+         LEFT JOIN tenants t ON t.id = da.assigned_tenant_id
+         WHERE da.id = ?`,
+      [req.params.id]
+    );
+    res.json({ success: true, data: updated });
+  } catch (err) {
+    console.error('[SuperAdmin] driver-application update error:', err);
+    res.status(500).json({ success: false, error: 'Failed to update application' });
+  }
+});
+
+// DELETE /api/super-admin/driver-applications/:id
+router.delete('/driver-applications/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const [row] = await query('SELECT id FROM driver_applications WHERE id = ?', [req.params.id]);
+    if (!row) return res.status(404).json({ success: false, error: 'Application not found' });
+    await execute('DELETE FROM driver_applications WHERE id = ?', [req.params.id]);
+    res.json({ success: true, message: 'Application deleted' });
+  } catch (err) {
+    console.error('[SuperAdmin] driver-application delete error:', err);
+    res.status(500).json({ success: false, error: 'Failed to delete application' });
+  }
+});
+
 export default router;
