@@ -1,9 +1,126 @@
 import express from 'express';
+import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { sendNotificationEmail } from '../lib/email.js';
+import { config } from '../config.js';
 
 const router = express.Router();
 router.use(authMiddleware);
+
+/* ──────────────────────────────────────────────────────────────
+ * Portal access provisioning
+ *
+ * When an admin creates (or invites) a merchant, we give them access
+ * to the merchant portal by:
+ *   1. Creating a linked `users` row (role='client') for JWT auth
+ *   2. Marking the merchant pre-verified (admin vouches for them)
+ *   3. Generating an invite token (stored in clients.reset_token)
+ *   4. Emailing a branded "Set up your account" link
+ *
+ * The merchant clicks the link → lands on /merchant/reset-password?invite=1
+ * → sets a password (reuses the existing reset-password endpoint) → logs in.
+ *
+ * Never throws — a provisioning failure must not block merchant creation.
+ * Returns { invited: boolean, reason?: string }.
+ * ────────────────────────────────────────────────────────────── */
+async function provisionPortalAccess({ tenantId, clientId, fullName, companyName, email, phone }) {
+  try {
+    if (!email) return { invited: false, reason: 'no_email' };
+
+    // Fetch tenant for branding + portal slug
+    const [tenant] = await query(
+      'SELECT id, name, slug FROM tenants WHERE id = ?', [tenantId]
+    );
+    if (!tenant) return { invited: false, reason: 'no_tenant' };
+
+    // Resolve / create the linked users row.
+    // users.email is GLOBALLY unique, so reuse an existing client-role user
+    // for this tenant+email; otherwise create one. A collision with a
+    // different role/tenant means the email is taken — surface softly.
+    let [client] = await query('SELECT user_id FROM clients WHERE id = ?', [clientId]);
+    let userId = client?.user_id || null;
+
+    if (!userId) {
+      const [existingUser] = await query(
+        'SELECT id, role, tenant_id FROM users WHERE email = ?', [email]
+      );
+      if (existingUser) {
+        if (existingUser.role === 'client' && existingUser.tenant_id === tenantId) {
+          userId = existingUser.id; // safe to reuse
+        } else {
+          return { invited: false, reason: 'email_in_use' };
+        }
+      } else {
+        const placeholder = await bcrypt.hash(crypto.randomBytes(16).toString('hex'), 12);
+        const username = `client_${clientId}`;
+        const userRes = await execute(
+          `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role, is_active, is_owner)
+           VALUES (?, ?, ?, ?, ?, ?, 'client', 1, 0)`,
+          [tenantId, fullName, username, email, phone || null, placeholder]
+        );
+        userId = userRes.insertId;
+      }
+      await execute('UPDATE clients SET user_id = ? WHERE id = ?', [userId, clientId]);
+    }
+
+    // Generate invite token (7-day window) — stored in reset_token columns.
+    const inviteToken = crypto.randomBytes(32).toString('hex');
+    const inviteExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await execute(
+      `UPDATE clients SET is_verified = 1, reset_token = ?, reset_token_expires = ? WHERE id = ?`,
+      [inviteToken, inviteExpires, clientId]
+    );
+
+    // Build invite link → merchant portal reset-password page in invite mode
+    const slugQuery = tenant.slug ? `&tenant=${encodeURIComponent(tenant.slug)}` : '';
+    const inviteUrl = `${config.frontendUrl}/merchant/reset-password?token=${inviteToken}&invite=1${slugQuery}`;
+
+    const displayName = fullName || companyName || 'there';
+    sendNotificationEmail({
+      to: email,
+      tenantId,
+      subject: `You're invited to the ${tenant.name || 'Trasealla'} merchant portal`,
+      title: 'Welcome aboard! 🎉',
+      body: `
+        <p>Hi <strong>${displayName}</strong>,</p>
+        <p><strong>${tenant.name || 'Trasealla Solutions'}</strong> has set up a merchant account for you on their delivery portal.</p>
+        <p>From your portal you can create orders, track deliveries in real time, manage your addresses, and view invoices — all in one place.</p>
+        <p>Click the button below to set your password and activate your account.</p>
+      `,
+      ctaText: 'Set Up My Account',
+      ctaUrl: inviteUrl,
+      copyLink: inviteUrl,
+      expiryNote: '7 days',
+    }).catch(err => console.error('[Clients] Invite email error:', err.message));
+
+    return { invited: true };
+  } catch (err) {
+    console.error('[Clients] provisionPortalAccess error:', err.message);
+    return { invited: false, reason: 'error' };
+  }
+}
+
+// SQL fragment computing a merchant's portal access status.
+const PORTAL_STATUS_SQL = `
+  CASE
+    WHEN c.password_hash IS NOT NULL AND c.user_id IS NOT NULL THEN 'active'
+    WHEN c.user_id IS NOT NULL THEN 'invited'
+    ELSE 'none'
+  END AS portal_status`;
+
+// Strip sensitive auth columns before returning a client to the dispatch UI.
+const SENSITIVE_CLIENT_FIELDS = [
+  'password_hash', 'reset_token', 'reset_token_expires',
+  'verification_token', 'verification_expires',
+];
+function sanitizeClient(row) {
+  if (!row) return row;
+  const clean = { ...row };
+  for (const f of SENSITIVE_CLIENT_FIELDS) delete clean[f];
+  return clean;
+}
 
 // GET /api/clients
 router.get('/', async (req, res) => {
@@ -25,6 +142,7 @@ router.get('/', async (req, res) => {
     const [{ total }] = await query(`SELECT COUNT(*) as total FROM clients c ${where}`, params);
     const clients = await query(
       `SELECT c.*, z.name as zone_name,
+              ${PORTAL_STATUS_SQL},
               COUNT(o.id) as total_orders,
               SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) as delivered_orders
        FROM clients c
@@ -33,7 +151,7 @@ router.get('/', async (req, res) => {
        ${where} GROUP BY c.id ORDER BY c.full_name ASC LIMIT ${lim} OFFSET ${offset}`,
       params
     );
-    return res.json({ success: true, data: clients, pagination: { total, page: pg, limit: lim } });
+    return res.json({ success: true, data: clients.map(sanitizeClient), pagination: { total, page: pg, limit: lim } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch clients' });
   }
@@ -97,7 +215,7 @@ router.patch('/:id/toggle', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const [client] = await query(
-      `SELECT c.*, z.name as zone_name FROM clients c
+      `SELECT c.*, z.name as zone_name, ${PORTAL_STATUS_SQL} FROM clients c
        LEFT JOIN zones z ON c.zone_id = z.id
        WHERE c.id = ? AND c.tenant_id = ?`,
       [req.params.id, req.tenantId]
@@ -117,7 +235,7 @@ router.get('/:id', async (req, res) => {
        FROM orders WHERE client_id = ? ORDER BY created_at DESC LIMIT 20`,
       [req.params.id]
     );
-    return res.json({ success: true, data: { ...client, ...orderStats, orders } });
+    return res.json({ success: true, data: { ...sanitizeClient(client), ...orderStats, orders } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch client' });
   }
@@ -178,11 +296,62 @@ router.post('/', async (req, res) => {
        city || null, emirate, zone_id || null, latitude || null, longitude || null,
        credit_limit || 0, notes || null]
     );
-    const [client] = await query('SELECT * FROM clients WHERE id = ?', [result.insertId]);
-    return res.status(201).json({ success: true, data: client });
+    // Provision merchant-portal access (invite email) when an email is supplied.
+    // `invite` defaults to true; admins can opt out by passing invite:false.
+    let portal = { invited: false, reason: 'no_email' };
+    const wantInvite = req.body.invite !== false && req.body.send_invite !== false;
+    if (email && wantInvite) {
+      portal = await provisionPortalAccess({
+        tenantId: req.tenantId, clientId: result.insertId,
+        fullName: full_name, companyName: company_name, email, phone,
+      });
+    }
+
+    const [client] = await query(
+      `SELECT c.*, ${PORTAL_STATUS_SQL} FROM clients c WHERE c.id = ?`, [result.insertId]
+    );
+    return res.status(201).json({
+      success: true,
+      data: sanitizeClient(client),
+      invite: portal,
+    });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to create client' });
+  }
+});
+
+// POST /api/clients/:id/invite — (re)send the merchant portal invitation
+router.post('/:id/invite', async (req, res) => {
+  try {
+    const [client] = await query(
+      'SELECT id, full_name, company_name, email, phone, password_hash FROM clients WHERE id = ? AND tenant_id = ?',
+      [req.params.id, req.tenantId]
+    );
+    if (!client) return res.status(404).json({ success: false, message: 'Merchant not found' });
+    if (!client.email) {
+      return res.status(400).json({ success: false, message: 'Add an email to this merchant before sending an invite' });
+    }
+    if (client.password_hash) {
+      return res.status(409).json({ success: false, message: 'This merchant has already activated their portal account' });
+    }
+
+    const portal = await provisionPortalAccess({
+      tenantId: req.tenantId, clientId: client.id,
+      fullName: client.full_name, companyName: client.company_name,
+      email: client.email, phone: client.phone,
+    });
+
+    if (!portal.invited) {
+      const msg = portal.reason === 'email_in_use'
+        ? 'That email is already linked to another account on the platform'
+        : 'Could not send the invite. Please try again.';
+      return res.status(409).json({ success: false, message: msg, reason: portal.reason });
+    }
+    return res.json({ success: true, message: `Invitation sent to ${client.email}` });
+  } catch (err) {
+    console.error('[Clients] Invite error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to send invite' });
   }
 });
 
@@ -255,8 +424,10 @@ router.put('/:id', async (req, res) => {
        zone_id || null, latitude || null, longitude || null, credit_limit || 0,
        notes || null, is_active !== undefined ? is_active : true, req.params.id, req.tenantId]
     );
-    const [client] = await query('SELECT * FROM clients WHERE id = ?', [req.params.id]);
-    return res.json({ success: true, data: client });
+    const [client] = await query(
+      `SELECT c.*, ${PORTAL_STATUS_SQL} FROM clients c WHERE c.id = ?`, [req.params.id]
+    );
+    return res.json({ success: true, data: sanitizeClient(client) });
   } catch (err) {
     console.error('[Clients] Update error:', err);
     return res.status(500).json({ success: false, message: 'Failed to update client' });
