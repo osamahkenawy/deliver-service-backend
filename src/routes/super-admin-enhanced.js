@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import os from 'os';
 import { query, execute } from '../lib/database.js';
 import { config } from '../config.js';
-import { sendNotificationEmail } from '../lib/email.js';
+import { sendNotificationEmail, sendEmail } from '../lib/email.js';
 
 const router = express.Router();
 
@@ -275,7 +275,69 @@ ensureTables().catch(err => console.error('Enhanced tables init error:', err));
   try {
     await execute(`ALTER TABLE ticket_replies MODIFY COLUMN sender_type ENUM('admin','tenant','driver','support') DEFAULT 'admin'`);
   } catch (_) { /* ignore */ }
+  // Bilingual email templates: optional Arabic subject/body
+  try { await execute(`ALTER TABLE sa_email_templates ADD COLUMN subject_ar VARCHAR(500) NULL`); } catch (_) { /* ignore */ }
+  try { await execute(`ALTER TABLE sa_email_templates ADD COLUMN body_ar TEXT NULL`); } catch (_) { /* ignore */ }
+  // Driver applications table
+  try {
+    await execute(`
+      CREATE TABLE IF NOT EXISTS driver_applications (
+        id              INT AUTO_INCREMENT PRIMARY KEY,
+        full_name       VARCHAR(200)  NOT NULL,
+        email           VARCHAR(200)  NOT NULL,
+        phone           VARCHAR(50)   NULL,
+        vehicle_type    VARCHAR(100)  NULL,
+        notes           TEXT          NULL,
+        status          ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+        assigned_tenant_id INT        NULL,
+        created_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_status (status),
+        INDEX idx_email  (email)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+  } catch (_) { /* ignore */ }
 })();
+
+// ──────────────────────────────────────────────────────────────
+//  HELPER: Render & send a template email (handles language,
+//  variable substitution, and raw-HTML vs branded-wrapper output)
+// ──────────────────────────────────────────────────────────────
+function normalizeVars(raw) {
+  // mysql2 auto-parses JSON columns into arrays; older rows may be strings
+  if (Array.isArray(raw)) return raw;
+  if (!raw) return [];
+  try { return JSON.parse(raw); } catch { return []; }
+}
+
+function isFullHtmlDocument(html = '') {
+  const head = html.trimStart().slice(0, 200).toLowerCase();
+  return head.includes('<!doctype') || head.includes('<html');
+}
+
+async function renderAndSendTemplate({ template, to, language = 'en', varMap = {}, subjectPrefix = '' }) {
+  const useAr = language === 'ar' && template.body_ar;
+  let subject = (useAr ? template.subject_ar : template.subject) || template.subject;
+  let body = (useAr ? template.body_ar : template.body) || template.body;
+
+  const vars = normalizeVars(template.variables);
+  for (const v of vars) {
+    const re = new RegExp(`\\{\\{${v}\\}\\}`, 'g');
+    const replacement = (varMap[v] !== undefined && varMap[v] !== null) ? String(varMap[v]) : '';
+    body = body.replace(re, replacement);
+    subject = subject.replace(re, replacement);
+  }
+
+  const finalSubject = `${subjectPrefix}${subject}`;
+
+  // A full HTML document is a self-contained design (marketing emails) — send
+  // it raw so the system wrapper doesn't nest it inside a second <html> doc.
+  if (isFullHtmlDocument(body)) {
+    return sendEmail({ to, subject: finalSubject, html: body, fromName: 'Traseallo' });
+  }
+  // Otherwise wrap simple bodies in the branded notification shell.
+  return sendNotificationEmail({ to, subject: finalSubject, title: subject, body });
+}
 
 // ──────────────────────────────────────────────────────────────
 //  HELPER: Log audit action
@@ -912,12 +974,12 @@ router.get('/email-templates', verifySuperAdmin, async (req, res) => {
 
 router.post('/email-templates', verifySuperAdmin, async (req, res) => {
   try {
-    const { name, slug, subject, body, variables, category } = req.body;
+    const { name, slug, subject, body, variables, category, subject_ar, body_ar } = req.body;
     if (!name || !slug || !subject || !body) return res.status(400).json({ error: 'Name, slug, subject, and body are required' });
 
     const result = await execute(
-      `INSERT INTO sa_email_templates (name, slug, subject, body, variables, category) VALUES (?, ?, ?, ?, ?, ?)`,
-      [name, slug, subject, body, JSON.stringify(variables || []), category || 'custom']
+      `INSERT INTO sa_email_templates (name, slug, subject, body, variables, category, subject_ar, body_ar) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [name, slug, subject, body, JSON.stringify(variables || []), category || 'custom', subject_ar || null, body_ar || null]
     );
 
     await logAudit(req, 'template_created', 'email_template', result.insertId, { name, slug });
@@ -930,14 +992,15 @@ router.post('/email-templates', verifySuperAdmin, async (req, res) => {
 
 router.put('/email-templates/:id', verifySuperAdmin, async (req, res) => {
   try {
-    const { name, subject, body, variables, category, is_active } = req.body;
+    const { name, subject, body, variables, category, is_active, subject_ar, body_ar } = req.body;
     await execute(`
       UPDATE sa_email_templates SET
         name = COALESCE(?, name), subject = COALESCE(?, subject),
         body = COALESCE(?, body), variables = COALESCE(?, variables),
-        category = COALESCE(?, category), is_active = COALESCE(?, is_active)
+        category = COALESCE(?, category), is_active = COALESCE(?, is_active),
+        subject_ar = COALESCE(?, subject_ar), body_ar = COALESCE(?, body_ar)
       WHERE id = ?
-    `, [name, subject, body, variables ? JSON.stringify(variables) : null, category, is_active, req.params.id]);
+    `, [name, subject, body, variables ? JSON.stringify(variables) : null, category, is_active, subject_ar ?? null, body_ar ?? null, req.params.id]);
 
     await logAudit(req, 'template_updated', 'email_template', parseInt(req.params.id), { name });
     res.json({ success: true });
@@ -1029,24 +1092,25 @@ router.get('/email-templates/recipients', verifySuperAdmin, async (req, res) => 
 // Send test email
 router.post('/email-templates/:id/test', verifySuperAdmin, async (req, res) => {
   try {
-    const { to } = req.body;
+    const { to, language } = req.body;
     if (!to) return res.status(400).json({ error: 'Recipient email required' });
 
     const templates = await query('SELECT * FROM sa_email_templates WHERE id = ?', [req.params.id]);
     if (!templates?.length) return res.status(404).json({ error: 'Template not found' });
 
     const template = templates[0];
-    let body = template.body;
-    let subject = template.subject;
-    const vars = JSON.parse(template.variables || '[]');
-    for (const v of vars) {
-      const re = new RegExp(`\\{\\{${v}\\}\\}`, 'g');
-      body = body.replace(re, `[Sample: ${v}]`);
-      subject = subject.replace(re, `[Sample: ${v}]`);
-    }
+    // Fill every variable with a readable sample placeholder
+    const vars = normalizeVars(template.variables);
+    const varMap = {};
+    for (const v of vars) varMap[v] = `[Sample: ${v}]`;
 
-    await sendNotificationEmail({ to, subject: `[TEST] ${subject}`, title: subject, body });
-    await logAudit(req, 'template_test_sent', 'email_template', parseInt(req.params.id), { to });
+    const result = await renderAndSendTemplate({
+      template, to, language: language || 'en', varMap, subjectPrefix: '[TEST] ',
+    });
+    if (result && result.success === false) {
+      return res.status(500).json({ error: result.error || 'Failed to send test email' });
+    }
+    await logAudit(req, 'template_test_sent', 'email_template', parseInt(req.params.id), { to, language: language || 'en' });
     res.json({ success: true, message: `Test email sent to ${to}` });
   } catch (error) {
     console.error('Test email error:', error);
@@ -1057,13 +1121,20 @@ router.post('/email-templates/:id/test', verifySuperAdmin, async (req, res) => {
 // Send template email to selected recipients
 router.post('/email-templates/:id/send', verifySuperAdmin, async (req, res) => {
   try {
-    const { recipients, customVariables } = req.body;
-    if (!recipients || !Array.isArray(recipients) || recipients.length === 0) {
-      return res.status(400).json({ error: 'At least one recipient is required' });
-    }
+    const { recipients, customVariables, language, directEmails } = req.body;
 
-    // Limit bulk send to 100 recipients at a time
-    if (recipients.length > 100) {
+    // Merge selected recipients with manually-typed email addresses
+    const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const typed = (Array.isArray(directEmails) ? directEmails : [])
+      .map(e => (typeof e === 'string' ? e.trim() : ''))
+      .filter(e => emailRe.test(e))
+      .map(e => ({ type: 'direct', id: e, email: e, name: '', company: '' }));
+
+    const all = [...(Array.isArray(recipients) ? recipients : []), ...typed];
+    if (all.length === 0) {
+      return res.status(400).json({ error: 'At least one recipient (selected or typed) is required' });
+    }
+    if (all.length > 100) {
       return res.status(400).json({ error: 'Maximum 100 recipients per send' });
     }
 
@@ -1072,41 +1143,28 @@ router.post('/email-templates/:id/send', verifySuperAdmin, async (req, res) => {
     if (!templates[0].is_active) return res.status(400).json({ error: 'Template is disabled. Enable it before sending.' });
 
     const template = templates[0];
-    const vars = JSON.parse(template.variables || '[]');
     const results = { sent: 0, failed: 0, errors: [] };
 
-    for (const recipient of recipients) {
+    for (const recipient of all) {
       try {
-        let body = template.body;
-        let subject = template.subject;
-
-        // Build variable map for this recipient
+        const greetWord = language === 'ar' ? 'هناك' : 'there';
+        const companyWord = language === 'ar' ? 'فريقكم' : 'your team';
         const varMap = {
-          tenant_name: recipient.name || '',
-          name: recipient.name || '',
-          first_name: (recipient.name || '').split(' ')[0] || '',
+          tenant_name: recipient.name || greetWord,
+          name: recipient.name || greetWord,
+          first_name: (recipient.name || '').split(' ')[0] || greetWord,
           last_name: (recipient.name || '').split(' ').slice(1).join(' ') || '',
           email: recipient.email || '',
-          company_name: recipient.company || recipient.name || '',
+          company_name: recipient.company || recipient.name || companyWord,
           ...(customVariables || {}),
         };
 
-        for (const v of vars) {
-          const re = new RegExp(`\\{\\{${v}\\}\\}`, 'g');
-          const replacement = varMap[v] || customVariables?.[v] || '';
-          body = body.replace(re, replacement);
-          subject = subject.replace(re, replacement);
-        }
-
-        const result = await sendNotificationEmail({
-          to: recipient.email,
-          subject,
-          title: subject,
-          body,
+        const result = await renderAndSendTemplate({
+          template, to: recipient.email, language: language || 'en', varMap,
         });
 
-        if (result.success) results.sent++;
-        else { results.failed++; results.errors.push({ email: recipient.email, error: result.error }); }
+        if (result && result.success) results.sent++;
+        else { results.failed++; results.errors.push({ email: recipient.email, error: result?.error || 'Unknown error' }); }
       } catch (err) {
         results.failed++;
         results.errors.push({ email: recipient.email, error: err.message });
@@ -1114,7 +1172,7 @@ router.post('/email-templates/:id/send', verifySuperAdmin, async (req, res) => {
     }
 
     await logAudit(req, 'template_bulk_sent', 'email_template', parseInt(req.params.id), {
-      total: recipients.length, sent: results.sent, failed: results.failed,
+      total: all.length, sent: results.sent, failed: results.failed, language: language || 'en',
     });
 
     res.json({ success: true, ...results });
@@ -1809,6 +1867,103 @@ router.get('/landing-stats', verifySuperAdmin, async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch landing stats' });
+  }
+});
+
+// ──────────────────────────────────────────────────────────────
+//  DRIVER APPLICATIONS
+// ──────────────────────────────────────────────────────────────
+
+// GET /driver-applications — paginated list with optional filters
+router.get('/driver-applications', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status, search, page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const conditions = [];
+    const params = [];
+
+    if (status && status !== 'all') {
+      conditions.push('da.status = ?');
+      params.push(status);
+    }
+    if (search) {
+      conditions.push('(da.full_name LIKE ? OR da.email LIKE ? OR da.phone LIKE ?)');
+      const like = `%${search}%`;
+      params.push(like, like, like);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const [rows, countRes] = await Promise.all([
+      query(`
+        SELECT da.*, t.company_name AS assigned_tenant_name
+        FROM driver_applications da
+        LEFT JOIN tenants t ON t.id = da.assigned_tenant_id
+        ${where}
+        ORDER BY da.created_at DESC
+        LIMIT ? OFFSET ?
+      `, [...params, parseInt(limit), offset]),
+      query(`SELECT COUNT(*) AS total FROM driver_applications da ${where}`, params),
+    ]);
+
+    res.json({ success: true, data: rows || [], total: countRes?.[0]?.total || 0 });
+  } catch (error) {
+    console.error('driver-applications list error:', error);
+    res.status(500).json({ error: 'Failed to fetch driver applications' });
+  }
+});
+
+// POST /driver-applications — create (public endpoint, no auth required for self-registration)
+router.post('/driver-applications', async (req, res) => {
+  try {
+    const { full_name, email, phone, vehicle_type, notes } = req.body;
+    if (!full_name || !email) return res.status(400).json({ error: 'Name and email are required' });
+
+    const result = await execute(
+      `INSERT INTO driver_applications (full_name, email, phone, vehicle_type, notes) VALUES (?, ?, ?, ?, ?)`,
+      [full_name, email.toLowerCase().trim(), phone || null, vehicle_type || null, notes || null]
+    );
+    res.status(201).json({ success: true, id: result.insertId });
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'An application with this email already exists' });
+    console.error('driver-applications create error:', error);
+    res.status(500).json({ error: 'Failed to submit application' });
+  }
+});
+
+// PUT /driver-applications/:id — update status and/or assigned_tenant_id
+router.put('/driver-applications/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const { status, assigned_tenant_id } = req.body;
+    const id = parseInt(req.params.id);
+
+    const updates = [];
+    const params = [];
+    if (status) { updates.push('status = ?'); params.push(status); }
+    if (assigned_tenant_id !== undefined) { updates.push('assigned_tenant_id = ?'); params.push(assigned_tenant_id || null); }
+
+    if (!updates.length) return res.status(400).json({ error: 'No fields to update' });
+    params.push(id);
+
+    await execute(`UPDATE driver_applications SET ${updates.join(', ')} WHERE id = ?`, params);
+    await logAudit(req, 'driver_application_updated', 'driver_application', id, { status, assigned_tenant_id });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('driver-applications update error:', error);
+    res.status(500).json({ error: 'Failed to update application' });
+  }
+});
+
+// DELETE /driver-applications/:id
+router.delete('/driver-applications/:id', verifySuperAdmin, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    await execute('DELETE FROM driver_applications WHERE id = ?', [id]);
+    await logAudit(req, 'driver_application_deleted', 'driver_application', id, {});
+    res.json({ success: true });
+  } catch (error) {
+    console.error('driver-applications delete error:', error);
+    res.status(500).json({ error: 'Failed to delete application' });
   }
 });
 

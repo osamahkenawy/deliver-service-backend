@@ -127,7 +127,7 @@ router.get('/stats', async (req, res) => {
        GROUP BY c.id ORDER BY total_orders DESC LIMIT 5`,
       [req.tenantId]
     );
-    return res.json({ success: true, data: { ...counts, by_type: byType, by_payment: byPayment, top_clients: topClients } });
+    return res.json({ success: true, data: { ...counts, by_type: byType, by_payment: byPayment, top_clients: topClients, top_merchants: topClients } });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ success: false, message: 'Failed to fetch order stats' });
