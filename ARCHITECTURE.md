@@ -199,7 +199,7 @@ Customer's Infrastructure:
 │  │ Clicks "Try Demo" or "Start Free Trial"│                             │
 │  └────────────────────┬───────────────────┘                             │
 │                       ▼                                                  │
-│  2. TRIAL (14 Days Free)                                                │
+│  2. TRIAL (3 Days Free)                                                 │
 │     ▼                                                                    │
 │  ┌────────────────────────────────────────┐                             │
 │  │ - Creates account (demo@company.com)   │                             │

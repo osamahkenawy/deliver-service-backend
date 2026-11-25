@@ -4,11 +4,23 @@
  */
 import express from 'express';
 import { authMiddleware } from '../middleware/auth.js';
+import { staffOnly } from '../middleware/driver-scope.js';
 import { getRoute, getRouteMulti, getDistanceMatrix, optimizeStops, getRoadDistance } from '../lib/routing.js';
-import { query, execute } from '../lib/database.js';
+
+// Points outside the routing map (lib/routing.js: Gulf states and Iraq) get 422 with unroutable,
+// so the app can say routing isn't available there yet; anything else is the service being down.
+function routingError(res, err) {
+  if (err?.unroutable) {
+    return res.status(422).json({ success: false, unroutable: true, message: 'Route planning is not available for this area yet' });
+  }
+  return res.status(502).json({ success: false, message: 'Routing service unavailable' });
+}
+import { query } from '../lib/database.js';
+import { optimizeStopsPickupFirst, saveStopSequence } from './multi-stop.js';
 
 const router = express.Router();
 router.use(authMiddleware);
+// Driver privacy (2026-11-14): optimising a driver's whole route (their stops and customers) is staff work
 
 // POST /api/routing/route — single A→B route
 router.post('/route', async (req, res) => {
@@ -24,7 +36,7 @@ router.post('/route', async (req, res) => {
     return res.json({ success: true, data: result });
   } catch (err) {
     console.error('[Routing] route error:', err.message);
-    return res.status(502).json({ success: false, message: 'Routing service unavailable' });
+    return routingError(res, err);
   }
 });
 
@@ -43,7 +55,7 @@ router.post('/route-multi', async (req, res) => {
     return res.json({ success: true, data: result });
   } catch (err) {
     console.error('[Routing] route-multi error:', err.message);
-    return res.status(502).json({ success: false, message: 'Routing service unavailable' });
+    return routingError(res, err);
   }
 });
 
@@ -61,7 +73,7 @@ router.post('/distance', async (req, res) => {
     return res.json({ success: true, data: result });
   } catch (err) {
     console.error('[Routing] distance error:', err.message);
-    return res.status(502).json({ success: false, message: 'Routing service unavailable' });
+    return routingError(res, err);
   }
 });
 
@@ -81,7 +93,7 @@ router.post('/matrix', async (req, res) => {
     return res.json({ success: true, data: result });
   } catch (err) {
     console.error('[Routing] matrix error:', err.message);
-    return res.status(502).json({ success: false, message: 'Routing service unavailable' });
+    return routingError(res, err);
   }
 });
 
@@ -105,10 +117,15 @@ router.post('/optimize', async (req, res) => {
       lng: parseFloat(s.lng),
     }));
     const result = await optimizeStops(driverPos, parsedStops);
-    return res.json({ success: true, data: result });
+    // optimized_order = the request's stop ids in visit order (what the driver app maps);
+    // optimized_stops = the full stop objects
+    return res.json({
+      success: true,
+      data: { ...result, optimized_order: result.optimized_order.map(s => s.id), optimized_stops: result.optimized_order },
+    });
   } catch (err) {
     console.error('[Routing] optimize error:', err.message);
-    return res.status(502).json({ success: false, message: 'Routing service unavailable' });
+    return routingError(res, err);
   }
 });
 
@@ -136,22 +153,23 @@ router.post('/batch-routes', async (req, res) => {
     return res.json({ success: true, data });
   } catch (err) {
     console.error('[Routing] batch error:', err.message);
-    return res.status(502).json({ success: false, message: 'Routing service unavailable' });
+    return routingError(res, err);
   }
 });
 
 // POST /api/routing/optimize-driver/:driverId — dispatcher-side route optimization
 // Gathers all active stops for a driver, runs TSP, persists optimized sequence
-router.post('/optimize-driver/:driverId', async (req, res) => {
+router.post('/optimize-driver/:driverId', staffOnly, async (req, res) => {
   try {
     const driverId = parseInt(req.params.driverId, 10);
     if (!driverId) return res.status(400).json({ success: false, message: 'Invalid driver ID' });
 
     // Get driver latest GPS
+    // Only this company's driver (release 1.1, N7)
     const [loc] = await query(
-      `SELECT dl.lat, dl.lng FROM driver_locations dl
+      `SELECT dl.lat, dl.lng FROM driver_locations dl JOIN drivers d ON d.id = dl.driver_id AND d.tenant_id = ?
        WHERE dl.driver_id = ? ORDER BY dl.id DESC LIMIT 1`,
-      [driverId]
+      [req.tenantId, driverId]
     );
     if (!loc || !loc.lat || !loc.lng) {
       return res.status(400).json({ success: false, message: 'Driver has no GPS location' });
@@ -159,11 +177,11 @@ router.post('/optimize-driver/:driverId', async (req, res) => {
 
     // Gather multi-stop order stops
     const stops = await query(
-      `SELECT s.id, s.order_id, s.lat, s.lng, s.sequence_number, s.contact_name, s.address
+      `SELECT s.id, s.order_id, s.lat, s.lng, s.sequence_number, s.stop_type, s.contact_name, s.address
        FROM order_stops s
        JOIN orders o ON s.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
          AND s.status IN ('pending','arrived')
          AND s.lat IS NOT NULL AND s.lng IS NOT NULL`,
       [driverId, req.tenantId]
@@ -176,7 +194,7 @@ router.post('/optimize-driver/:driverId', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND (o.is_multi_stop = 0 OR o.is_multi_stop IS NULL)
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
          AND o.recipient_lat IS NOT NULL AND o.recipient_lng IS NOT NULL`,
       [driverId, req.tenantId]
     );
@@ -191,19 +209,10 @@ router.post('/optimize-driver/:driverId', async (req, res) => {
     }
 
     const driverPos = { lat: parseFloat(loc.lat), lng: parseFloat(loc.lng) };
-    const result = await optimizeStops(driverPos, allStops);
+    const result = await optimizeStopsPickupFirst(driverPos, allStops);
 
-    // Persist optimized sequence for multi-stop entries
-    let seq = 1;
-    for (const stop of result.optimized_order) {
-      if (stop.type === 'multi') {
-        await execute(
-          'UPDATE order_stops SET sequence_number = ? WHERE id = ?',
-          [seq, stop.id]
-        );
-      }
-      seq++;
-    }
+    // Persist optimized sequence for multi-stop entries (numbered per order)
+    await saveStopSequence(result.optimized_order, req.tenantId);
 
     return res.json({
       success: true,
@@ -223,6 +232,9 @@ router.post('/optimize-driver/:driverId', async (req, res) => {
         total_distance_km: result.total_distance_km,
         total_duration_min: result.total_duration_min,
         polyline: result.polyline || [],
+        // false where the road map can't route these stops: the order and the line are by straight line distance
+        road: result.road !== false,
+        straight_line_km: result.straight_line_km ?? null,
       },
     });
   } catch (err) {

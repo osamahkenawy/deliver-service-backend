@@ -3,15 +3,22 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import os from 'os';
 import { query, execute } from '../lib/database.js';
+import { ensureDriverApplications } from '../lib/driver-applications.js';
 import { config } from '../config.js';
 import { sendNotificationEmail, sendEmail } from '../lib/email.js';
+import { PRODUCT_NEWS, unsubscribeUrl } from '../lib/email-unsubscribe.js';
+import { kitText } from '../lib/email-kit.js';
+import { validatePassword } from '../lib/validation.js';
+import { LOCAL_PLAN_PRICES, sqlInAed } from '../lib/billing-config.js';
+import { TICKET_CATEGORIES, ensureSupportTicketSchema } from '../lib/support-tickets.js';
+import { enforceScope } from '../lib/super-admin-scope.js';
 
 const router = express.Router();
 
 // ──────────────────────────────────────────────────────────────
 //  SHARED MIDDLEWARE
 // ──────────────────────────────────────────────────────────────
-const verifySuperAdmin = async (req, res, next) => {
+export const verifySuperAdmin = async (req, res, next) => {
   try {
     const token = req.headers.authorization?.split(' ')[1];
     if (!token) return res.status(401).json({ error: 'Access denied. No token provided.' });
@@ -26,6 +33,8 @@ const verifySuperAdmin = async (req, res, next) => {
     if (!admins?.length) return res.status(401).json({ error: 'Super admin not found or inactive.' });
 
     req.superAdmin = admins[0];
+    // A limited super admin (lib/super-admin-scope.js): checked here too, with this router's token
+    if (!(await enforceScope(req, res, decoded))) return;
     next();
   } catch (error) {
     res.status(401).json({ error: 'Invalid token.' });
@@ -86,7 +95,7 @@ async function ensureTables() {
       user_name VARCHAR(255),
       subject VARCHAR(500) NOT NULL,
       description TEXT,
-      category ENUM('bug','feature_request','billing','account','technical','other') DEFAULT 'other',
+      category ENUM(${TICKET_CATEGORIES.map(c => `'${c}'`).join(',')}) DEFAULT 'other',
       priority ENUM('low','medium','high','critical') DEFAULT 'medium',
       status ENUM('open','in_progress','waiting','resolved','closed') DEFAULT 'open',
       assigned_to INT,
@@ -270,7 +279,8 @@ ensureTables().catch(err => console.error('Enhanced tables init error:', err));
 // Extend category ENUM to include mobile app values (safe — ignores if already present)
 (async () => {
   try {
-    await execute(`ALTER TABLE support_tickets MODIFY COLUMN category ENUM('bug','feature_request','billing','account','technical','other','order_issue','app_bug','payment','navigation') DEFAULT 'other'`);
+    // (the whole list in lib/support-tickets.js: a shorter list here would fail on, or blank, newer categories)
+    await execute(`ALTER TABLE support_tickets MODIFY COLUMN category ENUM(${TICKET_CATEGORIES.map(c => `'${c}'`).join(',')}) DEFAULT 'other'`);
   } catch (_) { /* ignore if already extended or column doesn't exist yet */ }
   try {
     await execute(`ALTER TABLE ticket_replies MODIFY COLUMN sender_type ENUM('admin','tenant','driver','support') DEFAULT 'admin'`);
@@ -278,25 +288,8 @@ ensureTables().catch(err => console.error('Enhanced tables init error:', err));
   // Bilingual email templates: optional Arabic subject/body
   try { await execute(`ALTER TABLE sa_email_templates ADD COLUMN subject_ar VARCHAR(500) NULL`); } catch (_) { /* ignore */ }
   try { await execute(`ALTER TABLE sa_email_templates ADD COLUMN body_ar TEXT NULL`); } catch (_) { /* ignore */ }
-  // Driver applications table
-  try {
-    await execute(`
-      CREATE TABLE IF NOT EXISTS driver_applications (
-        id              INT AUTO_INCREMENT PRIMARY KEY,
-        full_name       VARCHAR(200)  NOT NULL,
-        email           VARCHAR(200)  NOT NULL,
-        phone           VARCHAR(50)   NULL,
-        vehicle_type    VARCHAR(100)  NULL,
-        notes           TEXT          NULL,
-        status          ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
-        assigned_tenant_id INT        NULL,
-        created_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at      TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        INDEX idx_status (status),
-        INDEX idx_email  (email)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    `);
-  } catch (_) { /* ignore */ }
+  // Driver applications table: one schema, shared with POST /driver-app/apply (lib/driver-applications.js)
+  await ensureDriverApplications();
 })();
 
 // ──────────────────────────────────────────────────────────────
@@ -315,13 +308,21 @@ function isFullHtmlDocument(html = '') {
   return head.includes('<!doctype') || head.includes('<html');
 }
 
-async function renderAndSendTemplate({ template, to, language = 'en', varMap = {}, subjectPrefix = '' }) {
+// Super admin templates that are product news (announcements, free form campaigns): they get the
+// one click unsubscribe and skip addresses that unsubscribed. Welcome, billing and system
+// templates never do.
+const NEWS_TEMPLATE_CATEGORIES = new Set(['notification', 'custom']);
+
+async function renderAndSendTemplate({ template, to, language = 'en', varMap = {}, subjectPrefix = '', news = false }) {
+  const category = news && NEWS_TEMPLATE_CATEGORIES.has(template.category) ? PRODUCT_NEWS : undefined;
+  const unsubUrl = category ? unsubscribeUrl(to, { lang: language }) : '';
+  varMap = { ...varMap, unsubscribe_url: unsubUrl };
   const useAr = language === 'ar' && template.body_ar;
   let subject = (useAr ? template.subject_ar : template.subject) || template.subject;
   let body = (useAr ? template.body_ar : template.body) || template.body;
 
   const vars = normalizeVars(template.variables);
-  for (const v of vars) {
+  for (const v of [...vars, 'unsubscribe_url']) {
     const re = new RegExp(`\\{\\{${v}\\}\\}`, 'g');
     const replacement = (varMap[v] !== undefined && varMap[v] !== null) ? String(varMap[v]) : '';
     body = body.replace(re, replacement);
@@ -333,16 +334,21 @@ async function renderAndSendTemplate({ template, to, language = 'en', varMap = {
   // A full HTML document is a self-contained design (marketing emails) — send
   // it raw so the system wrapper doesn't nest it inside a second <html> doc.
   if (isFullHtmlDocument(body)) {
-    return sendEmail({ to, subject: finalSubject, html: body, fromName: 'Traseallo' });
+    // Product news needs its unsubscribe link: {{unsubscribe_url}} in the design, else a line at the end
+    if (category && unsubUrl && !body.includes(unsubUrl)) {
+      const line = `<p style="margin:16px 0;font-family:Helvetica,Arial,sans-serif;font-size:12px;color:#64748b;text-align:center"><a href="${unsubUrl}" style="color:#64748b">${kitText(language, 'unsubscribe')}</a></p>`;
+      body = /<\/body>/i.test(body) ? body.replace(/<\/body>/i, `${line}</body>`) : body + line;
+    }
+    return sendEmail({ to, subject: finalSubject, html: body, fromName: 'Traseallo', sender: 'support', category });
   }
   // Otherwise wrap simple bodies in the branded notification shell.
-  return sendNotificationEmail({ to, subject: finalSubject, title: subject, body });
+  return sendNotificationEmail({ to, subject: finalSubject, title: subject, body, sender: 'support', category, lang: language });
 }
 
 // ──────────────────────────────────────────────────────────────
 //  HELPER: Log audit action
 // ──────────────────────────────────────────────────────────────
-async function logAudit(req, action, entityType, entityId, details = {}) {
+export async function logAudit(req, action, entityType, entityId, details = {}) {
   try {
     await execute(
       `INSERT INTO sa_audit_logs (admin_id, admin_name, action, entity_type, entity_id, details, ip_address, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -533,7 +539,8 @@ router.get('/subscriptions', verifySuperAdmin, async (req, res) => {
     if (plan) { where += ' AND s.plan = ?'; params.push(plan); }
 
     const subs = await query(`
-      SELECT s.*, t.name as tenant_name, t.status as tenant_status, t.email as tenant_email
+      SELECT s.*, ${sqlInAed('s.price_monthly', 's.currency')} AS price_monthly_aed,
+        t.name as tenant_name, t.status as tenant_status, t.email as tenant_email
       FROM subscriptions s
       LEFT JOIN tenants t ON s.tenant_id = t.id
       WHERE ${where}
@@ -560,7 +567,12 @@ router.put('/subscriptions/:id', verifySuperAdmin, async (req, res) => {
       const planRow = await query('SELECT max_users, price_aed FROM plans WHERE slug = ?', [plan]);
       if (planRow && planRow[0]) {
         resolvedMaxUsers = planRow[0].max_users;
-        if (!price_monthly) resolvedPrice = planRow[0].price_aed;
+        if (!price_monthly) {
+          // The plan's price in the subscription's own currency (lib/billing-config.js)
+          const [cur] = await query('SELECT currency FROM subscriptions WHERE id = ?', [req.params.id]);
+          const local = LOCAL_PLAN_PRICES[String(cur?.currency || 'AED').toUpperCase()]?.[plan];
+          resolvedPrice = local ?? planRow[0].price_aed;
+        }
       }
     }
     
@@ -704,11 +716,14 @@ router.post('/announcements', verifySuperAdmin, async (req, res) => {
 
       for (const t of tenants) {
         try {
+          // Product news: unsubscribe link and headers, skipped for addresses that unsubscribed
           await sendNotificationEmail({
+            sender: 'support',
             to: t.email,
             subject: `[Traseallo] ${title}`,
             title: title,
-            body: `<p>${message}</p><p>— Traseallo Team</p>`,
+            body: `<p>${message}</p><p>The Traseallo team</p>`,
+            category: PRODUCT_NEWS,
           });
         } catch (_) {}
       }
@@ -837,27 +852,10 @@ router.post('/bulk/assign-plan', verifySuperAdmin, async (req, res) => {
   }
 });
 
-// Bulk delete tenants
-router.post('/bulk/delete', verifySuperAdmin, async (req, res) => {
-  try {
-    const { tenant_ids, confirm } = req.body;
-    if (!tenant_ids?.length) return res.status(400).json({ error: 'tenant_ids required' });
-    if (confirm !== 'DELETE_CONFIRMED') return res.status(400).json({ error: 'Please confirm deletion with confirm: "DELETE_CONFIRMED"' });
-
-    for (const id of tenant_ids) {
-      await execute('DELETE FROM subscriptions WHERE tenant_id = ?', [id]);
-      await execute('DELETE FROM users WHERE tenant_id = ?', [id]);
-      try { await execute('DELETE FROM orders WHERE tenant_id = ?', [id]); } catch (_) {}
-      try { await execute('DELETE FROM clients WHERE tenant_id = ?', [id]); } catch (_) {}
-      try { await execute('DELETE FROM zones WHERE tenant_id = ?', [id]); } catch (_) {}
-      await execute('DELETE FROM tenants WHERE id = ?', [id]);
-    }
-
-    await logAudit(req, 'bulk_tenant_delete', 'tenant', null, { tenant_ids, count: tenant_ids.length });
-    res.json({ success: true, message: `${tenant_ids.length} tenants deleted permanently` });
-  } catch (error) {
-    res.status(500).json({ error: 'Bulk delete failed' });
-  }
+// Bulk tenant delete is disabled: tenants are deleted one at a time from the tenant page, where the
+// super admin must type the tenant's name (DELETE /tenants/:id in super-admin.js). Touches no data.
+router.post('/bulk/delete', verifySuperAdmin, (req, res) => {
+  res.status(410).json({ error: 'Bulk tenant delete is disabled — delete tenants one at a time from the tenant page.' });
 });
 
 
@@ -1160,7 +1158,7 @@ router.post('/email-templates/:id/send', verifySuperAdmin, async (req, res) => {
         };
 
         const result = await renderAndSendTemplate({
-          template, to: recipient.email, language: language || 'en', varMap,
+          template, to: recipient.email, language: language || 'en', varMap, news: true,
         });
 
         if (result && result.success) results.sent++;
@@ -1188,23 +1186,25 @@ router.post('/email-templates/:id/send', verifySuperAdmin, async (req, res) => {
 // ══════════════════════════════════════════════════════════════
 router.get('/revenue', verifySuperAdmin, async (req, res) => {
   try {
+    // Every total here is in AED. Subscriptions and invoices can be in SAR, USD, GBP or EUR
+    // (local-currency billing, 2026-10-27): sqlInAed converts at the fixed report rates.
     // MRR (Monthly Recurring Revenue) — sum of active monthly subscriptions
     const mrr = await query(`
-      SELECT COALESCE(SUM(CASE WHEN billing_cycle='monthly' THEN price_monthly ELSE price_yearly/12 END), 0) as mrr
+      SELECT COALESCE(SUM(${sqlInAed("CASE WHEN billing_cycle='monthly' THEN price_monthly ELSE price_yearly/12 END", 'currency')}), 0) as mrr
       FROM subscriptions WHERE status = 'active'
     `);
 
     // Total revenue from paid invoices
-    const totalRevenue = await query(`SELECT COALESCE(SUM(amount), 0) as total FROM platform_invoices WHERE status = 'paid'`);
+    const totalRevenue = await query(`SELECT COALESCE(SUM(${sqlInAed('amount', 'currency')}), 0) as total FROM platform_invoices WHERE status = 'paid'`);
 
     // Outstanding invoices
-    const outstanding = await query(`SELECT COALESCE(SUM(amount), 0) as total, COUNT(*) as count FROM platform_invoices WHERE status IN ('sent','overdue')`);
+    const outstanding = await query(`SELECT COALESCE(SUM(${sqlInAed('amount', 'currency')}), 0) as total, COUNT(*) as count FROM platform_invoices WHERE status IN ('sent','overdue')`);
 
     // Revenue by month (last 12 months)
     const revenueByMonth = await query(`
       SELECT 
         DATE_FORMAT(paid_at, '%Y-%m') as month,
-        SUM(amount) as revenue,
+        SUM(${sqlInAed('amount', 'currency')}) as revenue,
         COUNT(*) as invoices_paid
       FROM platform_invoices
       WHERE status = 'paid' AND paid_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
@@ -1215,7 +1215,7 @@ router.get('/revenue', verifySuperAdmin, async (req, res) => {
     // Revenue per plan
     const revenueByPlan = await query(`
       SELECT s.plan, COUNT(*) as tenant_count,
-        SUM(CASE WHEN s.billing_cycle='monthly' THEN s.price_monthly ELSE s.price_yearly/12 END) as monthly_revenue
+        SUM(${sqlInAed("CASE WHEN s.billing_cycle='monthly' THEN s.price_monthly ELSE s.price_yearly/12 END", 's.currency')}) as monthly_revenue
       FROM subscriptions s
       WHERE s.status = 'active'
       GROUP BY s.plan
@@ -1224,8 +1224,8 @@ router.get('/revenue', verifySuperAdmin, async (req, res) => {
     // Top paying tenants
     const topPayers = await query(`
       SELECT t.id, t.name, t.status,
-        COALESCE(SUM(pi.amount), 0) as total_paid,
-        MAX(s.plan) as plan, MAX(s.price_monthly) as price_monthly
+        COALESCE(SUM(${sqlInAed('pi.amount', 'pi.currency')}), 0) as total_paid,
+        MAX(s.plan) as plan, MAX(${sqlInAed('s.price_monthly', 's.currency')}) as price_monthly
       FROM tenants t
       LEFT JOIN platform_invoices pi ON pi.tenant_id = t.id AND pi.status = 'paid'
       LEFT JOIN subscriptions s ON s.tenant_id = t.id
@@ -1438,6 +1438,8 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
     if (!name || !admin_email || !admin_password) {
       return res.status(400).json({ error: 'Company name, admin email and admin password are required' });
     }
+    const pw = validatePassword(admin_password);
+    if (!pw.ok) return res.status(400).json({ error: pw.message });
 
     // 1. Create tenant
     const tenantResult = await execute(
@@ -1457,7 +1459,7 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
     );
 
     // 3. Create admin user
-    const hash = await bcrypt.hash(admin_password, 10);
+    const hash = await bcrypt.hash(admin_password, 12);
     await execute(
       `INSERT INTO users (tenant_id, username, password, email, full_name, role, is_active, is_owner) VALUES (?, ?, ?, ?, ?, 'admin', 1, 1)`,
       [tenantId, admin_username, hash, admin_email, admin_full_name || admin_username]
@@ -1476,9 +1478,10 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
         const loginUrl = `https://delivery.traseallo.com/login`;
         const recipient = admin_email || email;
         await sendNotificationEmail({
+          sender: 'support',
           to: recipient,
           subject: 'Welcome to Traseallo — Your Delivery Platform is Ready!',
-          title: `🎉 Welcome to Traseallo, ${name}!`,
+          title: `Welcome to Traseallo, ${name}!`,
           body: `
             <p>Your delivery management platform has been set up and is ready to use.</p>
             <div style="background:#f8fafc;padding:20px;border-radius:8px;margin:20px 0;">
@@ -1527,65 +1530,15 @@ router.post('/onboard-tenant', verifySuperAdmin, async (req, res) => {
 // ══════════════════════════════════════════════════════════════
 //  11. SUPPORT TICKETS
 // ══════════════════════════════════════════════════════════════
-router.get('/tickets', verifySuperAdmin, async (req, res) => {
-  try {
-    const { status, priority, category, page = 1, limit = 50, search } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
-    let where = '1=1';
-    const params = [];
-
-    if (status) { where += ' AND t.status = ?'; params.push(status); }
-    if (priority) { where += ' AND t.priority = ?'; params.push(priority); }
-    if (category) { where += ' AND t.category = ?'; params.push(category); }
-    if (search) { where += ' AND (t.subject LIKE ? OR t.tenant_name LIKE ?)'; params.push(`%${search}%`, `%${search}%`); }
-
-    const tickets = await query(`
-      SELECT t.*, 
-        (SELECT COUNT(*) FROM ticket_replies WHERE ticket_id = t.id) as reply_count
-      FROM support_tickets t
-      WHERE ${where}
-      ORDER BY FIELD(t.priority, 'critical','high','medium','low'), t.created_at DESC
-      LIMIT ? OFFSET ?
-    `, [...params, parseInt(limit), offset]);
-
-    const total = await query(`SELECT COUNT(*) as c FROM support_tickets t WHERE ${where}`, params);
-
-    // Stats
-    const stats = await query(`
-      SELECT 
-        SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as open_count,
-        SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) as in_progress_count,
-        SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) as waiting_count,
-        SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) as resolved_count,
-        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_count,
-        SUM(CASE WHEN priority = 'critical' AND status NOT IN ('resolved','closed') THEN 1 ELSE 0 END) as critical_open
-      FROM support_tickets
-    `);
-
-    res.json({ tickets: tickets || [], total: total[0]?.c || 0, stats: stats[0] || {} });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch tickets' });
-  }
-});
-
-// Get single ticket with replies
-router.get('/tickets/:id', verifySuperAdmin, async (req, res) => {
-  try {
-    const ticket = await query('SELECT * FROM support_tickets WHERE id = ?', [req.params.id]);
-    if (!ticket?.length) return res.status(404).json({ error: 'Ticket not found' });
-
-    const replies = await query('SELECT * FROM ticket_replies WHERE ticket_id = ? ORDER BY created_at ASC', [req.params.id]);
-    res.json({ ticket: ticket[0], replies: replies || [] });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch ticket' });
-  }
-});
+// The ticket list, ticket view, replies, internal notes and status changes are in
+// routes/support-tickets.js (/api/super-admin/support/...), with the company side of the tickets.
 
 // Create ticket (from super admin panel — on behalf of tenant or internally)
 router.post('/tickets', verifySuperAdmin, async (req, res) => {
   try {
     const { tenant_id, subject, description, category, priority } = req.body;
     if (!subject) return res.status(400).json({ error: 'Subject is required' });
+    await ensureSupportTicketSchema();
 
     let tenantName = null;
     if (tenant_id) {
@@ -1594,62 +1547,16 @@ router.post('/tickets', verifySuperAdmin, async (req, res) => {
     }
 
     const result = await execute(
-      `INSERT INTO support_tickets (tenant_id, tenant_name, user_name, subject, description, category, priority, assigned_to, assigned_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [tenant_id, tenantName, req.superAdmin.full_name, subject, description, category || 'other', priority || 'medium', req.superAdmin.id, req.superAdmin.full_name]
+      `INSERT INTO support_tickets (tenant_id, tenant_name, user_name, subject, description, category, priority, assigned_to, assigned_name, source, last_message_at, last_message_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'support', NOW(3), 'support')`,
+      [tenant_id || null, tenantName, req.superAdmin.full_name, subject, description, TICKET_CATEGORIES.includes(category) ? category : 'other',
+        ['low', 'medium', 'high', 'critical'].includes(priority) ? priority : 'medium', req.superAdmin.id, req.superAdmin.full_name]
     );
 
     await logAudit(req, 'ticket_created', 'support_ticket', result.insertId, { subject, tenant_id });
     res.status(201).json({ id: result.insertId, success: true });
   } catch (error) {
     res.status(500).json({ error: 'Failed to create ticket' });
-  }
-});
-
-// Update ticket
-router.put('/tickets/:id', verifySuperAdmin, async (req, res) => {
-  try {
-    const { status, priority, assigned_to, resolution, category } = req.body;
-    
-    let assignedName = null;
-    if (assigned_to) {
-      const admin = await query('SELECT full_name FROM super_admins WHERE id = ?', [assigned_to]);
-      assignedName = admin[0]?.full_name;
-    }
-
-    await execute(`
-      UPDATE support_tickets SET
-        status = COALESCE(?, status), priority = COALESCE(?, priority),
-        assigned_to = COALESCE(?, assigned_to), assigned_name = COALESCE(?, assigned_name),
-        category = COALESCE(?, category), resolution = COALESCE(?, resolution),
-        resolved_at = CASE WHEN ? IN ('resolved','closed') THEN NOW() ELSE resolved_at END
-      WHERE id = ?
-    `, [status, priority, assigned_to, assignedName, category, resolution, status, req.params.id]);
-
-    await logAudit(req, 'ticket_updated', 'support_ticket', parseInt(req.params.id), { status, priority });
-    res.json({ success: true });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to update ticket' });
-  }
-});
-
-// Add reply to ticket
-router.post('/tickets/:id/reply', verifySuperAdmin, async (req, res) => {
-  try {
-    const { message } = req.body;
-    if (!message) return res.status(400).json({ error: 'Message is required' });
-
-    await execute(
-      `INSERT INTO ticket_replies (ticket_id, sender_type, sender_id, sender_name, message) VALUES (?, 'admin', ?, ?, ?)`,
-      [req.params.id, req.superAdmin.id, req.superAdmin.full_name, message]
-    );
-
-    // Update ticket status to in_progress if it was open
-    await execute(`UPDATE support_tickets SET status = 'in_progress' WHERE id = ? AND status = 'open'`, [req.params.id]);
-
-    await logAudit(req, 'ticket_reply_added', 'support_ticket', parseInt(req.params.id));
-    res.status(201).json({ success: true });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to add reply' });
   }
 });
 

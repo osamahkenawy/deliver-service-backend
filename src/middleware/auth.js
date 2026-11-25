@@ -1,6 +1,8 @@
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
 import { query } from '../lib/database.js';
+import { driverBlockedSql, driverDeactivatedBody, isBlocked } from '../lib/driver-access.js';
+import { checkSession, sessionEndedBody } from '../lib/auth-sessions.js';
 
 /**
  * Generate JWT token with tenant context
@@ -24,7 +26,12 @@ export function generateToken(user) {
  */
 export function verifyToken(token) {
   try {
-    return jwt.verify(token, config.jwt.secret);
+    const decoded = jwt.verify(token, config.jwt.secret);
+    // A super admin token (type super_admin, or its sign in challenge) is never a company login: its id is a
+    // super_admins id, and the company routes would load the users row with that number (Nov 23 2026, limited
+    // super admins). Company, merchant and driver tokens carry no type.
+    if (decoded && decoded.type) return null;
+    return decoded;
   } catch {
     return null;
   }
@@ -46,13 +53,28 @@ export async function authMiddleware(req, res, next) {
     if (!decoded) {
       return res.status(401).json({ success: false, message: 'Invalid token' });
     }
+    // A sign in session (lib/auth-sessions.js, Nov 18 2026): ended by logout, a new password, or time without use
+    if (decoded.sid) {
+      const s = await checkSession(decoded, req);
+      if (!s.ok) return res.status(401).json(sessionEndedBody(s.reason));
+      req.sessionId = String(decoded.sid);
+    }
     
     // Load fresh user data from database
     const [user] = await query(
-      'SELECT id, tenant_id, username, email, full_name, role, role_id, is_active, is_owner FROM users WHERE id = ?',
+      `SELECT u.id, u.tenant_id, u.username, u.email, u.full_name, u.role, u.role_id, u.is_active, u.is_owner,
+              ${driverBlockedSql('u')} AS driver_blocked
+         FROM users u WHERE u.id = ?`,
       [decoded.id]
     );
-    
+
+    // A driver the company deactivated: 401 so the driver app (1.6.4) signs out, with a code and
+    // message saying why (lib/driver-access.js). Covers the app, the web driver pages and old tokens.
+    if (user && isBlocked(user.driver_blocked)) {
+      return res.status(401).json(driverDeactivatedBody());
+    }
+    if (user) delete user.driver_blocked;
+
     if (!user || !user.is_active) {
       return res.status(401).json({ success: false, message: 'User not found or inactive' });
     }

@@ -1,10 +1,10 @@
 /**
  * M15 — Driver document expiry reminders.
- * Runs daily at 08:00 server time. For each tenant, finds documents
- * expiring in <= 30 days (or already expired) and emails admins.
+ * Runs daily at 08:00 (CRON_TZ, default UTC). For each tenant, finds documents
+ * expiring within 60 days (or already expired) and emails admins.
  *
- * Idempotent: a 'reminded_at' note is appended so we don't spam more than
- * once per stage (60d/30d/14d/7d/expired).
+ * Idempotent: a '[reminder:<stage>]' note is appended so we don't spam more than
+ * once per stage (60d/30d/14d/7d/expires today/expired).
  */
 import cron from 'node-cron';
 import { query } from './database.js';
@@ -12,12 +12,22 @@ import { sendNotificationEmail } from './email.js';
 
 let job = null;
 
-const STAGES = [60, 30, 14, 7, 0]; // days before expiry (0 = already expired)
+const STAGES = [0, 7, 14, 30, 60]; // days before expiry (0 = expires today), nearest first
 
-function stageFor(daysLeft) {
+// The nearest stage not yet passed: 10 days left → the 14-day reminder. (Walking the largest stage
+// first matched 60 every time, so the 30/14/7-day and "today" reminders never went out.)
+export function stageFor(daysLeft) {
   if (daysLeft < 0)  return -1;          // expired
   for (const s of STAGES) if (daysLeft <= s) return s;
   return null;
+}
+
+// Whole calendar days from today to the expiry date (0 = expires today, -1 = expired yesterday).
+// Comparing midnight with the 08:00 run time made every count one day short.
+export function daysUntil(expiryDate, now = new Date()) {
+  const ymd = expiryDate instanceof Date ? expiryDate.toISOString().slice(0, 10) : String(expiryDate).slice(0, 10);
+  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return Math.round((Date.parse(`${ymd}T00:00:00Z`) - today) / 86400000);
 }
 
 async function runOnce() {
@@ -38,7 +48,7 @@ async function runOnce() {
     // Group by tenant
     const byTenant = new Map();
     for (const d of docs) {
-      const days = Math.floor((new Date(d.expiry_date) - new Date()) / 86400000);
+      const days = daysUntil(d.expiry_date);
       const stage = stageFor(days);
       if (stage === null) continue;
       const tag = `[reminder:${stage}]`;
@@ -65,7 +75,7 @@ async function runOnce() {
           <td style="padding:8px 12px;border:1px solid #e5e7eb;">${d.doc_type}</td>
           <td style="padding:8px 12px;border:1px solid #e5e7eb;">${d.expiry_date}</td>
           <td style="padding:8px 12px;border:1px solid #e5e7eb;color:${d._daysLeft < 0 ? '#dc2626' : '#d97706'};font-weight:600;">
-            ${d._daysLeft < 0 ? `Expired ${-d._daysLeft}d ago` : `${d._daysLeft}d left`}
+            ${d._daysLeft < 0 ? `Expired ${-d._daysLeft}d ago` : d._daysLeft === 0 ? 'Expires today' : `${d._daysLeft}d left`}
           </td>
         </tr>`).join('');
 

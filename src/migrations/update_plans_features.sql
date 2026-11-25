@@ -22,9 +22,8 @@ UPDATE plans SET
     "Create and optimize routes",
     "Unlimited merchants and drivers",
     "Real-time tracking and notifications",
-    "1 custom delivery property",
     "5 proof of delivery photos per stop",
-    "30 day data history",
+    "30 day report history",
     "Barcode scanning",
     "Custom delivery zones",
     "Route optimization",
@@ -69,16 +68,10 @@ UPDATE plans SET
   sort_order = 2,
   features = '[
     "Everything in Starter",
-    "Branded recipient tracking page",
-    "Custom notification sender ID",
-    "3 custom delivery properties",
+    "Orders with up to 50 stops",
+    "Required photo or signature proof",
     "Extra proof of delivery photos per stop (10)",
-    "1 year data history",
-    "Customizable route manifests",
-    "Notifications restricted periods",
-    "Actual time at stop",
-    "Proof of Custody",
-    "Custom SMS sender name"
+    "1 year report history"
   ]',
   landing_features = '["driverAppFree","growthF1","growthF2","growthF3","growthF4","growthF5"]'
 WHERE slug = 'professional';
@@ -101,9 +94,8 @@ UPDATE plans SET
   features = '[
     "Everything in Growth",
     "Personalized onboarding",
-    "Geofencing-restricted deliveries",
-    "10 custom delivery properties",
-    "5 year data history",
+    "Orders with up to 200 stops",
+    "5 year report history",
     "Dedicated account manager"
   ]',
   landing_features = '["driverAppFree","enterpriseF1","enterpriseF2","enterpriseF3","enterpriseF4"]'

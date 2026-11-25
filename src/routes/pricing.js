@@ -3,12 +3,14 @@ import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { logAudit } from '../lib/audit.js';
 import { getRoadDistance } from '../lib/routing.js';
+import { quoteDeliveryFee, PRICING_CLIENT_TYPES } from '../lib/pricing.js';
+import { listCharges, createCharge, updateCharge, archiveCharge, ExtraChargeError } from '../lib/extra-charges.js';
 
 const router = express.Router();
 router.use(authMiddleware);
 
 // Valid client types (expanded to match all B2B/B2C use cases)
-const VALID_CLIENT_TYPES = ['all', 'individual', 'business', 'vip', 'ecommerce', 'restaurant', 'corporate'];
+const VALID_CLIENT_TYPES = ['all', ...PRICING_CLIENT_TYPES];
 
 // ═══════════════════════════════════════════════════════════════
 // #63 — SURGE PRICING CRUD  (MUST be before /:id to avoid param capture)
@@ -101,135 +103,23 @@ router.delete('/surge/:id', async (req, res) => {
 // PRICE CALCULATOR  (before /:id to avoid param capture)
 // ═══════════════════════════════════════════════════════════════
 
-// POST /api/pricing/calculate — estimate delivery price
+// POST /api/pricing/calculate — estimate delivery price (logic lives in lib/pricing.js,
+// shared with POST /api/orders/quote-fee so the calculator and the order wizard agree)
 router.post('/calculate', async (req, res) => {
   try {
-    const { zone_id, order_type, weight_kg, cod_amount, client_type, distance_km,
-            order_subtotal, pickup_lat, pickup_lng, delivery_lat, delivery_lng } = req.body;
-    const rules = await query(
-      `SELECT * FROM pricing_rules WHERE tenant_id = ? AND is_active = TRUE
-       AND (zone_id = ? OR zone_id IS NULL)
-       AND (client_type = ? OR client_type = 'all')
-       ORDER BY zone_id DESC, client_type DESC LIMIT 1`,
-      [req.tenantId, zone_id || null, client_type || 'all']
-    );
-    if (!rules.length) {
+    const quote = await quoteDeliveryFee(req.tenantId, req.body || {});
+    if (!quote) {
       return res.json({ success: true, data: { estimated_fee: 15, breakdown: { base: 15 }, rule_name: 'Default', free_delivery: false } });
     }
-    const rule = rules[0];
-    let fee = parseFloat(rule.base_price) || 0;
-    const breakdown = { base: fee };
-
-    // Distance-based pricing: use provided distance_km, or compute via OSRM
-    let dist = parseFloat(distance_km) || 0;
-    let etaMin = null;
-    if (dist === 0 && pickup_lat && pickup_lng && delivery_lat && delivery_lng) {
-      try {
-        const rd = await getRoadDistance(
-          parseFloat(pickup_lat), parseFloat(pickup_lng),
-          parseFloat(delivery_lat), parseFloat(delivery_lng)
-        );
-        dist = rd.distance_km;
-        etaMin = rd.duration_min;
-      } catch { /* fallback: dist stays 0 */ }
-    }
-    const pkm = parseFloat(rule.price_per_km) || 0;
-    if (dist > 0 && pkm > 0) {
-      const distFee = Math.round(dist * pkm * 100) / 100;
-      fee += distFee;
-      breakdown.distance = distFee;
-      breakdown.distance_km = dist;
-    }
-
-    // Weight-based pricing
-    const wkg = parseFloat(weight_kg) || 0;
-    const ppkg = parseFloat(rule.price_per_kg) || 0;
-    if (wkg > 0 && ppkg > 0) {
-      const wFee = Math.round(wkg * ppkg * 100) / 100;
-      fee += wFee;
-      breakdown.weight = wFee;
-      breakdown.weight_kg = wkg;
-    }
-
-    // Express surcharge
-    if (order_type === 'express' || order_type === 'same_day') {
-      const surcharge = parseFloat(rule.express_surcharge) || 0;
-      if (surcharge > 0) {
-        fee += surcharge;
-        breakdown.express_surcharge = surcharge;
-      }
-    }
-
-    // COD fee
-    const cod = parseFloat(cod_amount) || 0;
-    const codPct = parseFloat(rule.cod_fee_pct) || 0;
-    if (cod > 0 && codPct > 0) {
-      const codFee = Math.round(cod * codPct / 100 * 100) / 100;
-      fee += codFee;
-      breakdown.cod_fee = codFee;
-    }
-
-    // Surge pricing multiplier
-    let surgeMultiplier = 1;
-    try {
-      const now = new Date();
-      const dayOfWeek = now.getDay();
-      const hour = now.getHours();
-      const surgeRules = await query(
-        `SELECT multiplier FROM surge_rules
-         WHERE tenant_id = ? AND is_active = TRUE
-           AND (day_of_week IS NULL OR day_of_week = ?)
-           AND start_hour <= ? AND end_hour >= ?
-           AND (zone_id IS NULL OR zone_id = ?)
-         ORDER BY multiplier DESC LIMIT 1`,
-        [req.tenantId, dayOfWeek, hour, hour, zone_id || 0]
-      );
-      if (surgeRules.length) {
-        surgeMultiplier = parseFloat(surgeRules[0].multiplier) || 1;
-        if (surgeMultiplier > 1) {
-          breakdown.surge_multiplier = surgeMultiplier;
-          const preSurge = fee;
-          fee *= surgeMultiplier;
-          breakdown.surge_addition = Math.round((fee - preSurge) * 100) / 100;
-        }
-      }
-    } catch (e) { /* surge table may not exist yet */ }
-
-    // Apply min/max bounds
-    const minP = parseFloat(rule.min_price) || 0;
-    const maxP = parseFloat(rule.max_price) || 999999;
-    fee = Math.max(minP, Math.min(fee, maxP));
-    if (fee === minP && fee !== parseFloat(rule.base_price)) breakdown.min_applied = true;
-    if (fee === maxP) breakdown.max_applied = true;
-
-    // Free delivery rules (if order subtotal >= threshold)
-    let freeDelivery = false;
-    try {
-      const [setting] = await query(
-        "SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'free_delivery_min_order'",
-        [req.tenantId]
-      );
-      if (setting && order_subtotal) {
-        const threshold = parseFloat(setting.value) || 0;
-        if (threshold > 0 && parseFloat(order_subtotal) >= threshold) {
-          freeDelivery = true;
-          breakdown.free_delivery = true;
-          breakdown.free_delivery_threshold = threshold;
-          breakdown.original_fee = fee;
-          fee = 0;
-        }
-      }
-    } catch (e) { /* ignore */ }
-
     return res.json({
       success: true,
       data: {
-        estimated_fee: Math.round(fee * 100) / 100,
-        breakdown,
-        free_delivery: freeDelivery,
-        rule_name: rule.name,
-        rule_id: rule.id,
-        eta_min: etaMin,
+        estimated_fee: quote.fee,
+        breakdown: quote.breakdown,
+        free_delivery: quote.free_delivery,
+        rule_name: quote.rule.name,
+        rule_id: quote.rule.id,
+        eta_min: quote.eta_min,
       }
     });
   } catch (err) {
@@ -311,10 +201,10 @@ router.post('/duplicate/:id', async (req, res) => {
 
     const newName = `${original.name} (Copy)`;
     const result = await execute(
-      `INSERT INTO pricing_rules (tenant_id, name, zone_id, client_type, base_price, price_per_km,
+      `INSERT INTO pricing_rules (tenant_id, name, zone_id, client_type, client_id, base_price, price_per_km,
         price_per_kg, min_price, max_price, cod_fee_pct, express_surcharge, is_active, priority, description)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-      [req.tenantId, newName, original.zone_id, original.client_type, original.base_price,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      [req.tenantId, newName, original.zone_id, original.client_type, original.client_id || null, original.base_price,
        original.price_per_km, original.price_per_kg, original.min_price, original.max_price,
        original.cod_fee_pct, original.express_surcharge, original.priority || 0, original.description || null]
     );
@@ -375,11 +265,13 @@ router.get('/stats', async (req, res) => {
       surgeStats = ss;
     } catch (e) {}
 
-    // Orders using pricing in last 30 days
+    // Orders in the last 30 days, and their revenue as Reports counts it: delivered orders' fees
+    // less discounts (this summed every order's fee, cancelled and failed ones too)
     let recentOrders = { total_orders: 0, total_revenue: 0 };
     try {
       const [ro] = await query(
-        `SELECT COUNT(*) as total_orders, COALESCE(SUM(delivery_fee), 0) as total_revenue
+        `SELECT COUNT(*) as total_orders,
+                COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee - COALESCE(discount, 0) END), 0) as total_revenue
          FROM orders WHERE tenant_id = ? AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)`,
         [req.tenantId]
       );
@@ -402,6 +294,221 @@ router.get('/stats', async (req, res) => {
 });
 
 // ═══════════════════════════════════════════════════════════════
+// ONE MERCHANT'S FEES  (before /:id) — a fixed fee per zone, kept as that merchant's pricing rules
+// ═══════════════════════════════════════════════════════════════
+
+// A rule for one merchant: their id when it is this company's merchant, null for everyone;
+// throws 400 for a merchant of another company or a removed one
+async function ruleClientId(tenantId, clientId) {
+  if (clientId === undefined || clientId === null || clientId === '') return null;
+  const id = parseInt(clientId, 10);
+  const [c] = id ? await query('SELECT id FROM clients WHERE id = ? AND tenant_id = ?', [id, tenantId]) : [];
+  if (!c) throw { status: 400, message: 'Merchant not found' };
+  return c.id;
+}
+
+const MERCHANT_FEE_MAX = 99999;
+const money = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+
+// The rule a merchant's order would get without their own rules (zone before every zone, their
+// client type before all, then priority, then the newest), as lib/pricing.js picks
+async function standardRule(tenantId, zoneId, clientType) {
+  const [rule] = await query(
+    `SELECT id, name, base_price, price_per_km, price_per_kg, cod_fee_pct, express_surcharge, min_price, max_price
+     FROM pricing_rules WHERE tenant_id = ? AND is_active = TRUE AND client_id IS NULL
+       AND (zone_id = ? OR zone_id IS NULL) AND (client_type = ? OR client_type = 'all')
+     ORDER BY (zone_id IS NULL) ASC, (client_type = 'all') ASC, priority DESC, id DESC LIMIT 1`,
+    [tenantId, zoneId, clientType]
+  );
+  return rule || null;
+}
+
+/**
+ * Every zone with the standard fee and this merchant's own (the Delivery fees dialog, and the profile's Prices tab,
+ * release 1.8c-a): null when the merchant isn't this company's. Each fee comes with the rule's extras (COD %, express,
+ * per kg) so the Prices tab can show them.
+ */
+export async function merchantFeeTable(tenantId, clientId) {
+  const [client] = await query('SELECT id, full_name, company_name, type FROM clients WHERE id = ? AND tenant_id = ?', [clientId, tenantId]);
+  if (!client) return null;
+  const clientType = PRICING_CLIENT_TYPES.includes(client.type) ? client.type : 'all';
+  const zones = await query('SELECT id, name, base_delivery_fee, is_active FROM zones WHERE tenant_id = ? ORDER BY is_active DESC, name', [tenantId]);
+  const own = await query(
+    `SELECT id, zone_id, base_price, price_per_km, price_per_kg, cod_fee_pct, express_surcharge, is_active,
+            UNIX_TIMESTAMP(created_at) AS changed_ts
+     FROM pricing_rules WHERE tenant_id = ? AND client_id = ? ORDER BY priority DESC, id DESC`,
+    [tenantId, client.id]
+  );
+  // The one the engine would use for each zone (newest / highest priority first)
+  const ownFor = (zoneId) => own.find(r => (zoneId == null ? r.zone_id == null : r.zone_id === zoneId) && r.is_active);
+  const extras = (r) => r && (parseFloat(r.price_per_km) > 0 || parseFloat(r.price_per_kg) > 0 || parseFloat(r.cod_fee_pct) > 0 || parseFloat(r.express_surcharge) > 0);
+  const extrasOf = (r) => (r ? { cod_fee_pct: money(r.cod_fee_pct), express: money(r.express_surcharge), per_kg: money(r.price_per_kg), per_km: money(r.price_per_km) } : null);
+  const allZones = ownFor(null);
+  const rows = [];
+  for (const z of zones) {
+    const std = await standardRule(tenantId, z.id, clientType);
+    const mine = ownFor(z.id);
+    rows.push({
+      zone_id: z.id, zone_name: z.name, zone_active: !!z.is_active,
+      standard: std
+        ? { source: 'rule', rule_name: std.name, fee: money(std.base_price), per_km: money(std.price_per_km), has_extras: !!extras(std), extras: extrasOf(std) }
+        : { source: parseFloat(z.base_delivery_fee) > 0 ? 'zone' : 'none', fee: parseFloat(z.base_delivery_fee) > 0 ? money(z.base_delivery_fee) : null },
+      merchant: mine ? { rule_id: mine.id, fee: money(mine.base_price), has_extras: !!extras(mine), extras: extrasOf(mine) } : null,
+    });
+  }
+  // The standard rule for every zone (its extras show when the merchant has no rule of their own)
+  const stdAll = await standardRule(tenantId, 0, clientType);
+  const changed = own.reduce((m, r) => Math.max(m, Number(r.changed_ts) || 0), 0);
+  return {
+    client: { id: client.id, full_name: client.full_name, company_name: client.company_name },
+    all_zones: allZones ? { rule_id: allZones.id, fee: money(allZones.base_price), has_extras: !!extras(allZones), extras: extrasOf(allZones) } : null,
+    standard_all: stdAll ? { rule_name: stdAll.name, fee: money(stdAll.base_price), extras: extrasOf(stdAll) } : null,
+    own_changed_at: changed ? new Date(changed * 1000).toISOString() : null,
+    own_rule_ids: own.map(r => r.id),
+    zones: rows,
+  };
+}
+
+// GET /api/pricing/merchant/:clientId — every zone with the standard fee and this merchant's own
+router.get('/merchant/:clientId', async (req, res) => {
+  try {
+    const data = await merchantFeeTable(req.tenantId, req.params.clientId);
+    if (!data) return res.status(404).json({ success: false, message: 'Merchant not found' });
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('Merchant fees GET error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load the merchant fees' });
+  }
+});
+
+// PUT /api/pricing/merchant/:clientId — { zones: [{ zone_id, fee }], all_zones: fee } where a blank
+// fee removes that merchant price. A price is a fixed fee: a merchant rule made with per-km or other
+// extras in the rule form keeps them, only its base fee changes.
+/**
+ * One merchant's delivery fee per zone (Clients › Delivery fees, and the merchant import): zones =
+ * [{ zone_id, fee }], allZones = the fee in every zone (undefined = leave it); a blank fee removes that
+ * merchant rule. Returns { status, body } for the route to send.
+ */
+export async function saveMerchantFees({ tenantId, userId = null, clientId, zones = [], allZones }) {
+  const reply = (status, payload) => ({ status, body: payload });
+  const [client] = await query('SELECT id, full_name, company_name FROM clients WHERE id = ? AND tenant_id = ?', [clientId, tenantId]);
+  if (!client) return reply(404, { success: false, message: 'Merchant not found' });
+  const zoneRows = await query('SELECT id, name FROM zones WHERE tenant_id = ?', [tenantId]);
+  const zoneName = new Map(zoneRows.map(z => [z.id, z.name]));
+  const wanted = [];
+  for (const z of Array.isArray(zones) ? zones : []) {
+    const zid = parseInt(z?.zone_id, 10);
+    if (!zoneName.has(zid)) return reply(400, { success: false, message: 'Unknown zone' });
+    wanted.push({ zone_id: zid, fee: z.fee });
+  }
+  if (allZones !== undefined) wanted.push({ zone_id: null, fee: allZones });
+  for (const w of wanted) {
+    if (w.fee === '' || w.fee === null || w.fee === undefined) { w.fee = null; continue; }
+    const f = parseFloat(w.fee);
+    if (!Number.isFinite(f) || f < 0 || f > MERCHANT_FEE_MAX) {
+      return reply(400, { success: false, code: 'BAD_FEE', zone_id: w.zone_id, message: `Fees go from 0 to ${MERCHANT_FEE_MAX}` });
+    }
+    w.fee = money(f);
+  }
+
+  const label = client.company_name || client.full_name;
+  let changed = 0;
+  for (const w of wanted) {
+    const zoneSql = w.zone_id == null ? 'zone_id IS NULL' : 'zone_id = ?';
+    const zoneArgs = w.zone_id == null ? [] : [w.zone_id];
+    const existing = await query(
+      `SELECT * FROM pricing_rules WHERE tenant_id = ? AND client_id = ? AND ${zoneSql} ORDER BY priority DESC, id DESC`,
+      [tenantId, client.id, ...zoneArgs]
+    );
+    if (w.fee == null) {
+      if (!existing.length) continue;
+      await execute(`DELETE FROM pricing_rules WHERE tenant_id = ? AND client_id = ? AND ${zoneSql}`, [tenantId, client.id, ...zoneArgs]);
+      for (const r of existing) {
+        await logAudit({ tenantId: tenantId, userId: userId, action: 'pricing_rule.delete', entityType: 'pricing_rule', entityId: r.id, oldValue: r });
+      }
+      changed++;
+    } else if (existing.length) {
+      const r = existing[0];
+      if (money(r.base_price) === w.fee && r.is_active) continue;
+      // The fee itself: a min/max made in the rule form must not hold it up or down
+      await execute(
+        `UPDATE pricing_rules SET base_price = ?, min_price = LEAST(COALESCE(min_price, 0), ?), max_price = GREATEST(COALESCE(max_price, 0), ?), is_active = 1
+         WHERE id = ? AND tenant_id = ?`,
+        [w.fee, w.fee, w.fee, r.id, tenantId]
+      );
+      await logAudit({ tenantId: tenantId, userId: userId, action: 'pricing_rule.update', entityType: 'pricing_rule', entityId: r.id, oldValue: r, newValue: { base_price: w.fee } });
+      changed++;
+    } else {
+      const name = `${label} · ${w.zone_id == null ? 'All zones' : zoneName.get(w.zone_id)}`.slice(0, 100);
+      const result = await execute(
+        `INSERT INTO pricing_rules (tenant_id, name, zone_id, client_type, client_id, base_price, price_per_km,
+          price_per_kg, min_price, max_price, cod_fee_pct, express_surcharge, priority, description)
+         VALUES (?, ?, ?, 'all', ?, ?, 0, 0, 0, ?, 0, 0, 0, ?)`,
+        [tenantId, name, w.zone_id, client.id, w.fee, Math.max(w.fee, MERCHANT_FEE_MAX), 'Merchant fee']
+      );
+      await logAudit({ tenantId: tenantId, userId: userId, action: 'pricing_rule.create', entityType: 'pricing_rule', entityId: result.insertId, newValue: { client_id: client.id, zone_id: w.zone_id, base_price: w.fee } });
+      changed++;
+    }
+  }
+  return reply(200, { success: true, changed });
+}
+
+router.put('/merchant/:clientId', async (req, res) => {
+  try {
+    const r = await saveMerchantFees({ tenantId: req.tenantId, userId: req.user?.id, clientId: req.params.clientId,
+      zones: req.body?.zones, allZones: 'all_zones' in (req.body || {}) ? req.body.all_zones : undefined });
+    return res.status(r.status).json(r.body);
+  } catch (err) {
+    console.error('Merchant fees PUT error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to save the merchant fees' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// EXTRA CHARGES (release 1.6c, D79 to D81): the company's list, added to an order's fee when picked.
+// Admins only (as the rest of Pricing). Before /:id.
+// ═══════════════════════════════════════════════════════════════
+const extraFail = (res, err, what) => {
+  if (err instanceof ExtraChargeError) return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  console.error(`Extra charges ${what} error:`, err);
+  return res.status(500).json({ success: false, message: 'Failed to save the extra charge' });
+};
+
+// GET /api/pricing/extra-charges — the list (the starter list on a first visit)
+router.get('/extra-charges', async (req, res) => {
+  try {
+    return res.json({ success: true, data: await listCharges(req.tenantId) });
+  } catch (err) { return extraFail(res, err, 'GET'); }
+});
+
+// POST /api/pricing/extra-charges { name, description, amount, is_active }
+router.post('/extra-charges', async (req, res) => {
+  try {
+    const charge = await createCharge(req.tenantId, req.body || {});
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'extra_charge.create', entityType: 'extra_charge', entityId: charge.id, newValue: charge });
+    return res.status(201).json({ success: true, data: charge });
+  } catch (err) { return extraFail(res, err, 'POST'); }
+});
+
+// PUT /api/pricing/extra-charges/:id — any of name, description, amount, is_active
+router.put('/extra-charges/:id', async (req, res) => {
+  try {
+    const { before, after } = await updateCharge(req.tenantId, parseInt(req.params.id) || 0, req.body || {});
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'extra_charge.update', entityType: 'extra_charge', entityId: after.id, oldValue: before, newValue: after });
+    return res.json({ success: true, data: after });
+  } catch (err) { return extraFail(res, err, 'PUT'); }
+});
+
+// DELETE /api/pricing/extra-charges/:id — off the list (archived: orders keep their lines)
+router.delete('/extra-charges/:id', async (req, res) => {
+  try {
+    await archiveCharge(req.tenantId, parseInt(req.params.id) || 0);
+    await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'extra_charge.archive', entityType: 'extra_charge', entityId: parseInt(req.params.id) || 0 });
+    return res.json({ success: true });
+  } catch (err) { return extraFail(res, err, 'DELETE'); }
+});
+
+// ═══════════════════════════════════════════════════════════════
 // PRICING RULES CRUD  (parametric /:id routes LAST)
 // ═══════════════════════════════════════════════════════════════
 
@@ -409,9 +516,11 @@ router.get('/stats', async (req, res) => {
 router.get('/', async (req, res) => {
   try {
     const rules = await query(
-      `SELECT p.*, z.name as zone_name FROM pricing_rules p
+      `SELECT p.*, z.name as zone_name, c.full_name as client_name, c.company_name as client_company
+       FROM pricing_rules p
        LEFT JOIN zones z ON p.zone_id = z.id
-       WHERE p.tenant_id = ? ORDER BY p.priority DESC, p.name`,
+       LEFT JOIN clients c ON c.id = p.client_id AND c.tenant_id = p.tenant_id
+       WHERE p.tenant_id = ? ORDER BY (p.client_id IS NULL) DESC, p.priority DESC, p.name`,
       [req.tenantId]
     );
     return res.json({ success: true, data: rules });
@@ -427,7 +536,7 @@ router.post('/', async (req, res) => {
     const {
       name, zone_id, client_type = 'all', base_price = 15, price_per_km = 0,
       price_per_kg = 0, min_price = 10, max_price = 500, cod_fee_pct = 0,
-      express_surcharge = 10, priority = 0, description = ''
+      express_surcharge = 10, priority = 0, description = '', client_id = null
     } = req.body;
 
     if (!name || !name.trim()) return res.status(400).json({ success: false, message: 'Name is required' });
@@ -437,13 +546,15 @@ router.post('/', async (req, res) => {
     if (minP > maxP) return res.status(400).json({ success: false, message: 'Min price cannot exceed max price' });
     const codPct = parseFloat(cod_fee_pct) || 0;
     if (codPct < 0 || codPct > 100) return res.status(400).json({ success: false, message: 'COD fee % must be 0-100' });
-    const ct = VALID_CLIENT_TYPES.includes(client_type) ? client_type : 'all';
+    // A rule for one merchant applies to them whatever their type
+    const cid = await ruleClientId(req.tenantId, client_id);
+    const ct = cid ? 'all' : VALID_CLIENT_TYPES.includes(client_type) ? client_type : 'all';
 
     const result = await execute(
-      `INSERT INTO pricing_rules (tenant_id, name, zone_id, client_type, base_price, price_per_km,
+      `INSERT INTO pricing_rules (tenant_id, name, zone_id, client_type, client_id, base_price, price_per_km,
         price_per_kg, min_price, max_price, cod_fee_pct, express_surcharge, priority, description)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [req.tenantId, name.trim(), zone_id || null, ct, bp, parseFloat(price_per_km) || 0,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, name.trim(), zone_id || null, ct, cid, bp, parseFloat(price_per_km) || 0,
        parseFloat(price_per_kg) || 0, minP, maxP, codPct, parseFloat(express_surcharge) || 0,
        parseInt(priority) || 0, description || null]
     );
@@ -451,6 +562,7 @@ router.post('/', async (req, res) => {
     await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'pricing_rule.create', entityType: 'pricing_rule', entityId: result.insertId, newValue: rule });
     return res.status(201).json({ success: true, data: rule });
   } catch (err) {
+    if (err?.status) return res.status(err.status).json({ success: false, message: err.message });
     console.error('Pricing POST error:', err);
     return res.status(500).json({ success: false, message: 'Failed to create pricing rule' });
   }
@@ -460,8 +572,10 @@ router.post('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const [rule] = await query(
-      `SELECT p.*, z.name as zone_name FROM pricing_rules p
+      `SELECT p.*, z.name as zone_name, c.full_name as client_name, c.company_name as client_company
+       FROM pricing_rules p
        LEFT JOIN zones z ON p.zone_id = z.id
+       LEFT JOIN clients c ON c.id = p.client_id AND c.tenant_id = p.tenant_id
        WHERE p.id = ? AND p.tenant_id = ?`,
       [req.params.id, req.tenantId]
     );
@@ -486,17 +600,19 @@ router.put('/:id', async (req, res) => {
     if (minP > maxP) return res.status(400).json({ success: false, message: 'Min price cannot exceed max price' });
     const codPct = parseFloat(cod_fee_pct) || 0;
     if (codPct < 0 || codPct > 100) return res.status(400).json({ success: false, message: 'COD fee % must be 0-100' });
-    const ct = VALID_CLIENT_TYPES.includes(client_type) ? client_type : 'all';
 
     const [existing] = await query('SELECT * FROM pricing_rules WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]);
     if (!existing) return res.status(404).json({ success: false, message: 'Pricing rule not found' });
+    // The merchant stays as it was unless the edit sends client_id (null = back to everyone)
+    const cid = 'client_id' in req.body ? await ruleClientId(req.tenantId, req.body.client_id) : (existing.client_id || null);
+    const ct = cid ? 'all' : VALID_CLIENT_TYPES.includes(client_type) ? client_type : 'all';
 
     await execute(
-      `UPDATE pricing_rules SET name=?, zone_id=?, client_type=?, base_price=?, price_per_km=?,
+      `UPDATE pricing_rules SET name=?, zone_id=?, client_type=?, client_id=?, base_price=?, price_per_km=?,
        price_per_kg=?, min_price=?, max_price=?, cod_fee_pct=?, express_surcharge=?, is_active=?,
        priority=?, description=?
        WHERE id = ? AND tenant_id = ?`,
-      [name.trim(), zone_id || null, ct, parseFloat(base_price) || 0, parseFloat(price_per_km) || 0,
+      [name.trim(), zone_id || null, ct, cid, parseFloat(base_price) || 0, parseFloat(price_per_km) || 0,
        parseFloat(price_per_kg) || 0, minP, maxP, codPct, parseFloat(express_surcharge) || 0,
        is_active !== undefined ? is_active : true,
        parseInt(priority) || 0, description || null,
@@ -506,6 +622,7 @@ router.put('/:id', async (req, res) => {
     await logAudit({ tenantId: req.tenantId, userId: req.user?.id, action: 'pricing_rule.update', entityType: 'pricing_rule', entityId: parseInt(req.params.id), oldValue: existing, newValue: rule });
     return res.json({ success: true, data: rule });
   } catch (err) {
+    if (err?.status) return res.status(err.status).json({ success: false, message: err.message });
     console.error('Pricing PUT error:', err);
     return res.status(500).json({ success: false, message: 'Failed to update pricing rule' });
   }

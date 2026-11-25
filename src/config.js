@@ -22,6 +22,9 @@ export const config = {
   // CORS
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
 
+  // Super admin inbox for platform alerts (billing digest, payment failures, new signups)
+  superAdminEmail: process.env.SUPER_ADMIN_EMAIL || 'osamaalaa133@gmail.com',
+
   // Email (Office 365 / SMTP)
   smtp: {
     host:     process.env.EMAIL_HOST     || process.env.SMTP_HOST  || 'smtp.office365.com',
@@ -29,9 +32,19 @@ export const config = {
     user:     process.env.EMAIL_USER     || process.env.SMTP_USER  || '',
     pass:     process.env.EMAIL_PASS     || process.env.SMTP_PASS  || '',
     from:     process.env.EMAIL_FROM     || process.env.SMTP_USER  || '',
-    fromName: process.env.EMAIL_NAME     || 'Trasealla Solutions',
+    fromName: process.env.EMAIL_NAME     || 'Traseallo',
     secure:   (process.env.EMAIL_SECURE  || 'false') === 'true',
     tls:      (process.env.EMAIL_TLS     || 'true')  === 'true',
+    // Where customer replies go (e.g. support@) — set on every email when present
+    replyTo:  process.env.EMAIL_REPLY_TO || '',
+  },
+
+  // Second mailbox for account & billing emails (trial, subscription, platform messages).
+  // Same SMTP server as above; when unset, those emails go out from the main mailbox.
+  supportSmtp: {
+    user:     process.env.SUPPORT_EMAIL_USER || '',
+    pass:     process.env.SUPPORT_EMAIL_PASS || '',
+    from:     process.env.SUPPORT_EMAIL_FROM || process.env.SUPPORT_EMAIL_USER || '',
   },
 
   // WhatsApp / SMS (Twilio)

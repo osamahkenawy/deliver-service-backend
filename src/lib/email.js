@@ -1,14 +1,51 @@
 import nodemailer from 'nodemailer';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { config } from '../config.js';
 import { query } from './database.js';
+import { kitAttachmentsFor, kitImagePath, htmlToText } from './email-kit.js';
+import { renderLayout, buildOrderStatusEmail } from './email-templates.js';
+import { PRODUCT_NEWS, isUnsubscribed, listUnsubscribeHeaders, unsubscribeUrl } from './email-unsubscribe.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// ─── Singleton transporter ──────────────────────────────────
+// ─── Singleton transporters (main mailbox + optional support mailbox) ──
 let transporter = null;
+let supportTransporter = null;
+// Set after the support mailbox rejects its login, so a wrong SUPPORT_EMAIL_PASS doesn't
+// hammer the mail server with failed logins (restart the backend after fixing it)
+let supportDisabled = false;
+
+/** True when the support mailbox (SUPPORT_EMAIL_USER / SUPPORT_EMAIL_PASS) is configured */
+export function hasSupportMailbox() {
+  return !!(config.supportSmtp?.user && config.supportSmtp?.pass && config.smtp.host);
+}
+
+/**
+ * Transporter for the support mailbox: same server settings as the main one, its own login.
+ */
+function getSupportTransporter() {
+  if (supportDisabled || !hasSupportMailbox()) return null;
+  if (supportTransporter) return supportTransporter;
+  const { host, port, secure, tls } = config.smtp;
+  const opts = {
+    host, port, secure,
+    connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000,
+    auth: { user: config.supportSmtp.user, pass: config.supportSmtp.pass },
+  };
+  if (secure) opts.tls = { rejectUnauthorized: false };
+  else if (tls) { opts.requireTLS = true; opts.tls = { rejectUnauthorized: false }; }
+  supportTransporter = nodemailer.createTransport(opts);
+  supportTransporter.verify()
+    .then(() => console.log(`✅ Support mailbox verified (${config.supportSmtp.from}) — ready to send`))
+    .catch((err) => {
+      console.error('❌ Support mailbox verification failed:', err.message);
+      if (err.code === 'EAUTH') supportDisabled = true;
+    });
+  return supportTransporter;
+}
 
 /**
  * Get or create the Nodemailer transporter.
@@ -76,10 +113,32 @@ function getTransporter() {
 
 /**
  * Get the "From" display name for a tenant.
- * Falls back to: tenant.name → EMAIL_NAME env → "Trasealla Solutions"
+ * Falls back to: tenant.name → EMAIL_NAME env → "Traseallo"
  */
+/** The company's own email settings (Settings › Notifications): sender name and reply-to */
+async function getTenantEmailSettings(tenantId) {
+  try {
+    const rows = await query(
+      "SELECT `key`, `value` FROM settings WHERE tenant_id = ? AND `key` IN ('email_from_name', 'email_reply_to')",
+      [tenantId]
+    );
+    const out = {};
+    for (const r of rows) out[r.key] = String(r.value || '').trim();
+    const [t] = await query('SELECT email FROM tenants WHERE id = ?', [tenantId]);
+    out.company_email = String(t?.email || '').trim();
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+// One plain address only: a reply-to that could carry a second header is ignored
+const isPlainEmail = (v) => typeof v === 'string' && /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(v) && v.length <= 254;
+
 async function getFromName(tenantId) {
   if (tenantId) {
+    const own = await getTenantEmailSettings(tenantId);
+    if (own.email_from_name && !/[\r\n<>"]/.test(own.email_from_name)) return own.email_from_name.slice(0, 80);
     try {
       const rows = await query('SELECT name, settings FROM tenants WHERE id = ?', [tenantId]);
       if (rows.length > 0) {
@@ -94,7 +153,7 @@ async function getFromName(tenantId) {
       }
     } catch (e) { /* ignore, use fallback */ }
   }
-  return config.smtp.fromName || 'Trasealla Solutions';
+  return config.smtp.fromName || 'Traseallo';
 }
 
 /**
@@ -131,15 +190,18 @@ function getDefaultTraseAlloLogo() {
  *   - attachment = Nodemailer attachment object to include in the email
  */
 function getLogoCidAttachment() {
-  const logoPath = path.resolve(__dirname, '../../uploads/logos/email/traseallo-logo.png');
+  // The approved colour logo of the email kit (assets/email), else the older upload
+  let logoPath = kitImagePath('traseallo-logo');
+  if (!logoPath || !fs.existsSync(logoPath)) logoPath = path.resolve(__dirname, '../../uploads/logos/email/traseallo-logo.png');
+  const logoExists = fs.existsSync(logoPath);
   return {
-    src: 'cid:traseallo-logo',
-    attachment: {
+    src: logoExists ? 'cid:traseallo-logo' : '',
+    attachment: logoExists ? {
       filename: 'traseallo-logo.png',
       path: logoPath,
       cid: 'traseallo-logo',
       contentDisposition: 'inline',
-    },
+    } : null,
   };
 }
 
@@ -162,14 +224,16 @@ function absoluteLogoUrl(rawUrl) {
 }
 
 /**
- * Get tenant branding (name + logo URL).
- * Falls back to Traseallo logo when tenant has no logo set.
+ * A company's branding for the emails it sends (order updates, driver emails, reports):
+ *   { kind: 'company', name, ownLogoUrl (its logo, or null), phone, email, tenantId,
+ *     logoUrl (its logo, else Traseallo's: kept for older callers), isSystem (true when no logo) }
+ * Without a tenant: trasealloBranding().
  */
 async function getTenantBranding(tenantId) {
   const defaultLogo = getDefaultTraseAlloLogo();
   if (tenantId) {
     try {
-      const rows = await query('SELECT name, logo_url, settings FROM tenants WHERE id = ?', [tenantId]);
+      const rows = await query('SELECT * FROM tenants WHERE id = ?', [tenantId]);
       if (rows.length > 0) {
         let settings = {};
         try {
@@ -177,155 +241,45 @@ async function getTenantBranding(tenantId) {
             ? (typeof rows[0].settings === 'string' ? JSON.parse(rows[0].settings) : rows[0].settings)
             : {};
         } catch (e) { /* ignore */ }
-        const name = settings.company_name || rows[0].name || 'Trasealla Solutions';
+        const name = settings.company_name || rows[0].name || 'Traseallo';
 
         // Only use tenant logo if it's a non-empty string
         const rawLogo = rows[0].logo_url;
         const hasLogo = rawLogo && typeof rawLogo === 'string' && rawLogo.trim().length > 0;
-        const logoUrl = hasLogo ? (absoluteLogoUrl(rawLogo) || defaultLogo) : defaultLogo;
-        const isSystem = !hasLogo;
+        const ownLogoUrl = hasLogo ? (absoluteLogoUrl(rawLogo) || null) : null;
+        const logoUrl = ownLogoUrl || defaultLogo;
+        const isSystem = !ownLogoUrl;
+        const phone = String(settings.company_phone || rows[0].phone || '').trim();
 
-        return { name, logoUrl, isSystem };
+        return { kind: 'company', tenantId: Number(tenantId), name, ownLogoUrl, logoUrl, isSystem, phone, email: rows[0].email || '' };
       }
     } catch (e) { /* ignore */ }
   }
-  return { name: 'Trasealla Solutions', logoUrl: defaultLogo, isSystem: true };
+  return trasealloBranding();
+}
+
+/** Traseallo's own emails (account, billing, platform): the approved logo and the Traseallo footer. */
+function trasealloBranding() {
+  return { kind: 'traseallo', name: 'Traseallo', ownLogoUrl: null, logoUrl: getLogoCidAttachment().src, isSystem: true };
 }
 
 /**
- * Build a branded HTML email template for delivery notifications.
- *
- * Accepts either explicit params or a `branding` shortcut:
- *   buildEmailTemplate({ logoUrl, logoAlt, title, bodyHtml, ... })
- *   buildEmailTemplate({ branding, title, bodyHtml, ... })
- *   buildEmailTemplate({ branding, title, body, ... })   // body = alias for bodyHtml
+ * The branded page every email uses (email kit, Figma page Emails 289:5). Two ways to call it,
+ * both kept for the senders written before the redesign:
+ *   buildEmailTemplate(branding, bodyHtml)             body with its own <h2> heading
+ *   buildEmailTemplate({ branding, title, bodyHtml | body, subtitle, ctaText, ctaUrl,
+ *                        copyLink, expiryNote, logoUrl, logoAlt, footerName, isSystem })
+ * New options: brand ('traseallo' | 'company'), lang, preheader, footerLines (company emails),
+ * reason and unsubscribeUrl (Traseallo footer). accentColor is no longer used: the kit is navy
+ * and coral. A company branding (getTenantBranding) gives the company look; anything else,
+ * Traseallo's.
  */
 function buildEmailTemplate(opts, legacyBodyHtml) {
   // Legacy 2-arg call:  buildEmailTemplate(branding, htmlString)
   if (legacyBodyHtml !== undefined && typeof legacyBodyHtml === 'string') {
-    const branding = opts || {};
-    return buildEmailTemplate({
-      logoUrl: branding.logoUrl,
-      logoAlt: branding.name || 'Traseallo',
-      title: '',
-      bodyHtml: legacyBodyHtml,
-      footerName: branding.name || 'Trasealla Solutions',
-      isSystem: branding.isSystem !== false,
-    });
+    return renderLayout({ branding: opts || {}, bodyHtml: legacyBodyHtml, legacy: true });
   }
-
-  // Support `branding` object shortcut
-  const branding = opts.branding || {};
-  const cidLogo = getLogoCidAttachment();
-  const {
-    logoUrl  = branding.logoUrl  || cidLogo.src,
-    logoAlt  = branding.name     || 'Traseallo',
-    accentColor = '#f97316',
-    title, subtitle,
-    bodyHtml = opts.body || '',
-    ctaText, ctaUrl, copyLink, expiryNote,
-    footerName = branding.name || 'Trasealla Solutions',
-    isSystem   = branding.isSystem !== undefined ? branding.isSystem : true,
-  } = opts;
-  // Use CID for the system logo (when branding has no custom logo)
-  const effectiveLogoUrl = (isSystem || logoUrl === cidLogo.src) ? cidLogo.src : logoUrl;
-  const logoBlock = `
-    <table cellpadding="0" cellspacing="0" style="display:inline-table;">
-      <tr>
-        <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
-                   box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
-          <img src="${effectiveLogoUrl}" alt="${logoAlt}" height="44"
-               style="display:block;height:44px;width:auto;max-width:220px;" />
-        </td>
-      </tr>
-    </table>`;
-
-  const ctaBlock = ctaText && ctaUrl ? `
-    <table width="100%" cellpadding="0" cellspacing="0" style="margin:24px 0 32px;">
-      <tr>
-        <td align="center">
-          <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="${accentColor}">
-            <tr>
-              <td align="center" style="padding:15px 44px;border-radius:10px;" bgcolor="${accentColor}">
-                <a href="${ctaUrl}"
-                   style="display:inline-block;color:#ffffff;
-                          text-decoration:none;
-                          font-size:15px;font-weight:700;letter-spacing:0.02em;
-                          font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
-                  &#8594;&nbsp; ${ctaText}
-                </a>
-              </td>
-            </tr>
-          </table>
-        </td>
-      </tr>
-    </table>` : '';
-
-  const copyLinkBlock = copyLink ? `
-    <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">
-      <tr>
-        <td style="background:#f8fafc;border:1px solid #e9edf2;border-radius:10px;padding:14px 18px;">
-          <p style="margin:0 0 6px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;">Or copy this link</p>
-          <p style="margin:0;font-size:12px;color:#475569;word-break:break-all;font-family:'Courier New',monospace;">${copyLink}</p>
-        </td>
-      </tr>
-    </table>` : '';
-
-  const expiryBlock = expiryNote ? `
-    <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 20px;">
-      <tr>
-        <td style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 16px;">
-          <p style="margin:0;font-size:13px;color:#92400e;">
-            &#9203; This link expires in <strong>${expiryNote}</strong>.
-          </p>
-        </td>
-      </tr>
-    </table>` : '';
-
-  const footerHtml = isSystem
-    ? `Trasealla Solutions &nbsp;&bull;&nbsp; <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">traseallo.com</a>`
-    : `${footerName} &nbsp;&bull;&nbsp; Powered by <a href="https://traseallo.com" style="color:#f97316;text-decoration:none;font-weight:500;">Trasealla Solutions</a>`;
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body style="margin:0;padding:0;background:#f4f6f9;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
-  <table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f9;padding:40px 16px;">
-    <tr><td align="center">
-      <table width="520" cellpadding="0" cellspacing="0" style="max-width:520px;width:100%;">
-        <tr><td align="center" style="padding:0 0 28px;">${logoBlock}</td></tr>
-        <tr>
-          <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
-                     box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
-            <table width="100%" cellpadding="0" cellspacing="0">
-              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="${accentColor}">&nbsp;</td></tr>
-            </table>
-            <table width="100%" cellpadding="0" cellspacing="0">
-              <tr>
-                <td style="padding:40px 40px 32px;">
-                  <h1 style="margin:0 0 ${subtitle ? '8' : '28'}px;font-size:22px;font-weight:700;color:#111827;">${title}</h1>
-                  ${subtitle ? `<p style="margin:0 0 28px;font-size:14px;color:#6b7280;">${subtitle}</p>` : ''}
-                  <div style="font-size:14px;color:#6b7280;line-height:1.75;">${bodyHtml}</div>
-                  ${ctaBlock}
-                  ${copyLinkBlock}
-                  ${expiryBlock}
-                </td>
-              </tr>
-            </table>
-            <table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #f1f5f9;">
-              <tr>
-                <td style="padding:20px 40px;text-align:center;">
-                  <p style="margin:0;font-size:12px;color:#9ca3af;">${footerHtml}</p>
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>
-      </table>
-    </td></tr>
-  </table>
-</body>
-</html>`;
+  return renderLayout(opts || {});
 }
 
 /**
@@ -339,9 +293,32 @@ function buildEmailTemplate(opts, legacyBodyHtml) {
  * @param {number}  [opts.tenantId]  – Tenant ID for dynamic "From" name
  * @param {string}  [opts.fromName]  – Override "From" display name
  * @param {Array}   [opts.attachments] – Nodemailer attachment array
- * @returns {Promise<{success: boolean, messageId?: string, error?: string}>}
+ * @param {string}  [opts.references] – Message-ID of the conversation (References / In-Reply-To headers)
+ * @param {string}  [opts.category]  – 'product_news' only for release emails and announcements: skips
+ *                                     addresses that unsubscribed and adds List-Unsubscribe headers.
+ *                                     Never for account, billing or operations emails.
+ * @returns {Promise<{success: boolean, messageId?: string, error?: string, skipped?: boolean}>}
  */
-export async function sendEmail({ to, subject, html, text, tenantId, fromName, attachments }) {
+export async function sendEmail({ to, bcc, subject, html, text, tenantId, fromName, attachments, sender, replyTo, references, category }) {
+  // Product news: one address per email, never to someone who unsubscribed
+  let listHeaders;
+  if (category === PRODUCT_NEWS) {
+    if (typeof to !== 'string' || /[,;]/.test(to) || bcc) {
+      return { success: false, error: 'Product news goes to one address per email' };
+    }
+    try {
+      if (await isUnsubscribed(to)) {
+        console.log(`📧 Not sent to ${to}: unsubscribed from product news`);
+        return { success: false, skipped: true, error: 'unsubscribed' };
+      }
+    } catch (e) {
+      // Without the list we can't honour an opt out, so nothing goes out
+      console.error('❌ Unsubscribe list unreadable, product news not sent:', e.message);
+      return { success: false, error: 'Unsubscribe list unavailable' };
+    }
+    listHeaders = listUnsubscribeHeaders(to);
+  }
+
   const transport = getTransporter();
   if (!transport) {
     console.log(`📧 EMAIL (not configured — dev mode):\n   To: ${to}\n   Subject: ${subject}\n`);
@@ -349,144 +326,105 @@ export async function sendEmail({ to, subject, html, text, tenantId, fromName, a
   }
 
   const displayName = fromName || await getFromName(tenantId);
-  const fromAddress = config.smtp.from || config.smtp.user;
-
-  // Auto-attach the Traseallo CID logo when the HTML references it
-  const allAttachments = Array.isArray(attachments) ? [...attachments] : [];
-  if (html && html.includes('cid:traseallo-logo')) {
-    const hasCidAlready = allAttachments.some(a => a.cid === 'traseallo-logo');
-    if (!hasCidAlready) {
-      allAttachments.push(getLogoCidAttachment().attachment);
-    }
+  const mainFrom = config.smtp.from || config.smtp.user;
+  // sender: 'support' → send from the support mailbox when it is configured
+  const supportTransport = sender === 'support' ? getSupportTransporter() : null;
+  const fromAddress = supportTransport ? config.supportSmtp.from : mainFrom;
+  // Replies go to support on Traseallo's own emails: explicit replyTo → EMAIL_REPLY_TO → support
+  // mailbox address. Tenant-branded emails (tenantId) are from the tenant, so they don't get
+  // Traseallo's support address unless a caller asks for it explicitly.
+  // Tenant-branded emails (order updates to recipients) reply to the company itself:
+  // its "Reply to" setting, else its company email, so replies don't land in noreply@.
+  let tenantReplyTo;
+  if (!replyTo && tenantId && sender !== 'support') {
+    const own = await getTenantEmailSettings(tenantId);
+    tenantReplyTo = [own.email_reply_to, own.company_email].find(isPlainEmail);
   }
+  const replyToAddress = replyTo
+    || tenantReplyTo
+    || (!tenantId && (config.smtp.replyTo || (sender === 'support' && config.supportSmtp?.from)))
+    || undefined;
+
+  // Attach the kit pictures (Traseallo logo, footer pin) the HTML refers to, once each; drop
+  // inline pictures it doesn't use (a logo attached "just in case" shows up as a file)
+  const given = (Array.isArray(attachments) ? attachments : []).filter(a => a && !(a.cid && html && !html.includes(`cid:${a.cid}`)));
+  const allAttachments = [...given, ...kitAttachmentsFor(html, given)];
+
+  const message = {
+    from: `"${displayName}" <${fromAddress}>`,
+    replyTo: replyToAddress,
+    to,
+    bcc: bcc || undefined,
+    subject,
+    html,
+    text: text || htmlToText(html),
+    attachments: allAttachments.length > 0 ? allAttachments : undefined,
+    // One Message-ID per conversation (e.g. a support ticket), so mail clients keep its emails in one thread
+    references: references || undefined,
+    inReplyTo: references || undefined,
+    headers: listHeaders,
+  };
 
   try {
-    const info = await transport.sendMail({
-      from: `"${displayName}" <${fromAddress}>`,
-      to,
-      subject,
-      html,
-      text: text || html.replace(/<[^>]*>/g, ''),
-      attachments: allAttachments.length > 0 ? allAttachments : undefined,
-    });
-    console.log(`✅ Email sent to ${to} (messageId: ${info.messageId})`);
+    const info = await (supportTransport || transport).sendMail(message);
+    console.log(`✅ Email sent to ${to} from ${fromAddress} (messageId: ${info.messageId})`);
     return { success: true, messageId: info.messageId };
   } catch (err) {
+    // Retry from the main mailbox only when the support mailbox definitely did not accept the
+    // message (login refused or a 4xx/5xx reply) — after a dropped connection it may have been
+    // delivered already, and retrying would send it twice
+    if (supportTransport && (err.code === 'EAUTH' || err.responseCode >= 400)) {
+      if (err.code === 'EAUTH') supportDisabled = true;
+      // Support mailbox refused (e.g. wrong password) — don't lose the email, send it from the main one
+      console.error(`❌ Support mailbox could not send to ${to} (${err.message}) — retrying from ${mainFrom}`);
+      try {
+        const info = await transport.sendMail({ ...message, from: `"${displayName}" <${mainFrom}>` });
+        console.log(`✅ Email sent to ${to} from ${mainFrom} (messageId: ${info.messageId})`);
+        return { success: true, messageId: info.messageId };
+      } catch (err2) {
+        console.error(`❌ Failed to send email to ${to}:`, err2.message);
+        return { success: false, error: err2.message };
+      }
+    }
     console.error(`❌ Failed to send email to ${to}:`, err.message);
     return { success: false, error: err.message };
   }
 }
 
 /**
- * Send a branded notification email (order updates, delivery confirmations, etc.)
+ * Send a branded notification email. With a tenantId it goes out under that company (its logo,
+ * name and "Sent by" footer); without one it is Traseallo's own email. Pass brand: 'traseallo'
+ * for a Traseallo email about a tenant (account, billing). category: 'product_news' adds the
+ * unsubscribe link and headers (announcements only).
  */
-export async function sendNotificationEmail({ to, subject, title, body, ctaText, ctaUrl, tenantId, attachments, copyLink, expiryNote }) {
-  const branding = await getTenantBranding(tenantId);
-  const cidLogo = getLogoCidAttachment();
+export async function sendNotificationEmail({ to, subject, title, body, ctaText, ctaUrl, tenantId, attachments, copyLink, expiryNote, sender, brand, lang, preheader, footerLines, category, fromName }) {
+  const branding = brand === 'traseallo' || !tenantId ? trasealloBranding() : await getTenantBranding(tenantId);
+  const news = category === PRODUCT_NEWS && typeof to === 'string';
 
   const html = buildEmailTemplate({
-    logoUrl: branding.isSystem ? cidLogo.src : branding.logoUrl,
-    logoAlt: branding.name,
-    accentColor: '#f97316',
+    branding,
+    lang,
+    preheader,
     title: title || subject,
-    bodyHtml: `<div style="color:#6b7280;line-height:1.75;">${body}</div>`,
+    bodyHtml: body,
     ctaText,
     ctaUrl,
     copyLink,
     expiryNote,
-    footerName: branding.name,
-    isSystem: branding.isSystem,
+    footerLines,
+    unsubscribeUrl: news ? unsubscribeUrl(to, { lang }) : undefined,
   });
 
-  // Always include the CID logo attachment when using system branding
-  const allAttachments = [...(Array.isArray(attachments) ? attachments : [])];
-  if (branding.isSystem) allAttachments.push(cidLogo.attachment);
-
-  return sendEmail({ to, subject, html, tenantId, fromName: branding.name, attachments: allAttachments.length ? allAttachments : undefined });
-}
-
-/**
- * Build an order-status email with a nice status timeline table.
- */
-export function buildOrderStatusEmail({ order, status, trackingUrl, branding, currency = 'AED' }) {
-  const statusEmoji = {
-    pending:    '🕐', confirmed: '✅', assigned: '👤', accepted: '✅', picked_up: '📦',
-    in_transit: '🚗', delivered: '🎉', failed: '❌', returned: '↩️', cancelled: '🚫',
-  };
-  const statusLabel = {
-    pending: 'Pending', confirmed: 'Confirmed', assigned: 'Assigned', accepted: 'Accepted',
-    picked_up: 'Picked Up', in_transit: 'Out for Delivery',
-    delivered: 'Delivered', failed: 'Delivery Failed',
-    returned: 'Returned', cancelled: 'Cancelled',
-  };
-  const statusColor = {
-    pending: '#f59e0b', confirmed: '#10b981', assigned: '#6366f1', accepted: '#7c3aed',
-    picked_up: '#3b82f6', in_transit: '#f97316',
-    delivered: '#16a34a', failed: '#dc2626',
-    returned: '#8b5cf6', cancelled: '#94a3b8',
-  };
-
-  const emoji  = statusEmoji[status]  || '&#128203;';
-  const label  = statusLabel[status]  || status;
-  const color  = statusColor[status]  || '#f97316';
-
-  // Map status colors to safe light backgrounds (email clients don't support hex-alpha)
-  const statusBg = {
-    pending: '#fef3c7', confirmed: '#d1fae5', assigned: '#e0e7ff', accepted: '#f3e8ff',
-    picked_up: '#dbeafe', in_transit: '#ffedd5',
-    delivered: '#dcfce7', failed: '#fee2e2',
-    returned: '#ede9fe', cancelled: '#f1f5f9',
-  };
-  const bgColor = statusBg[status] || '#fff7ed';
-
-  const bodyHtml = `
-    <p style="margin:0 0 16px;font-size:15px;color:#374151;">
-      Hi <strong>${order.recipient_name || 'there'}</strong>,
-    </p>
-    <div style="background:${bgColor};border-left:4px solid ${color};border-radius:0 8px 8px 0;padding:16px 20px;margin:0 0 20px;">
-      <p style="margin:0;font-size:18px;font-weight:700;color:${color};">
-        ${emoji} ${label}
-      </p>
-      <p style="margin:6px 0 0;font-size:14px;color:#475569;">
-        Order <strong>${order.order_number}</strong> is now <strong>${label.toLowerCase()}</strong>.
-      </p>
-    </div>
-    <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;font-size:13px;">
-      <tr>
-        <td style="padding:8px 0;color:#94a3b8;width:120px;">Order Number</td>
-        <td style="padding:8px 0;font-weight:600;color:#1e293b;">${order.order_number}</td>
-      </tr>
-      ${order.tracking_token ? `<tr>
-        <td style="padding:8px 0;color:#94a3b8;">Tracking ID</td>
-        <td style="padding:8px 0;font-weight:600;color:#1e293b;">${order.tracking_token}</td>
-      </tr>` : ''}
-      <tr>
-        <td style="padding:8px 0;color:#94a3b8;">Delivery To</td>
-        <td style="padding:8px 0;color:#1e293b;">${order.recipient_address || '—'}${order.recipient_emirate ? ', ' + order.recipient_emirate : ''}</td>
-      </tr>
-      ${order.payment_method === 'cod' && parseFloat(order.cod_amount) > 0 ? `<tr>
-        <td style="padding:8px 0;color:#94a3b8;">COD Amount</td>
-        <td style="padding:8px 0;font-weight:700;color:#d97706;">${currency} ${parseFloat(order.cod_amount).toFixed(2)}</td>
-      </tr>` : ''}
-      ${order.driver_name ? `<tr>
-        <td style="padding:8px 0;color:#94a3b8;">Driver</td>
-        <td style="padding:8px 0;color:#1e293b;">${order.driver_name}${order.driver_phone ? ' · ' + order.driver_phone : ''}</td>
-      </tr>` : ''}
-    </table>`;
-
-  return buildEmailTemplate({
-    logoUrl: branding.logoUrl,
-    logoAlt: branding.name,
-    accentColor: color,
-    title: `${emoji} Your Order is ${label}`,
-    subtitle: `Order ${order.order_number}`,
-    bodyHtml,
-    ctaText: trackingUrl ? 'Track Your Order' : undefined,
-    ctaUrl: trackingUrl || undefined,
-    footerName: branding.name,
-    isSystem: branding.isSystem,
+  // For a tenant, let sendEmail pick the name (Settings › Notifications "Sender name", else the company name)
+  return sendEmail({
+    to, subject, html, tenantId, sender, category,
+    fromName: fromName || (branding.kind === 'traseallo' ? (tenantId ? 'Traseallo' : undefined) : undefined),
+    attachments: Array.isArray(attachments) && attachments.length ? attachments : undefined,
   });
 }
 
-export { buildEmailTemplate, getTenantBranding, getFromName, getDefaultTraseAlloLogo, getLogoCidAttachment };
-export default { sendEmail, sendNotificationEmail, buildOrderStatusEmail, buildEmailTemplate, getTenantBranding, getDefaultTraseAlloLogo, getLogoCidAttachment };
+/** Order update email: built by the email kit (email-templates.js), same arguments as before. */
+export { buildOrderStatusEmail };
+
+export { buildEmailTemplate, getTenantBranding, trasealloBranding, getFromName, getDefaultTraseAlloLogo, getLogoCidAttachment };
+export default { sendEmail, sendNotificationEmail, buildOrderStatusEmail, buildEmailTemplate, getTenantBranding, trasealloBranding, getDefaultTraseAlloLogo, getLogoCidAttachment };

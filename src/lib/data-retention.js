@@ -1,5 +1,12 @@
 /**
- * data-retention.js — Order Data Retention Enforcement
+ * data-retention.js — DISABLED (2026-10-11, owner decision)
+ *
+ * Tenant data is never deleted automatically — not when a trial expires, nor on suspension,
+ * cancellation or non-payment (customer emails promise "we never delete tenant data").
+ * Both entry points below return before touching the database. Do not re-enable by
+ * "fixing" the query: any future retention must be an explicit, opt-in owner decision.
+ *
+ * Original design, kept for reference:
  *
  * Runs a daily cron job that:
  *  1. Checks each tenant's plan data_retention_days limit
@@ -13,7 +20,7 @@
 
 import cron from 'node-cron';
 import { query, execute } from './database.js';
-import { sendEmail, buildEmailTemplate, getTenantBranding } from './email.js';
+import { sendEmail, buildEmailTemplate, trasealloBranding } from './email.js';
 import { PLAN_FEATURES } from '../middleware/plan-gate.js';
 
 let cronJob = null;
@@ -22,6 +29,9 @@ let cronJob = null;
  * Start the daily data retention cron (runs at 3:00 AM server time)
  */
 export function startDataRetention() {
+  console.log('[DataRetention] Disabled — tenant data is never deleted automatically');
+  return;
+  // eslint-disable-next-line no-unreachable
   if (cronJob) return;
 
   cronJob = cron.schedule('0 3 * * *', async () => {
@@ -41,6 +51,9 @@ export function startDataRetention() {
  */
 export async function enforceDataRetention() {
   const results = { warned_7d: 0, warned_1d: 0, deleted_orders: 0, tenants_processed: 0, errors: 0 };
+  // Disabled: never delete tenant data automatically (see header)
+  return { ...results, disabled: true };
+  // eslint-disable-next-line no-unreachable
 
   try {
     // Get all active tenants with their subscription plan
@@ -111,19 +124,19 @@ export async function enforceDataRetention() {
           // Send deletion notification
           if (tenant.email && deletedCount > 0) {
             try {
-              const branding = await getTenantBranding(tenant.tenant_id);
+              const branding = trasealloBranding();
               const html = buildEmailTemplate(branding, `
-                <h2 style="color:#f59e0b;">Data Retention Notice</h2>
+                <h2>Old orders removed</h2>
                 <p>Hi <strong>${tenant.name}</strong>,</p>
                 <p><strong>${deletedCount}</strong> completed orders older than <strong>${retentionDays} days</strong> have been automatically removed from your account in accordance with your <strong>${tenant.plan}</strong> plan's data retention policy.</p>
                 <p>To keep your order history longer, upgrade to a higher plan:</p>
                 <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin:16px 0;">
-                  <div style="margin-bottom:8px;"><strong>Growth</strong> — 1 year retention</div>
-                  <div><strong>Enterprise</strong> — 5 years retention</div>
+                  <div style="margin-bottom:8px;"><strong>Growth</strong>: 1 year of order history</div>
+                  <div><strong>Enterprise</strong>: 5 years of order history</div>
                 </div>
-                <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Upgrade Plan</a>
+                <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Upgrade your plan</a>
               `);
-              await sendEmail({ to: tenant.email, subject: `Data Retention: ${deletedCount} old orders removed — ${tenant.name}`, html });
+              await sendEmail({ to: tenant.email, subject: `${deletedCount} old orders removed from Traseallo: ${tenant.name}`, html });
             } catch (e) { console.error(`[DataRetention] Email error:`, e.message); }
           }
         }
@@ -143,16 +156,16 @@ export async function enforceDataRetention() {
 
         if ((upcoming7d?.cnt || 0) > 0 && tenant.email) {
           try {
-            const branding = await getTenantBranding(tenant.tenant_id);
+            const branding = trasealloBranding();
             const html = buildEmailTemplate(branding, `
-              <h2 style="color:#f59e0b;">Upcoming Data Cleanup</h2>
+              <h2>Old orders will be removed in 7 days</h2>
               <p>Hi <strong>${tenant.name}</strong>,</p>
               <p><strong>${upcoming7d.cnt}</strong> completed orders will be automatically removed from your account within the next <strong>7 days</strong> due to your plan's ${retentionDays}-day data retention policy.</p>
               <p>To preserve your order history, consider upgrading your plan:</p>
-              <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#f97316;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Upgrade Now</a>
+              <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#f97316;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Upgrade your plan</a>
               <p style="margin-top:20px;color:#6b7280;">This affects only completed orders (delivered, failed, cancelled, returned). Active orders are never deleted.</p>
             `);
-            await sendEmail({ to: tenant.email, subject: `⚠️ ${upcoming7d.cnt} orders will be removed in 7 days — ${tenant.name}`, html });
+            await sendEmail({ to: tenant.email, subject: `${upcoming7d.cnt} orders will be removed in 7 days: ${tenant.name}`, html });
             results.warned_7d++;
           } catch (e) { console.error(`[DataRetention] 7d warning email error:`, e.message); }
         }
@@ -170,15 +183,15 @@ export async function enforceDataRetention() {
 
         if ((upcoming1d?.cnt || 0) > 0 && tenant.email) {
           try {
-            const branding = await getTenantBranding(tenant.tenant_id);
+            const branding = trasealloBranding();
             const html = buildEmailTemplate(branding, `
-              <h2 style="color:#dc2626;">Final Warning: Data Cleanup Tomorrow</h2>
+              <h2>Old orders will be removed tomorrow</h2>
               <p>Hi <strong>${tenant.name}</strong>,</p>
               <p><strong>${upcoming1d.cnt}</strong> completed orders will be permanently removed <strong>tomorrow</strong> due to your ${retentionDays}-day data retention limit.</p>
               <p><strong>This action cannot be undone.</strong> Upgrade now to keep your data:</p>
-              <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#dc2626;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Upgrade Now — Last Chance</a>
+              <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#dc2626;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Upgrade your plan</a>
             `);
-            await sendEmail({ to: tenant.email, subject: `🔴 FINAL: ${upcoming1d.cnt} orders will be deleted tomorrow — ${tenant.name}`, html });
+            await sendEmail({ to: tenant.email, subject: `Last notice: ${upcoming1d.cnt} orders will be removed tomorrow: ${tenant.name}`, html });
             results.warned_1d++;
           } catch (e) { console.error(`[DataRetention] 1d warning email error:`, e.message); }
         }

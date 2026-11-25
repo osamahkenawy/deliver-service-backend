@@ -2,7 +2,7 @@ import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { requireFeature } from '../middleware/plan-gate.js';
-import { sendSMS, interpolate } from '../lib/sms.js';
+import { sendSMS, interpolate, smsConfigured } from '../lib/sms.js';
 import { sendEmail, sendNotificationEmail } from '../lib/email.js';
 import { getVapidPublicKey, saveSubscription, removeSubscription, sendPushToUser, sendPushToTenant } from '../lib/push.js';
 import { registerDeviceToken, removeDeviceToken, removeAllDeviceTokens, sendFCMToUser } from '../lib/firebase.js';
@@ -10,6 +10,17 @@ import { sendCustomNotification } from '../lib/notify.js';
 
 const router = express.Router();
 router.use(authMiddleware);
+
+// Drivers reach this router only for their own push subscriptions and devices. Everything else is the company's: the
+// message logs (customer phones, emails, text), sending SMS, email and push, the templates, broadcast (2026-11-14: any
+// signed in driver could use all of it). Deny by default so a new route is staff only unless listed here.
+const DRIVER_SELF_ROUTES = new Set(['/push/vapid-key', '/push/subscribe', '/push/unsubscribe', '/push/test', '/subscribe',
+  '/register-device', '/unregister-device', '/push/test-fcm']);
+router.use((req, res, next) => {
+  if (['admin', 'dispatcher'].includes(req.user?.role) || req.user?.permissions?.platform_owner) return next();
+  if (DRIVER_SELF_ROUTES.has(req.path)) return next();
+  return res.status(403).json({ success: false, message: 'Access denied' });
+});
 
 // =================================================================
 //  GET /api/notifications — list all notifications (paginated)
@@ -104,7 +115,8 @@ const DEFAULT_TEMPLATES = [
   { template_key: 'order_confirmed',  label: 'Order Confirmed',  channels: JSON.stringify(['sms','email','push']), message: 'Hi {name}, your order {order_number} has been confirmed and will be delivered soon.' },
   { template_key: 'driver_assigned',  label: 'Driver Assigned',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} is assigned to driver {driver_name} ({driver_phone}). Track: {tracking_url}' },
   { template_key: 'order_picked_up',  label: 'Order Picked Up',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} has been picked up and is on the way.' },
-  { template_key: 'order_in_transit', label: 'Out for Delivery',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} is out for delivery. Expected shortly!' },
+  { template_key: 'order_in_transit', label: 'In Transit',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} is on its way.' },
+  { template_key: 'order_out_for_delivery', label: 'Out for Delivery',  channels: JSON.stringify(['sms','email','push']), message: 'Your order {order_number} is out for delivery. Expected shortly!' },
   { template_key: 'order_delivered',  label: 'Order Delivered',   channels: JSON.stringify(['sms','email','push']), message: 'Hi {name}, your order {order_number} has been delivered. Thank you!' },
   { template_key: 'order_failed',     label: 'Delivery Failed',   channels: JSON.stringify(['sms','email']),        message: 'We were unable to deliver order {order_number}. Please contact us to reschedule.' },
   { template_key: 'cod_collected',    label: 'COD Collected',     channels: JSON.stringify(['sms','email']),        message: 'Cash on delivery of {amount} collected for order {order_number}.' },
@@ -176,9 +188,18 @@ router.post('/templates/reset', async (req, res) => {
 //  SMS routes
 // =================================================================
 
+// GET /api/notifications/sms-status: is SMS available for this company? The SMS tab says so
+// plainly instead of a test that fails after the form is filled in.
+router.get('/sms-status', (req, res) => {
+  return res.json({ success: true, data: { configured: smsConfigured() } });
+});
+
 // POST /api/notifications/sms-test
 router.post('/sms-test', async (req, res) => {
   try {
+    if (!smsConfigured()) {
+      return res.status(409).json({ success: false, code: 'SMS_NOT_SET_UP', message: 'Text messages (SMS) are not available for your company yet.' });
+    }
     const { phone, message, order_id } = req.body;
     if (!phone || !message) {
       return res.status(400).json({ success: false, message: 'phone and message required' });
@@ -242,7 +263,7 @@ router.post('/email-test', async (req, res) => {
     }
     const result = await sendNotificationEmail({
       to,
-      subject: subject || 'Test Email from Trasealla Solutions',
+      subject: subject || 'Test email from Traseallo',
       title: subject || 'Test Notification',
       body: `<p>${message}</p>`,
       tenantId: req.tenantId,

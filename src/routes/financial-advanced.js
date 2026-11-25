@@ -3,6 +3,7 @@ import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { logAudit } from '../lib/audit.js';
 import crypto from 'crypto';
+import { floorOf } from '../lib/number-floors.js';
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -449,8 +450,9 @@ router.post('/recurring-invoices/generate', async (req, res) => {
     let generated = 0;
     for (const ri of due) {
       // Generate invoice number
-      const [last] = await query("SELECT invoice_number FROM invoices WHERE tenant_id = ? ORDER BY id DESC LIMIT 1", [req.tenantId]);
-      const num = last ? parseInt(last.invoice_number.replace('INV-', '')) + 1 : 1;
+      // The highest INV-<n> (a credit note last read as NaN) and never below the company's floor (lib/number-floors.js)
+      const [last] = await query("SELECT MAX(CAST(SUBSTRING(invoice_number, 5) AS UNSIGNED)) AS n FROM invoices WHERE tenant_id = ? AND invoice_number REGEXP '^INV-[0-9]+$'", [req.tenantId]);
+      const num = Math.max(Number(last?.n) || 0, await floorOf(req.tenantId, 'inv')) + 1;
       const invoiceNumber = `INV-${String(num).padStart(4, '0')}`;
 
       const taxAmount = ri.tax_rate > 0 ? Math.round(ri.amount * (ri.tax_rate / 100) * 100) / 100 : 0;
@@ -590,7 +592,8 @@ router.post('/bank-reconcile', async (req, res) => {
 
       // Try to match by order number in reference/description
       const searchText = `${entry.reference || ''} ${entry.description || ''}`;
-      const orderNumMatch = searchText.match(/ORD-\d+/i);
+      // The company's order numbers (VEL-20261116-4821; TRS-... before Nov 16 2026), and the API's old ORD-... ones
+      const orderNumMatch = searchText.match(/\b[A-Z][A-Z0-9]{1,5}-\d{8}-\d{4,8}\b/i) || searchText.match(/\bORD-[A-Z0-9]+(?:-[A-Z0-9]+)?\b/i);
       if (orderNumMatch) {
         const [order] = await query(
           'SELECT id, order_number, delivery_fee, status FROM orders WHERE order_number = ? AND tenant_id = ?',

@@ -50,7 +50,7 @@ CUSTOMER JOURNEY:
    │   └── Slug: "abc-corporation"
    │   └── Subdomain: "abc-corporation"
    │   └── Status: "trial"
-   │   └── Trial ends: 14 days from now
+   │   └── Trial ends: 3 days from now
    │
    ├── Creates Subscription
    │   └── Plan: "trial"
@@ -63,7 +63,7 @@ CUSTOMER JOURNEY:
    │
    └── Returns JWT token → Auto-login
 
-3. TRIAL PERIOD (14 days)
+3. TRIAL PERIOD (3 days)
    │
    ├── Full access to CRM
    │   └── Leads, Deals, Contacts, Activities

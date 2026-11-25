@@ -12,6 +12,7 @@ import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
 import { query, execute } from '../lib/database.js';
+import { ensureJoinSchema } from '../lib/driver-join.js';
 
 const router = express.Router();
 
@@ -43,7 +44,8 @@ const docUpload = multer({
 });
 
 /* ── Helpers ───────────────────────────────────────────────── */
-const VALID_DOC_TYPES   = ['national_id', 'license', 'insurance', 'registration', 'other'];
+// 'visa' (release 1.9c-a: a UAE paper of its own; lib/driver-join.js ensureJoinSchema widens the column)
+const VALID_DOC_TYPES   = ['national_id', 'license', 'insurance', 'registration', 'visa', 'other'];
 const VALID_DOC_STATUS  = ['pending', 'approved', 'rejected'];
 
 async function assertDriverInTenant(driverId, tenantId) {
@@ -100,6 +102,7 @@ router.post('/', docUpload.single('file'), async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid doc_type' });
     }
     if (!req.file) return res.status(400).json({ success: false, message: 'File required' });
+    if (doc_type === 'visa') await ensureJoinSchema(); // the column takes 'visa' from release 1.9c-a
     if (!await assertDriverInTenant(driver_id, req.tenantId)) {
       fs.unlink(req.file.path, () => {});
       return res.status(404).json({ success: false, message: 'Driver not found' });

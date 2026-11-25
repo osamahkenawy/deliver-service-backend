@@ -1,11 +1,30 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { query, execute } from '../lib/database.js';
+import pool, { query, execute, ensureBillingSchema } from '../lib/database.js';
+import { seatUsersSql } from '../lib/driver-access.js';
 import { config } from '../config.js';
-import { sendNotificationEmail, sendEmail, getLogoCidAttachment, buildEmailTemplate, getTenantBranding } from '../lib/email.js';
+import { sanitize } from '../lib/sanitize.js';
+import { logAudit } from './super-admin-enhanced.js';
+import { sendNotificationEmail, sendEmail, buildEmailTemplate, trasealloBranding } from '../lib/email.js';
+import { welcomeEmail } from '../lib/email-templates.js';
+import { generateTempPassword, verifyLoginPassword } from '../lib/passwords.js';
+import { validatePassword } from '../lib/validation.js';
+import { TRIAL_DAYS, trialEndFrom } from '../lib/trial-config.js';
+import { needsTwoStep, sendCode, challengeFor, emailHint } from '../lib/super-admin-two-step.js';
+import { scopeSql, inScope, enforceScope } from '../lib/super-admin-scope.js';
 
 const router = express.Router();
+
+/** Sign ins (and wrong passwords for a real account) in the super admin audit log, for System › Sign in safety */
+export function saLoginAudit(req, admin, action) {
+  if (!admin) return;
+  execute(
+    'INSERT INTO sa_audit_logs (admin_id, admin_name, action, entity_type, entity_id, details, ip_address, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    [admin.id, admin.full_name || admin.username, action, 'super_admin', admin.id, '{}',
+      req.ip || req.connection?.remoteAddress || null, String(req.headers['user-agent'] || '').slice(0, 500)]
+  ).catch(() => { /* the audit table may not exist yet */ });
+}
 
 // Default modules every tenant gets when none are explicitly configured
 const DEFAULT_MODULE_IDS = [
@@ -39,6 +58,8 @@ const verifySuperAdmin = async (req, res, next) => {
     }
 
     req.superAdmin = admins[0];
+    // A limited super admin (lib/super-admin-scope.js): checked here too, with this router's token
+    if (!(await enforceScope(req, res, decoded))) return;
     next();
   } catch (error) {
     console.error('Super admin auth error:', error);
@@ -56,17 +77,30 @@ router.post('/login', async (req, res) => {
       [username, username]
     );
 
-    if (!admins || admins.length === 0) {
+    // Always run a bcrypt compare (dummy hash when no match) so response time
+    // doesn't reveal whether the username exists.
+    const admin = admins?.[0];
+    const validPassword = await verifyLoginPassword(password, admin?.password);
+
+    if (!admin || !validPassword) {
+      saLoginAudit(req, admin, 'super_admin_login_failed');
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    const admin = admins[0];
-    const validPassword = await bcrypt.compare(password, admin.password);
-
-    if (!validPassword) {
-      return res.status(401).json({ error: 'Invalid credentials' });
+    // Second step (SA-D9): the password was right, now a code from the super admin's email
+    if (await needsTwoStep(admin.id)) {
+      try {
+        await sendCode(admin, 'login');
+      } catch (err) {
+        if (err.status !== 429) {
+          console.error('Super admin login code error:', err.message);
+          return res.status(err.status || 500).json({ error: err.message || 'Could not send the code' });
+        }
+      }
+      return res.json({ needs_code: true, challenge: challengeFor(admin), email_hint: emailHint(admin.email) });
     }
 
+    saLoginAudit(req, admin, 'super_admin_login');
     // Update last login
     await execute('UPDATE super_admins SET last_login = NOW() WHERE id = ?', [admin.id]);
 
@@ -94,8 +128,10 @@ router.post('/login', async (req, res) => {
 });
 
 // Get current super admin session
+// A limited super admin (lib/super-admin-scope.js) also gets limited: true and how many companies they have
 router.get('/session', verifySuperAdmin, (req, res) => {
-  res.json({ user: { ...req.superAdmin, type: 'super_admin' } });
+  const scope = req.saScope;
+  res.json({ user: { ...req.superAdmin, type: 'super_admin', limited: !!scope?.limited, ...(scope?.limited ? { companies: scope.tenants.size } : {}) } });
 });
 
 // Global search across tenants, users, tickets
@@ -105,17 +141,20 @@ router.get('/search', verifySuperAdmin, async (req, res) => {
     if (!q || q.length < 2) return res.json({ tenants: [], users: [], tickets: [] });
 
     const term = `%${q}%`;
+    // A limited super admin finds only their own companies and those companies' people, never tickets
+    const own = scopeSql(req.saScope, 'id');
+    const ownUsers = scopeSql(req.saScope, 'tenant_id');
 
     const [tenants, users, tickets] = await Promise.all([
       query(
-        `SELECT id, name, email, status, industry FROM tenants WHERE name LIKE ? OR email LIKE ? LIMIT 5`,
-        [term, term]
+        `SELECT id, name, email, status, industry FROM tenants WHERE (name LIKE ? OR email LIKE ?) AND ${own.sql} LIMIT 5`,
+        [term, term, ...own.params]
       ),
       query(
-        `SELECT id, full_name, email, username, role, tenant_id FROM users WHERE full_name LIKE ? OR email LIKE ? OR username LIKE ? LIMIT 5`,
-        [term, term, term]
+        `SELECT id, full_name, email, username, role, tenant_id FROM users WHERE (full_name LIKE ? OR email LIKE ? OR username LIKE ?) AND ${ownUsers.sql} LIMIT 5`,
+        [term, term, term, ...ownUsers.params]
       ),
-      query(
+      req.saScope?.limited ? [] : query(
         `SELECT id, subject, status, priority, tenant_name FROM support_tickets WHERE subject LIKE ? OR tenant_name LIKE ? LIMIT 5`,
         [term, term]
       ).catch(() => [])
@@ -268,11 +307,12 @@ router.get('/dashboard', verifySuperAdmin, async (req, res) => {
     // ── Alerts ──
     let alerts = [];
     try {
-      // Expiring trials (within 7 days)
+      // Expiring trials (within the next day; with 3-day trials a wider window
+      // would list nearly every trial)
       const expiringTrials = await query(`
         SELECT id, name, trial_ends_at AS trial_end FROM tenants
         WHERE status = 'trial' AND trial_ends_at IS NOT NULL
-          AND trial_ends_at BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 7 DAY)
+          AND trial_ends_at BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 1 DAY)
         ORDER BY trial_ends_at ASC LIMIT 5
       `);
       (expiringTrials || []).forEach(t => {
@@ -440,6 +480,7 @@ router.get('/tenants', verifySuperAdmin, async (req, res) => {
         s.max_users,
         s.price_monthly,
         s.price_yearly,
+        s.currency AS billing_currency,
         s.current_period_end,
         s.trial_end AS sub_trial_end,
         s.stripe_customer_id,
@@ -600,6 +641,23 @@ router.get('/tenants/:id', verifySuperAdmin, async (req, res) => {
     // If no modules explicitly set, default to all modules enabled
     const tAllowedModules = tSettings.allowed_modules || DEFAULT_MODULE_IDS;
 
+    // A limited super admin (lib/super-admin-scope.js): the company's own details only, no settings (they can hold
+    // connection keys) and nothing about money from the subscription
+    if (req.saScope?.limited) {
+      const t = tenants[0];
+      const sub = subscription?.[0];
+      const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && o[k] !== undefined).map((k) => [k, o[k]]));
+      return res.json({
+        tenant: {
+          ...pick(t, ['id', 'name', 'company_name', 'slug', 'email', 'phone', 'city', 'country', 'industry', 'logo_url',
+            'timezone', 'created_at', 'trial_ends_at', 'user_count', 'active_users']),
+          allowed_modules: tAllowedModules, settings: {}, max_users: sub?.max_users || 10, plan: sub?.plan || 'trial',
+        },
+        users: users || [],
+        subscription: sub ? pick(sub, ['id', 'plan', 'max_users', 'trial_end']) : null, // no status: past_due is payment state
+      });
+    }
+
     res.json({
       tenant: { ...tenants[0], allowed_modules: tAllowedModules, settings: tSettings, max_users: subscription?.[0]?.max_users || 10, plan: subscription?.[0]?.plan || 'trial' },
       users: users || [],
@@ -676,14 +734,17 @@ router.post('/tenants/:id/toggle-status', verifySuperAdmin, async (req, res) => 
 
     await execute('UPDATE tenants SET status = ? WHERE id = ?', [status, tenantId]);
 
+    // A manual suspension or reactivation clears past_due_since, so a later
+    // Stripe payment can't lift a suspension the admin placed.
+    await ensureBillingSchema();
     if (status === 'suspended') {
       await execute('UPDATE users SET is_active = 0 WHERE tenant_id = ?', [tenantId]);
       // Also suspend their subscription
-      await execute("UPDATE subscriptions SET status = 'suspended' WHERE tenant_id = ? AND status IN ('active','trialing')", [tenantId]);
+      await execute("UPDATE subscriptions SET status = 'suspended', past_due_since = NULL WHERE tenant_id = ? AND status IN ('active','trialing')", [tenantId]);
     } else if (status === 'active') {
       await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [tenantId]);
       // Reactivate their subscription
-      await execute("UPDATE subscriptions SET status = 'active' WHERE tenant_id = ? AND status = 'suspended'", [tenantId]);
+      await execute("UPDATE subscriptions SET status = 'active', past_due_since = NULL WHERE tenant_id = ? AND status = 'suspended'", [tenantId]);
     }
 
     console.log(`[SuperAdmin] Tenant ${tenantId} status → ${status}`);
@@ -703,7 +764,7 @@ router.post('/tenants/:id/send-payment-reminder', verifySuperAdmin, async (req, 
     const [tenant] = await query(
       `SELECT t.id, t.name, t.email, t.status,
               s.status AS sub_status, s.plan, s.billing_cycle,
-              s.price_monthly, s.price_yearly, s.current_period_end,
+              s.price_monthly, s.price_yearly, s.current_period_end, s.currency,
               GREATEST(DATEDIFF(NOW(), COALESCE(s.current_period_end, s.updated_at)), 1) AS days_past_due
        FROM tenants t
        LEFT JOIN subscriptions s
@@ -719,21 +780,22 @@ router.post('/tenants/:id/send-payment-reminder', verifySuperAdmin, async (req, 
     const amount = tenant.billing_cycle === 'yearly' ? tenant.price_yearly : tenant.price_monthly;
     const daysPastDue = Number(tenant.days_past_due) || 0;
 
-    const branding = await getTenantBranding(tenantId);
+    const branding = trasealloBranding(); // Traseallo's own billing email
     const html = buildEmailTemplate(branding, `
-      <h2 style="color:#dc2626;">Action Required: Update Your Payment</h2>
+      <h2>Please update your payment</h2>
       <p>Hi <strong>${tenant.name}</strong>,</p>
-      <p>This is a reminder from the Traseallo team — your ${tenant.sub_status === 'past_due' ? 'subscription payment has failed' : 'subscription needs attention'}.</p>
-      ${tenant.plan ? `<p><strong>Plan:</strong> ${planLabel} (${periodLabel})${amount ? ` — <strong>AED ${Number(amount).toFixed(2)}</strong>` : ''}</p>` : ''}
+      <p>A reminder from the Traseallo team: ${tenant.sub_status === 'past_due' ? 'your last subscription payment did not go through' : 'your subscription needs attention'}.</p>
+      ${tenant.plan ? `<p><strong>Plan:</strong> ${planLabel} (${periodLabel})${amount ? `, <strong>${tenant.currency || 'AED'} ${Number(amount).toFixed(2)}</strong>` : ''}</p>` : ''}
       ${daysPastDue > 0 ? `<p><strong>Days past due:</strong> ${daysPastDue}</p>` : ''}
       <p>Please update your payment method to keep your account active:</p>
-      <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Update Payment Method</a>
-      <p style="margin-top:20px;color:#6b7280;">Need help? Contact us at info@traseallo.com</p>
+      <a href="https://dispatch.traseallo.com/settings?tab=subscription" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:600;">Update payment</a>
+      <p>Need help? Reply to this email or write to support@traseallo.com.</p>
     `);
     await sendEmail({
       to: tenant.email,
-      subject: `🔴 Action Required — Update your Traseallo payment (${tenant.name})`,
-      html
+      subject: `Action needed: update your Traseallo payment (${tenant.name})`,
+      html,
+      sender: 'support',
     });
     console.log(`[SuperAdmin] Sent manual payment reminder to tenant ${tenantId} (${tenant.email})`);
     res.json({ success: true, message: `Reminder email sent to ${tenant.email}` });
@@ -756,7 +818,7 @@ router.get('/tenants/:id/billing-history', verifySuperAdmin, async (req, res) =>
     if (!tenant) return res.status(404).json({ success: false, error: 'Tenant not found' });
 
     const [sub] = await query(
-      `SELECT id, plan, billing_cycle, status, price_monthly, price_yearly,
+      `SELECT id, plan, billing_cycle, status, price_monthly, price_yearly, currency,
               trial_end, current_period_start, current_period_end, created_at
        FROM subscriptions
        WHERE tenant_id = ?
@@ -781,7 +843,9 @@ router.get('/tenants/:id/billing-history', verifySuperAdmin, async (req, res) =>
     const unitPrice = cycle === 'yearly'
       ? Number(sub?.price_yearly || 0)
       : Number(sub?.price_monthly || 0);
-    const currency = tenant.currency || 'AED';
+    // The subscription's own billing currency (price_monthly/price_yearly are in it). Never
+    // tenants.currency: that's the currency the tenant runs its own deliveries in.
+    const currency = sub?.currency || 'AED';
 
     let anchor = sub?.trial_end ? new Date(sub.trial_end)
                : sub?.created_at ? new Date(sub.created_at)
@@ -870,16 +934,22 @@ router.get('/tenants/:id/billing-history', verifySuperAdmin, async (req, res) =>
   }
 });
 
-// POST /super-admin/tenants/:id/extend-trial — extend a tenant's trial
+// POST /super-admin/tenants/:id/extend-trial — extend a tenant's trial by { days } or { hours }
 router.post('/tenants/:id/extend-trial', verifySuperAdmin, async (req, res) => {
   try {
     const tenantId = req.params.id;
-    const { days } = req.body;
-    const extensionDays = parseInt(days, 10);
+    const { days, hours } = req.body;
+    const inHours = hours !== undefined;
+    const amount = parseInt(inHours ? hours : days, 10);
 
-    if (!extensionDays || extensionDays < 1 || extensionDays > 90) {
+    if (inHours && (!amount || amount < 1 || amount > 90 * 24)) {
+      return res.status(400).json({ success: false, message: `Hours must be between 1 and ${90 * 24}` });
+    }
+    if (!inHours && (!amount || amount < 1 || amount > 90)) {
       return res.status(400).json({ success: false, message: 'Days must be between 1 and 90' });
     }
+    const extensionHours = inHours ? amount : amount * 24;
+    const extensionLabel = `${amount} ${inHours ? 'hour' : 'day'}${amount === 1 ? '' : 's'}`;
 
     // Get current subscription
     const [sub] = await query(
@@ -890,15 +960,24 @@ router.post('/tenants/:id/extend-trial', verifySuperAdmin, async (req, res) => {
     if (!sub) {
       return res.status(404).json({ success: false, message: 'No subscription found for this tenant' });
     }
+    // A limited super admin adds trial days only to a company on a trial or whose trial ended: on a paid plan this would
+    // turn the subscription into a trial, which is billing (lib/super-admin-scope.js)
+    if (req.saScope?.limited) {
+      const [p] = await query('SELECT s.plan, t.status AS tenant_status FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id WHERE s.id = ?', [sub.id]);
+      const onTrial = ['trialing', 'trial_expired'].includes(sub.status) || p?.plan === 'trial' || ['trial', 'trial_expired'].includes(p?.tenant_status);
+      if (!onTrial || ['active', 'past_due'].includes(sub.status) && p?.plan !== 'trial') {
+        return res.status(403).json({ success: false, message: 'This company is on a plan, not a trial.', code: 'SA_LIMITED' });
+      }
+    }
 
     // Calculate new trial_end: extend from current trial_end or from NOW if expired
     const baseDate = sub.trial_end && new Date(sub.trial_end) > new Date() 
       ? new Date(sub.trial_end) 
       : new Date();
-    const newTrialEnd = new Date(baseDate);
-    newTrialEnd.setDate(newTrialEnd.getDate() + extensionDays);
+    const newTrialEnd = new Date(baseDate.getTime() + extensionHours * 60 * 60 * 1000);
 
-    const newTotalDays = (sub.trial_days || 7) + extensionDays;
+    // trial_days counts whole days, so a few extra hours move the end time but not this total
+    const newTotalDays = (Number(sub.trial_days) || TRIAL_DAYS) + Math.floor(extensionHours / 24);
 
     await execute(
       `UPDATE subscriptions 
@@ -916,11 +995,11 @@ router.post('/tenants/:id/extend-trial', verifySuperAdmin, async (req, res) => {
     // Reactivate users if they were deactivated
     await execute('UPDATE users SET is_active = 1 WHERE tenant_id = ?', [tenantId]);
 
-    console.log(`[SuperAdmin] Extended trial for tenant ${tenantId} by ${extensionDays} days → ends ${newTrialEnd.toISOString()}`);
+    console.log(`[SuperAdmin] Extended trial for tenant ${tenantId} by ${extensionLabel} → ends ${newTrialEnd.toISOString()}`);
 
     res.json({
       success: true,
-      message: `Trial extended by ${extensionDays} days`,
+      message: `Trial extended by ${extensionLabel}`,
       trial_end: newTrialEnd,
       total_trial_days: newTotalDays,
     });
@@ -1037,107 +1116,28 @@ router.post('/tenants/:id/send-welcome-email', verifySuperAdmin, async (req, res
     );
     if (!owner) return res.status(404).json({ success: false, message: 'No owner user found for this tenant' });
 
-    const trialEnd = tenant.trial_ends_at ? new Date(tenant.trial_ends_at) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    const trialDays = Math.max(1, Math.ceil((trialEnd - new Date()) / (1000 * 60 * 60 * 24)));
-    const trialEndFormatted = trialEnd.toLocaleDateString('en-AE', { year: 'numeric', month: 'long', day: 'numeric' });
+    // The trial's own length and end (a resend mid-trial must not call it a "2-day" trial)
+    const [trialSub] = await query(
+      `SELECT trial_days, trial_end FROM subscriptions WHERE tenant_id = ? AND plan = 'trial' ORDER BY id DESC LIMIT 1`,
+      [tenantId]
+    );
+    const storedTrialEnd = trialSub?.trial_end || tenant.trial_ends_at;
+    const trialEnd = storedTrialEnd ? new Date(storedTrialEnd) : trialEndFrom(new Date());
+    const trialDays = Number(trialSub?.trial_days)
+      || Math.max(1, Math.ceil((trialEnd - new Date()) / (1000 * 60 * 60 * 24)));
     const frontendUrl = process.env.FRONTEND_URL || config.frontendUrl || 'https://dispatch.traseallo.com';
-    const loginUrl = `${frontendUrl}/login`;
 
-    const cidLogo = getLogoCidAttachment();
-    const html = `<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body style="margin:0;padding:0;background:#f4f6f9;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
-  <table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f9;padding:40px 16px;">
-    <tr><td align="center">
-      <table width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;">
-        <tr>
-          <td align="center" style="padding:0 0 28px;">
-            <table cellpadding="0" cellspacing="0" style="display:inline-table;">
-              <tr>
-                <td style="background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;
-                           box-shadow:0 2px 12px rgba(0,0,0,0.08);padding:14px 28px;text-align:center;">
-                  <img src="${cidLogo.src}" alt="Traseallo" height="44"
-                       style="display:block;height:44px;width:auto;max-width:220px;" />
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>
-        <tr>
-          <td style="background:#ffffff;border-radius:16px;border:1px solid #e2e8f0;
-                     box-shadow:0 4px 24px rgba(0,0,0,0.06);overflow:hidden;">
-            <table width="100%" cellpadding="0" cellspacing="0">
-              <tr><td style="height:6px;font-size:0;line-height:0;" bgcolor="#f97316">&nbsp;</td></tr>
-            </table>
-            <table width="100%" cellpadding="0" cellspacing="0">
-              <tr>
-                <td style="padding:40px 40px 32px;">
-                  <h1 style="margin:0 0 4px;font-size:24px;font-weight:700;color:#111827;">Welcome to Traseallo! &#128640;</h1>
-                  <p style="margin:0 0 24px;font-size:15px;color:#6b7280;">Your ${trialDays}-day free trial has started</p>
-
-                  <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:20px;margin-bottom:24px;">
-                    <p style="margin:0 0 4px;font-size:13px;color:#1e40af;font-weight:600;">&#127881; TRIAL DETAILS</p>
-                    <table cellpadding="0" cellspacing="0" style="width:100%;margin-top:8px;">
-                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;width:120px;">Company</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${tenant.name}</td></tr>
-                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Admin</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${owner.full_name}</td></tr>
-                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Trial Period</td><td style="padding:4px 0;font-size:14px;color:#111827;font-weight:600;">${trialDays} days</td></tr>
-                      <tr><td style="padding:4px 0;font-size:14px;color:#475569;">Expires On</td><td style="padding:4px 0;font-size:14px;color:#dc2626;font-weight:700;">${trialEndFormatted}</td></tr>
-                    </table>
-                  </div>
-
-                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 16px;">
-                    Hi <strong>${owner.full_name}</strong>, your workspace <strong>${tenant.name}</strong> has been created!
-                  </p>
-                  <p style="font-size:15px;color:#374151;line-height:1.7;margin:0 0 24px;">
-                    During your trial, you have <strong>full access</strong> to all features — create orders, add drivers, manage dispatch,
-                    use live map, generate reports, and more.
-                  </p>
-
-                  <table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 8px;">
-                    <tr><td align="center">
-                      <table cellpadding="0" cellspacing="0" style="border-radius:10px;" bgcolor="#f97316">
-                        <tr>
-                          <td align="center" style="padding:14px 44px;border-radius:10px;" bgcolor="#f97316">
-                            <a href="${loginUrl}" style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;font-family:'Segoe UI',Helvetica,Arial,sans-serif;">
-                              Log In to Your Dashboard &#8594;
-                            </a>
-                          </td>
-                        </tr>
-                      </table>
-                    </td></tr>
-                  </table>
-
-                  <p style="margin:24px 0 0;font-size:13px;color:#6b7280;text-align:center;">
-                    Need help? Contact us at <a href="mailto:info@trasealla.com" style="color:#f97316;">info@trasealla.com</a>
-                    or WhatsApp <a href="https://wa.me/971503920037" style="color:#f97316;">+971 50 392 0037</a>
-                  </p>
-                </td>
-              </tr>
-            </table>
-            <table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #f1f5f9;">
-              <tr>
-                <td style="padding:20px 40px;text-align:center;">
-                  <p style="margin:0;font-size:12px;color:#9ca3af;">
-                    ${new Date().getFullYear()} &copy; Trasealla Solutions. All rights reserved.
-                  </p>
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>
-      </table>
-    </td></tr>
-  </table>
-</body>
-</html>`;
-
+    // The same welcome as the signup sends (email kit, Figma 290:9)
+    const [tz] = await query('SELECT timezone FROM tenants WHERE id = ?', [tenantId]).catch(() => []);
+    const welcome = welcomeEmail({
+      adminName: owner.full_name, companyName: tenant.name, email: owner.email, trialDays, trialEnd,
+      dispatchUrl: `${frontendUrl}/dispatch`, timeZone: tz?.timezone || undefined,
+    });
     const result = await sendEmail({
       to: owner.email,
-      subject: `Welcome to Traseallo — Your ${trialDays}-Day Free Trial Has Started`,
-      html,
+      subject: welcome.subject,
+      html: welcome.html,
       fromName: 'Traseallo',
-      attachments: [cidLogo.attachment],
     });
 
     if (result.success) {
@@ -1227,6 +1227,8 @@ router.post('/tenants/:id/users', verifySuperAdmin, async (req, res) => {
     if (!full_name || !username || !email || !password) {
       return res.status(400).json({ success: false, message: 'Name, username, email, and password are required' });
     }
+    const pw = validatePassword(password);
+    if (!pw.ok) return res.status(400).json({ success: false, message: pw.message });
 
     // Check tenant exists
     const [tenant] = await query('SELECT id, name FROM tenants WHERE id = ?', [tenantId]);
@@ -1236,7 +1238,7 @@ router.post('/tenants/:id/users', verifySuperAdmin, async (req, res) => {
     const [sub] = await query('SELECT max_users, plan FROM subscriptions WHERE tenant_id = ? AND status = "active" ORDER BY id DESC LIMIT 1', [tenantId]);
     const maxUsers = sub?.max_users || 5;
     const currentPlan = sub?.plan || 'starter';
-    const [countRow] = await query('SELECT COUNT(*) as cnt FROM users WHERE tenant_id = ? AND is_active = 1', [tenantId]);
+    const [countRow] = await query(`SELECT COUNT(*) as cnt FROM users u WHERE u.tenant_id = ? AND ${seatUsersSql('u')}`, [tenantId]); // merchant logins and deactivated drivers aren't seats
     const currentUsers = countRow?.cnt || 0;
 
     if (currentUsers >= maxUsers) {
@@ -1262,7 +1264,7 @@ router.post('/tenants/:id/users', verifySuperAdmin, async (req, res) => {
       return res.status(409).json({ success: false, message: 'A user with this username or email already exists in this tenant' });
     }
 
-    const hash = await bcrypt.hash(password, 10);
+    const hash = await bcrypt.hash(password, 12);
     const result = await execute(
       `INSERT INTO users (tenant_id, full_name, username, email, phone, password, role, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
       [tenantId, full_name, username, email, phone || null, hash, role || 'dispatcher']
@@ -1426,6 +1428,15 @@ router.post('/tenants/:id/impersonate', verifySuperAdmin, async (req, res) => {
       { expiresIn: '2h' }
     );
 
+    // The dashboard reads the auth_token cookie before the Authorization header, so set it too: otherwise a browser
+    // already signed in to another company would open that company instead (super admin console, SA-D10)
+    res.cookie('auth_token', token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      maxAge: 2 * 60 * 60 * 1000,
+    });
+
     res.json({
       token,
       user: {
@@ -1495,9 +1506,11 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
 
     const tenantId = result.insertId;
 
-    // Create default admin user for the tenant (unique username/email per tenant)
+    // Create default admin user for the tenant (unique username/email per tenant).
+    // Random initial password (was a shared 'Admin@123' anyone could guess).
     const adminUsername = `admin_${tenantSlug}`;
-    const adminHash = await bcrypt.hash('Admin@123', 10);
+    const adminPassword = generateTempPassword();
+    const adminHash = await bcrypt.hash(adminPassword, 12);
     await execute(
       `INSERT INTO users (tenant_id, full_name, username, email, password, role, is_active, is_owner) VALUES (?, ?, ?, ?, ?, 'admin', TRUE, TRUE)`,
       [tenantId, `${name} Admin`, adminUsername, email, adminHash]
@@ -1521,7 +1534,7 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
         const loginUrl = config.frontendUrl + '/login';
         const bodyHtml = `
           <p>Hi <strong>${name} Admin</strong>,</p>
-          <p>Your tenant <strong>${name}</strong> has been created on <strong>Trasealla Solutions</strong>. You can now log in and start managing your delivery operations.</p>
+          <p>Your tenant <strong>${name}</strong> is ready on <strong>Traseallo</strong>. Sign in and start running your deliveries.</p>
           <table cellpadding="0" cellspacing="0" style="margin:16px 0 20px;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;width:100%;">
             <tr style="background:#f8fafc;">
               <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Tenant</td>
@@ -1533,81 +1546,189 @@ router.post('/tenants', verifySuperAdmin, async (req, res) => {
             </tr>
             <tr style="background:#f8fafc;">
               <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;border-bottom:1px solid #e2e8f0;">Password</td>
-              <td style="padding:10px 16px;color:#111827;font-size:14px;font-family:'Courier New',monospace;border-bottom:1px solid #e2e8f0;">Admin@123</td>
+              <td style="padding:10px 16px;color:#111827;font-size:14px;font-family:'Courier New',monospace;border-bottom:1px solid #e2e8f0;">${adminPassword}</td>
             </tr>
             <tr>
               <td style="padding:10px 16px;font-weight:600;color:#475569;font-size:13px;">Plan</td>
               <td style="padding:10px 16px;color:#111827;font-size:14px;">${ { starter: 'Starter', professional: 'Growth', enterprise: 'Enterprise', self_hosted: 'Self-Hosted' }[safePlan] || safePlan }</td>
             </tr>
           </table>
-          <p style="color:#ef4444;font-size:13px;">&#9888; Please change your password after your first login for security.</p>
+          <p style="color:#ef4444;font-size:13px;">Please change your password after your first login for security.</p>
         `;
         sendNotificationEmail({
           to: email,
-          subject: `Welcome to Traseallo — Your Tenant "${name}" is Ready!`,
-          title: 'Welcome to Trasealla Solutions!',
+          subject: `Welcome to Traseallo: ${name} is ready`,
+          title: 'Welcome to Traseallo',
           body: bodyHtml,
-          ctaText: 'Login Now',
+          ctaText: 'Sign in',
           ctaUrl: loginUrl,
           tenantId: tenantId,
+          brand: 'traseallo', // Traseallo's own welcome: Traseallo's look and name
+          sender: 'support', // Traseallo's own welcome: replies go to support, not to the new company
         }).catch(err => console.error('Tenant welcome email failed:', err.message));
       } catch (emailErr) {
         console.error('Tenant welcome email setup error:', emailErr.message);
       }
     }
 
-    res.status(201).json({ tenant: newTenant[0], defaultPassword: 'Admin@123' });
+    // The initial password is only delivered by email (the owner can also use "Forgot password"),
+    // so it isn't echoed back here where it would end up in network logs.
+    res.status(201).json({ tenant: newTenant[0] });
   } catch (error) {
     console.error('Create tenant error:', error);
     res.status(500).json({ error: 'Failed to create tenant' });
   }
 });
 
-// DELETE tenant
+// Tenant purge steps, child tables first. `needs` lists the table.column pairs a statement filters on;
+// a step is skipped (and reported) when this database lacks one of them. This is checked up front,
+// never by swallowing errors, so any real failure aborts the whole transaction.
+const TENANT_DELETE_STEPS = [
+  { needs: ['ticket_replies.ticket_id', 'support_tickets.tenant_id'], sql: 'DELETE FROM ticket_replies WHERE ticket_id IN (SELECT id FROM support_tickets WHERE tenant_id = ?)' },
+  { needs: ['support_tickets.tenant_id'], sql: 'DELETE FROM support_tickets WHERE tenant_id = ?' },
+  { needs: ['invoice_items.invoice_id', 'invoices.tenant_id'], sql: 'DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE tenant_id = ?)' },
+  { needs: ['invoices.tenant_id'], sql: 'DELETE FROM invoices WHERE tenant_id = ?' },
+  { needs: ['recurring_invoices.tenant_id'], sql: 'DELETE FROM recurring_invoices WHERE tenant_id = ?' },
+  { needs: ['packages.order_id', 'orders.tenant_id'], sql: 'DELETE FROM packages WHERE order_id IN (SELECT id FROM orders WHERE tenant_id = ?)' },
+  // order_status_logs has no tenant_id column; its rows hang off the order
+  { needs: ['order_status_logs.order_id', 'orders.tenant_id'], sql: 'DELETE FROM order_status_logs WHERE order_id IN (SELECT id FROM orders WHERE tenant_id = ?)' },
+  { needs: ['orders.tenant_id'], sql: 'DELETE FROM orders WHERE tenant_id = ?' },
+  { needs: ['drivers.tenant_id'], sql: 'DELETE FROM drivers WHERE tenant_id = ?' },
+  // FK client_id -> clients(id) has no ON DELETE action, so these rows would block the clients delete
+  { needs: ['client_saved_addresses.client_id', 'clients.tenant_id'], sql: 'DELETE FROM client_saved_addresses WHERE client_id IN (SELECT id FROM clients WHERE tenant_id = ?)' },
+  { needs: ['clients.tenant_id'], sql: 'DELETE FROM clients WHERE tenant_id = ?' },
+  { needs: ['zones.tenant_id'], sql: 'DELETE FROM zones WHERE tenant_id = ?' },
+  { needs: ['pricing_rules.tenant_id'], sql: 'DELETE FROM pricing_rules WHERE tenant_id = ?' },
+  { needs: ['roles.tenant_id'], sql: 'DELETE FROM roles WHERE tenant_id = ?' },
+  { needs: ['notifications.tenant_id'], sql: 'DELETE FROM notifications WHERE tenant_id = ?' },
+  { needs: ['audit_logs.tenant_id'], sql: 'DELETE FROM audit_logs WHERE tenant_id = ?' },
+  { needs: ['tenant_branding.tenant_id'], sql: 'DELETE FROM tenant_branding WHERE tenant_id = ?' },
+  { needs: ['pregenerated_tokens.tenant_id'], sql: 'DELETE FROM pregenerated_tokens WHERE tenant_id = ?' },
+  { needs: ['api_keys.tenant_id'], sql: 'DELETE FROM api_keys WHERE tenant_id = ?' },
+  { needs: ['platform_invoices.tenant_id'], sql: 'DELETE FROM platform_invoices WHERE tenant_id = ?' },
+  { needs: ['wallet_transactions.wallet_id', 'wallets.tenant_id'], sql: 'DELETE FROM wallet_transactions WHERE wallet_id IN (SELECT id FROM wallets WHERE tenant_id = ?)' },
+  { needs: ['wallets.tenant_id'], sql: 'DELETE FROM wallets WHERE tenant_id = ?' },
+  { needs: ['payment_links.tenant_id'], sql: 'DELETE FROM payment_links WHERE tenant_id = ?' },
+  { needs: ['users.tenant_id'], sql: 'DELETE FROM users WHERE tenant_id = ?' },
+  { needs: ['subscriptions.tenant_id'], sql: 'DELETE FROM subscriptions WHERE tenant_id = ?' },
+];
+
+// DELETE tenant — manual and deliberate only (tenant data is never deleted automatically).
+// Body: { confirm_name } must equal the tenant's current name. All deletes run in one transaction,
+// so any failure rolls back and leaves the tenant fully intact instead of half-purged.
 router.delete('/tenants/:id', verifySuperAdmin, async (req, res) => {
+  // verifySuperAdmin also admits 'support' platform users; only the super_admin role may delete a tenant
+  if (req.superAdmin?.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Only a platform user with the super_admin role can delete tenants. Nothing was deleted.' });
+  }
+
+  let conn;
   try {
-    const tenantId = req.params.id;
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+
+    // Lock the tenant row so the name check and the purge see the same tenant
+    const [rows] = await conn.query('SELECT id, name, status, settings FROM tenants WHERE id = ? FOR UPDATE', [req.params.id]);
+    const tenant = rows[0];
+    const reject = async (status, error) => {
+      await conn.rollback();
+      return res.status(status).json({ error });
+    };
+    if (!tenant) return reject(404, 'Tenant not found');
 
     // Prevent deleting the platform owner
-    const tenant = await query('SELECT settings FROM tenants WHERE id = ?', [tenantId]);
-    if (tenant[0]?.settings) {
-      const settings = typeof tenant[0].settings === 'string' ? JSON.parse(tenant[0].settings) : tenant[0].settings;
+    if (tenant.settings) {
+      const settings = typeof tenant.settings === 'string' ? JSON.parse(tenant.settings) : tenant.settings;
       if (settings.isPlatformOwner) {
-        return res.status(403).json({ error: 'Cannot delete the platform owner tenant' });
+        return reject(403, 'Cannot delete the platform owner tenant');
       }
     }
 
-    // Cascade-delete all tenant data (child tables first)
-    try { await execute('DELETE FROM ticket_replies WHERE ticket_id IN (SELECT id FROM support_tickets WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM support_tickets WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM invoices WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM recurring_invoices WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM packages WHERE order_id IN (SELECT id FROM orders WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM order_status_logs WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    await execute('DELETE FROM orders WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM drivers WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM clients WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM zones WHERE tenant_id = ?', [tenantId]);
-    try { await execute('DELETE FROM pricing_rules WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM roles WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM notifications WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM audit_logs WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM tenant_branding WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM pregenerated_tokens WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM api_keys WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM platform_invoices WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM wallet_transactions WHERE wallet_id IN (SELECT id FROM wallets WHERE tenant_id = ?)', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM wallets WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    try { await execute('DELETE FROM payment_links WHERE tenant_id = ?', [tenantId]); } catch(e) {}
-    await execute('DELETE FROM users WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM subscriptions WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM tenants WHERE id = ?', [tenantId]);
+    // sanitizeBody (index.js) runs every body string through xss() + trim(), so a correctly typed name
+    // arrives as sanitize(name); accept that as well as the trimmed name itself.
+    const confirmName = typeof req.body?.confirm_name === 'string' ? req.body.confirm_name.trim() : '';
+    const currentName = String(tenant.name ?? '').trim();
+    if (!confirmName) {
+      return reject(400, 'confirm_name is required: type the tenant name exactly to confirm deletion. Nothing was deleted.');
+    }
+    if (!currentName || (confirmName !== currentName && confirmName !== sanitize(currentName))) {
+      return reject(400, 'confirm_name does not match the tenant name. Nothing was deleted.');
+    }
 
+    const tenantId = tenant.id;
+    const [columnRows] = await conn.query(
+      "SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS col FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+    );
+    const existingColumns = new Set(columnRows.map(r => r.col));
+
+    // Deleting the rows does not cancel anything in Stripe; keep the ids in the audit trail so a
+    // subscription that is still live can be found and cancelled there.
+    let stripeRefs = [];
+    if (['subscriptions.tenant_id', 'subscriptions.status', 'subscriptions.stripe_customer_id', 'subscriptions.stripe_subscription_id'].every(c => existingColumns.has(c))) {
+      [stripeRefs] = await conn.query(
+        `SELECT id, status, stripe_customer_id, stripe_subscription_id FROM subscriptions
+         WHERE tenant_id = ? AND (stripe_customer_id IS NOT NULL OR stripe_subscription_id IS NOT NULL)`,
+        [tenantId]
+      );
+    }
+
+    const deleted = {};
+    const skipped = [];
+    for (const step of TENANT_DELETE_STEPS) {
+      const table = step.needs[0].split('.')[0];
+      if (!step.needs.every(c => existingColumns.has(c))) {
+        skipped.push(table);
+        continue;
+      }
+      const [result] = await conn.query(step.sql, [tenantId]);
+      if (result.affectedRows) deleted[table] = (deleted[table] || 0) + result.affectedRows;
+    }
+    const [tenantResult] = await conn.query('DELETE FROM tenants WHERE id = ?', [tenantId]);
+    if (tenantResult.affectedRows !== 1) throw new Error(`Expected to delete 1 tenant row, deleted ${tenantResult.affectedRows}`);
+
+    await conn.commit();
+
+    const auditDetails = {
+      name: tenant.name,
+      status: tenant.status,
+      deleted_by: req.superAdmin?.username || null,
+      rows_deleted: deleted,
+      skipped_tables: skipped,
+      stripe: stripeRefs.map(s => ({ ...s })),
+    };
+    // Plain log line too, so the pm2 logs keep a record even if the sa_audit_logs insert fails
+    console.log(`[SuperAdmin] Tenant ${tenantId} deleted by super admin ${req.superAdmin?.id}:`, JSON.stringify(auditDetails));
+    await logAudit(req, 'tenant_delete', 'tenant', tenantId, auditDetails);
     res.json({ success: true, message: 'Tenant deleted' });
   } catch (error) {
     console.error('Delete tenant error:', error);
-    res.status(500).json({ error: 'Failed to delete tenant' });
+    if (conn) {
+      try {
+        await conn.rollback();
+      } catch (rollbackError) {
+        // A connection that can't roll back is dropped; MySQL rolls back the open transaction on disconnect
+        console.error('Delete tenant rollback error:', rollbackError);
+        conn.destroy();
+        conn = null;
+      }
+    }
+    if (!res.headersSent) {
+      // Re-read the tenant row so the reply says what actually happened (e.g. a connection lost during COMMIT)
+      let stillExists = null;
+      try {
+        stillExists = (await query('SELECT id FROM tenants WHERE id = ?', [req.params.id])).length > 0;
+      } catch (checkError) {
+        console.error('Delete tenant re-check error:', checkError);
+      }
+      const message = stillExists === true
+        ? 'Failed to delete tenant. Nothing was deleted: the transaction was rolled back and the tenant is still there.'
+        : stillExists === false
+          ? 'The delete reported an error, but the tenant no longer exists. Refresh the tenant list to check.'
+          : 'Failed to delete tenant. The transaction was rolled back; refresh the page to verify.';
+      res.status(500).json({ error: message, code: error.code });
+    }
+  } finally {
+    conn?.release();
   }
 });
 
@@ -1642,7 +1763,7 @@ router.get('/analytics', verifySuperAdmin, async (req, res) => {
         SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
         SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
         SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled,
-        SUM(CASE WHEN status = 'in_transit' OR status = 'picked_up' THEN 1 ELSE 0 END) as in_progress,
+        SUM(CASE WHEN status IN ('pickup_assigned', 'picked_up', 'in_transit', 'delivery_assigned', 'out_for_delivery') THEN 1 ELSE 0 END) as in_progress,
         COALESCE(SUM(total_amount), 0) as total_revenue,
         COALESCE(AVG(total_amount), 0) as avg_order_value
       FROM orders
@@ -1727,7 +1848,7 @@ router.get('/settings', verifySuperAdmin, async (req, res) => {
       default_currency: 'AED',
       default_language: 'en',
       max_tenants: '100',
-      trial_days: '14',
+      trial_days: String(TRIAL_DAYS),
       maintenance_mode: 'false',
       allow_registration: 'true',
       smtp_host: '',
@@ -1740,6 +1861,9 @@ router.get('/settings', verifySuperAdmin, async (req, res) => {
     for (const s of settings) {
       result[s.setting_key] = s.setting_value;
     }
+    // Trial length is fixed in code (lib/trial-config.js) to match the "3-day free
+    // trial" copy across the site; any stored value is ignored
+    result.trial_days = String(TRIAL_DAYS);
 
     res.json(result);
   } catch (error) {
@@ -1764,6 +1888,7 @@ router.put('/settings', verifySuperAdmin, async (req, res) => {
     `);
 
     for (const [key, value] of Object.entries(updates)) {
+      if (key === 'trial_days') continue; // fixed in code, see GET above
       await execute(
         `INSERT INTO platform_settings (setting_key, setting_value) VALUES (?, ?)
          ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
@@ -1800,8 +1925,10 @@ router.post('/platform-users', verifySuperAdmin, async (req, res) => {
     if (!username || !email || !password) {
       return res.status(400).json({ error: 'Username, email and password are required' });
     }
+    const pw = validatePassword(password);
+    if (!pw.ok) return res.status(400).json({ error: pw.message });
 
-    const hash = await bcrypt.hash(password, 10);
+    const hash = await bcrypt.hash(password, 12);
     const result = await execute(
       'INSERT INTO super_admins (username, email, password, full_name, role, is_active) VALUES (?, ?, ?, ?, ?, TRUE)',
       [username, email, hash, full_name || username, role]
@@ -1822,7 +1949,9 @@ router.put('/platform-users/:id', verifySuperAdmin, async (req, res) => {
     const { full_name, email, role, is_active, password } = req.body;
 
     if (password) {
-      const hash = await bcrypt.hash(password, 10);
+      const pw = validatePassword(password);
+      if (!pw.ok) return res.status(400).json({ error: pw.message });
+      const hash = await bcrypt.hash(password, 12);
       await execute(
         'UPDATE super_admins SET full_name = COALESCE(?, full_name), email = COALESCE(?, email), role = COALESCE(?, role), is_active = COALESCE(?, is_active), password = ? WHERE id = ?',
         [full_name, email, role, is_active, hash, req.params.id]
@@ -1958,7 +2087,13 @@ router.get('/barcodes/tenant/:tenantId', verifySuperAdmin, async (req, res) => {
     // also fetch tenant name
     const [tenant] = await query('SELECT name FROM tenants WHERE id = ?', [tenantId]);
 
-    res.json({ success: true, data: tokens, tenant_name: tenant?.name || 'Unknown', pagination: { total, page: pg, limit: lim } });
+    // A limited super admin never sees orders (lib/super-admin-scope.js): a used label shows that it was used, not on what.
+    // Its token is gone too: once used it is the order's tracking token, and the public tracking page opens with it.
+    const rows = req.saScope?.limited
+      ? tokens.map(({ order_id, order_number, recipient_name, order_status, ...t }) => (
+        Number(t.is_used) ? { ...t, tracking_token: null, barcode_value: null } : t))
+      : tokens;
+    res.json({ success: true, data: rows, tenant_name: tenant?.name || 'Unknown', pagination: { total, page: pg, limit: lim } });
   } catch (err) {
     console.error('[SuperAdmin] Tenant barcodes error:', err);
     res.status(500).json({ success: false, error: 'Failed to fetch tenant barcodes' });
@@ -2010,8 +2145,9 @@ router.post('/barcodes/tenant/:tenantId/generate', verifySuperAdmin, async (req,
 // DELETE /api/super-admin/barcodes/:id — delete unused token
 router.delete('/barcodes/:id', verifySuperAdmin, async (req, res) => {
   try {
-    const [token] = await query('SELECT id, is_used FROM pregenerated_tokens WHERE id = ?', [req.params.id]);
-    if (!token) return res.status(404).json({ success: false, error: 'Token not found' });
+    const [token] = await query('SELECT id, tenant_id, is_used FROM pregenerated_tokens WHERE id = ?', [req.params.id]);
+    // A limited super admin only deletes labels of their own companies (lib/super-admin-scope.js)
+    if (!token || !inScope(req.saScope, token.tenant_id)) return res.status(404).json({ success: false, error: 'Token not found' });
     if (token.is_used) return res.status(400).json({ success: false, error: 'Cannot delete used token' });
     await execute('DELETE FROM pregenerated_tokens WHERE id = ?', [req.params.id]);
     res.json({ success: true, message: 'Token deleted' });

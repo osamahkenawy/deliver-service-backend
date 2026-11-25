@@ -127,9 +127,9 @@ async function testAuth() {
   const forgotEmpty = await req('POST', '/api/auth/forgot-password', { token: null, body: {} });
   test('Auth', 'Validation', 'Forgot password missing email returns error', forgotEmpty.status === 400, `Got ${forgotEmpty.status}: ${forgotEmpty.data?.message}`);
 
-  // 1.11 - Register tenant missing fields
+  // 1.11 - Old register-tenant signup is switched off (signups use /api/public/signup)
   const regEmpty = await req('POST', '/api/auth/register-tenant', { token: null, body: {} });
-  test('Auth', 'Validation', 'Register tenant missing fields returns 400', regEmpty.status === 400, `Got ${regEmpty.status}`);
+  test('Auth', 'Validation', 'Old register-tenant endpoint returns 410', regEmpty.status === 410, `Got ${regEmpty.status}`);
 
   // 1.12 - Logout
   const logout = await req('POST', '/api/auth/logout');

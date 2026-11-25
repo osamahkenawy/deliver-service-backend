@@ -28,6 +28,10 @@ const pool = mysql.createPool({
   enableKeepAlive: true,
   keepAliveInitialDelay: 0,
   typeCast: typeCast, // Use custom type casting for dates
+  // A plain object bound to `?` becomes the string '[object Object]' instead of being expanded
+  // to `key` = value — otherwise a JSON body like {"token":{"token":1}} turns `WHERE token = ?`
+  // into an always-true comparison. (Arrays, Dates and Buffers are unaffected.)
+  stringifyObjects: true,
 });
 
 // Query helper — uses pool.query (not .execute) to avoid prepared-statement issues
@@ -44,6 +48,65 @@ export async function execute(sql, params = []) {
 }
 
 // Initialize database and tables
+// subscriptions.past_due_since: when a paid subscription first missed a payment.
+// The dunning cron counts days from it, and a later payment only lifts
+// suspensions that carry it (an admin's manual suspension never does).
+let billingSchemaReady = null;
+// true when the column was added, false when it was already there
+const addColumn = (sql) => execute(sql).then(() => true, (err) => {
+  if (err.code === 'ER_DUP_FIELDNAME') return false;
+  throw err;
+});
+async function markLegacyPriceListOnce() {
+  const NAME = 'pricing-v2-legacy-tenants';
+  await execute(
+    `CREATE TABLE IF NOT EXISTS app_migrations (
+       name VARCHAR(100) PRIMARY KEY,
+       ran_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+  );
+  const [done] = await query('SELECT name FROM app_migrations WHERE name = ?', [NAME]);
+  if (done) return;
+  const r = await execute(
+    `UPDATE tenants SET price_list = 'legacy'
+     WHERE price_list IS NULL AND id IN (
+       SELECT tenant_id FROM (
+         SELECT DISTINCT tenant_id FROM subscriptions
+         WHERE stripe_subscription_id IS NOT NULL
+            OR (plan IN ('starter', 'professional', 'growth', 'enterprise') AND status IN ('active', 'past_due', 'suspended'))
+       ) paid
+     )`
+  );
+  await execute('INSERT IGNORE INTO app_migrations (name) VALUES (?)', [NAME]);
+  console.log(`[Billing] pricing v2: ${r?.affectedRows ?? 0} paying accounts keep their prices (tenants.price_list = 'legacy')`);
+}
+
+export function ensureBillingSchema() {
+  billingSchemaReady ||= addColumn('ALTER TABLE subscriptions ADD COLUMN past_due_since DATETIME DEFAULT NULL')
+    // Column just added: rows already past_due keep the clock the dunning cron used
+    // for them (days since the period end), capped at today.
+    .then((added) => added && execute(
+      `UPDATE subscriptions SET past_due_since = LEAST(COALESCE(current_period_end, updated_at), NOW())
+       WHERE status = 'past_due' AND past_due_since IS NULL`
+    ).catch(err => console.error('[Billing] past_due_since backfill failed:', err.message)))
+    // subscriptions.currency: what Stripe bills this subscription in (local-currency billing,
+    // 2026-10-27); price_monthly/price_yearly are in it. Every older row is AED.
+    .then(() => addColumn("ALTER TABLE subscriptions ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'AED'"))
+    // subscriptions.offer_ends_at: when the launch offer coupon on this Stripe subscription ends
+    // (pricing v2, 2026-11-10; lib/plan-pricing.js). Set by syncSubscriptionFromStripe.
+    .then(() => addColumn('ALTER TABLE subscriptions ADD COLUMN offer_ends_at DATETIME DEFAULT NULL'))
+    // tenants.price_list: 'legacy' = paid before pricing v2 and keeps those prices (owner decision D2);
+    // NULL = the regular prices. Filled once (app_migrations 'pricing-v2-legacy-tenants') from the
+    // accounts that had a paid plan at that moment: a Stripe subscription, or a paid plan set by hand.
+    .then(() => addColumn('ALTER TABLE tenants ADD COLUMN price_list VARCHAR(16) DEFAULT NULL'))
+    .then(() => markLegacyPriceListOnce())
+    .catch(err => {
+      billingSchemaReady = null; // try again on the next call (e.g. a lock timeout at startup)
+      throw err;
+    });
+  return billingSchemaReady;
+}
+
 export async function initDatabase() {
   try {
     // Create database if not exists
@@ -101,7 +164,7 @@ async function createTables() {
       language VARCHAR(10) DEFAULT 'en',
       industry VARCHAR(100),
       company_size VARCHAR(50),
-      status ENUM('active', 'trial', 'trial_expired', 'suspended', 'cancelled') DEFAULT 'trial',
+      status ENUM('active', 'trial', 'trial_expired', 'suspended', 'cancelled', 'pending_verification') DEFAULT 'trial',
       trial_ends_at DATETIME,
       settings JSON,
       metadata JSON,
@@ -134,6 +197,7 @@ async function createTables() {
       cancelled_at DATETIME,
       cancel_at_period_end TINYINT(1) DEFAULT 0,
       cancel_at DATETIME DEFAULT NULL,
+      trial_start DATETIME DEFAULT NULL,
       trial_end DATETIME DEFAULT NULL,
       trial_days INT DEFAULT NULL,
       trial_extended TINYINT(1) DEFAULT 0,
@@ -227,6 +291,12 @@ async function runMultiTenantMigrations() {
   try {
     await execute('ALTER TABLE users ADD INDEX idx_password_reset_token (password_reset_token)');
   } catch (e) { /* already exists */ }
+  try { await execute('ALTER TABLE users ADD COLUMN email_verification_token VARCHAR(255) NULL'); } catch (e) {}
+  try { await execute('ALTER TABLE users ADD COLUMN email_verification_expires DATETIME NULL'); } catch (e) {}
+  try { await execute('ALTER TABLE users ADD INDEX idx_email_verification_token (email_verification_token)'); } catch (e) {}
+
+  // ── trial_requests: add pending_verification status for email-verification signup flow ──
+  try { await execute(`ALTER TABLE trial_requests MODIFY COLUMN status ENUM('pending','email_sent','activated','expired','rejected','pending_verification') DEFAULT 'pending'`); } catch (e) {}
 
   // Add pickup_signature_url to orders (separate from recipient signature_url)
   try {
@@ -327,11 +397,53 @@ async function runMultiTenantMigrations() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   } catch (e) { /* exists */ }
 
+  // ── Who moved which driver between zones (lib/driver-zones.js) ──
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS driver_zone_moves (
+      id INT AUTO_INCREMENT PRIMARY KEY, tenant_id INT NOT NULL, driver_id INT NOT NULL,
+      from_zone_id INT DEFAULT NULL, from_zone_name VARCHAR(255) DEFAULT NULL,
+      to_zone_id INT DEFAULT NULL, to_zone_name VARCHAR(255) DEFAULT NULL,
+      type VARCHAR(20) NOT NULL DEFAULT 'move', ends_at DATETIME DEFAULT NULL,
+      reason VARCHAR(255) DEFAULT NULL, moved_by INT DEFAULT NULL,
+      orders_kept INT NOT NULL DEFAULT 0, orders_released INT NOT NULL DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_dzm_driver (tenant_id, driver_id, id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) { console.error('[DB] driver_zone_moves:', e.message); }
+  // A driver's other zones, besides drivers.zone_id (the main one): several zones per driver (Nov 17 2026, lib/driver-zones.js)
+  try {
+    await execute(`CREATE TABLE IF NOT EXISTS driver_zones (
+      tenant_id INT NOT NULL, driver_id INT NOT NULL, zone_id INT NOT NULL,
+      position SMALLINT NOT NULL DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (driver_id, zone_id),
+      INDEX idx_dz_zone (tenant_id, zone_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (e) { console.error('[DB] driver_zones:', e.message); }
+  // A driver covering another zone: where they go back to, and when (UTC)
+  try { await execute(`ALTER TABLE drivers ADD COLUMN return_zone_id INT DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE drivers ADD COLUMN return_at DATETIME DEFAULT NULL`); } catch (e) {}
+  try { await execute(`ALTER TABLE drivers ADD INDEX idx_drivers_return_at (return_at)`); } catch (e) {}
+  // Bicycle is offered in the driver form but the column refused it (release 1.0, Q7). Appending a value
+  // to the end of an ENUM is a metadata only change; run it once, when the value is missing.
+  try {
+    const [col] = await query(
+      `SELECT COLUMN_TYPE AS t FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'drivers' AND COLUMN_NAME = 'vehicle_type'`);
+    if (col && /^enum\(/i.test(col.t) && !/'bicycle'/.test(col.t)) {
+      const values = col.t.slice(5, -1);
+      await execute(`ALTER TABLE drivers MODIFY COLUMN vehicle_type ENUM(${values},'bicycle') DEFAULT 'motorcycle'`);
+      console.log('[DB] drivers.vehicle_type now accepts bicycle');
+    }
+  } catch (e) { console.error('[DB] drivers.vehicle_type bicycle:', e.message); }
+
   // ── Pricing rules: expand client_type to VARCHAR for flexibility ──
   try { await execute(`ALTER TABLE pricing_rules MODIFY COLUMN client_type VARCHAR(30) DEFAULT 'all'`); } catch (e) {}
   // ── Pricing rules: add priority + description columns ──
   try { await execute(`ALTER TABLE pricing_rules ADD COLUMN priority INT DEFAULT 0 AFTER is_active`); } catch (e) {}
   try { await execute(`ALTER TABLE pricing_rules ADD COLUMN description TEXT DEFAULT NULL AFTER priority`); } catch (e) {}
+  // ── Pricing rules for one merchant (their own fee, per zone or for every zone) ──
+  try { await execute(`ALTER TABLE pricing_rules ADD COLUMN client_id INT DEFAULT NULL AFTER client_type`); } catch (e) {}
+  try { await execute(`ALTER TABLE pricing_rules ADD INDEX idx_pricing_rules_client (tenant_id, client_id)`); } catch (e) {}
 
   // ── #64 Distance column on orders ──
   try { await execute(`ALTER TABLE orders ADD COLUMN calculated_distance_km DECIMAL(8,2) DEFAULT NULL`); } catch (e) {}
@@ -375,6 +487,25 @@ async function runMultiTenantMigrations() {
 
   // ── cod_collected_at on orders ──
   try { await execute(`ALTER TABLE orders ADD COLUMN cod_collected_at TIMESTAMP NULL DEFAULT NULL`); } catch (e) {}
+  // Orders delivered from the dashboard were marked collected without a time (Wallet › Collected At blank)
+  try {
+    await execute(
+      `UPDATE orders SET cod_collected_at = delivered_at
+       WHERE payment_method = 'cod' AND cod_collected >= 1 AND cod_collected_at IS NULL AND delivered_at IS NOT NULL`
+    );
+  } catch (e) { console.error('[DB] cod_collected_at backfill:', e.message); }
+  // Orders failed from the dashboard kept the reason only in the status log; Reports reads failure_reason
+  try {
+    await execute(
+      `UPDATE orders o
+       JOIN (SELECT order_id, MAX(id) AS id FROM order_status_logs WHERE status = 'failed' GROUP BY order_id) last_fail
+         ON last_fail.order_id = o.id
+       JOIN order_status_logs l ON l.id = last_fail.id
+       SET o.failure_reason = LEFT(TRIM(l.note), 500)
+       WHERE o.status = 'failed' AND (o.failure_reason IS NULL OR TRIM(o.failure_reason) = '')
+         AND l.note IS NOT NULL AND TRIM(l.note) <> ''`
+    );
+  } catch (e) { console.error('[DB] failure_reason backfill:', e.message); }
 
   // ── #84 Commission rules table ──
   try {
@@ -407,6 +538,8 @@ async function runMultiTenantMigrations() {
 
   // ── #77 Custom delivery fee per merchant
   try { await execute(`ALTER TABLE clients ADD COLUMN custom_delivery_fee DECIMAL(12,2) DEFAULT NULL`); } catch (e) {}
+  // A portal password the courier set: the merchant chooses their own at first sign-in
+  try { await execute(`ALTER TABLE clients ADD COLUMN must_change_password TINYINT(1) NOT NULL DEFAULT 0`); } catch (e) {}
 
   // ── #89 Invoice type (credit note support) ──
   try { await execute(`ALTER TABLE invoices ADD COLUMN invoice_type VARCHAR(20) DEFAULT 'invoice'`); } catch (e) {}
@@ -441,6 +574,9 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE driver_earnings ADD COLUMN deductions DECIMAL(12,2) DEFAULT 0 AFTER bonus`); } catch (e) {}
   try { await execute(`ALTER TABLE driver_earnings ADD COLUMN net_amount DECIMAL(12,2) DEFAULT 0 AFTER deductions`); } catch (e) {}
   try { await execute(`ALTER TABLE driver_earnings ADD COLUMN notes TEXT DEFAULT NULL AFTER status`); } catch (e) {}
+  // Earning types beyond the first four: 'pickup' (pickup commission), and the 'incentive' / 'extra'
+  // the Driver Earnings bonus dialog sends (they failed against the ENUM)
+  try { await execute(`ALTER TABLE driver_earnings MODIFY COLUMN earning_type VARCHAR(20) DEFAULT 'delivery'`); } catch (e) {}
   // Make order_id nullable (bonuses/penalties may not be tied to an order)
   try { await execute(`ALTER TABLE driver_earnings MODIFY COLUMN order_id INT DEFAULT NULL`); } catch (e) {}
 
@@ -484,18 +620,37 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE zones ADD COLUMN center_lat DECIMAL(10,7) DEFAULT NULL AFTER radius`); } catch (e) {}
   try { await execute(`ALTER TABLE zones ADD COLUMN center_lng DECIMAL(10,7) DEFAULT NULL AFTER center_lat`); } catch (e) {}
 
+  // ── Tenants table: add pending_verification to status ENUM for email-verification signup flow ──
+  try { await execute(`ALTER TABLE tenants MODIFY COLUMN status ENUM('active','trial','trial_expired','suspended','cancelled','pending_verification') DEFAULT 'trial'`); } catch (e) {}
+
   // ── Subscriptions table: add trial tracking columns missing from original schema ──
+  try { await execute(`ALTER TABLE subscriptions ADD COLUMN trial_start DATETIME DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE subscriptions ADD COLUMN trial_end DATETIME DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE subscriptions ADD COLUMN trial_days INT DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE subscriptions ADD COLUMN trial_extended TINYINT(1) DEFAULT 0`); } catch (e) {}
+  try { await ensureBillingSchema(); } catch (e) {}
 
   // ── Tenants table: ensure emirate column is VARCHAR (not ENUM) for multi-country support ──
   try { await execute(`ALTER TABLE tenants ADD COLUMN emirate VARCHAR(100) DEFAULT NULL AFTER city`); } catch (e) {}
   try { await execute(`ALTER TABLE tenants MODIFY COLUMN emirate VARCHAR(100) DEFAULT NULL`); } catch (e) {}
+  // tenants.country holds English names ('United Kingdom'; signup sets it since 2026-10-27). An old
+  // migration made it VARCHAR(10): widen it if it's shorter than the CREATE TABLE above (no data loss).
+  try {
+    const [col] = await query(
+      `SELECT CHARACTER_MAXIMUM_LENGTH AS len FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tenants' AND COLUMN_NAME = 'country'`
+    );
+    if (col && Number(col.len) < 100) {
+      await execute(`ALTER TABLE tenants MODIFY COLUMN country VARCHAR(100) DEFAULT 'UAE'`);
+      console.log(`[DB] tenants.country widened from VARCHAR(${col.len}) to VARCHAR(100)`);
+    }
+  } catch (e) { console.error('[DB] tenants.country check failed:', e.message); }
 
   // ── Orders/Clients: ensure emirate columns are VARCHAR for multi-country support ──
   try { await execute(`ALTER TABLE orders MODIFY COLUMN recipient_emirate VARCHAR(100) DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE clients MODIFY COLUMN emirate VARCHAR(100) DEFAULT NULL`); } catch (e) {}
+  // Zones still had the UAE-only ENUM NOT NULL — non-UAE regions (Giza, Ahmadi, …) failed with "Data truncated"
+  try { await execute(`ALTER TABLE zones MODIFY COLUMN emirate VARCHAR(100) DEFAULT NULL`); } catch (e) {}
 
   // ── Orders table: add missing columns used by routes but not in original CREATE TABLE ──
   try { await execute(`ALTER TABLE orders ADD COLUMN recipient_email VARCHAR(255) DEFAULT NULL AFTER recipient_phone`); } catch (e) {}
@@ -503,6 +658,20 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE orders ADD COLUMN returned_at TIMESTAMP NULL AFTER in_transit_at`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN cancelled_at TIMESTAMP NULL AFTER returned_at`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN cod_collected DECIMAL(10,2) DEFAULT 0 AFTER cod_amount`); } catch (e) {}
+  // Order payment methods (lib/payment-methods.js, Velora Nov 16 2026): card, payment_link and bank_transfer added at the
+  // end of the ENUM (instant in MySQL 8); its other values, nullability and default stay as they are
+  for (const t of ['orders', 'packages']) {
+    try {
+      const [c] = await query("SELECT COLUMN_TYPE AS type, IS_NULLABLE AS nul, COLUMN_DEFAULT AS def FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'payment_method'", [t]);
+      if (c && /^enum\(/i.test(c.type) && !/'bank_transfer'/.test(c.type)) {
+        const have = [...c.type.matchAll(/'([^']*)'/g)].map((m) => m[1]);
+        const all = [...have, ...['card', 'payment_link', 'bank_transfer'].filter((v) => !have.includes(v))];
+        const def = c.def == null ? ' DEFAULT NULL' : ` DEFAULT '${String(c.def).replace(/'/g, '')}'`;
+        await execute(`ALTER TABLE ${t} MODIFY COLUMN payment_method ENUM(${all.map((v) => `'${v}'`).join(',')}) ${c.nul === 'NO' ? 'NOT NULL' : 'NULL'}${c.nul === 'NO' && c.def == null ? '' : def}`);
+        console.log(`[DB] ${t}.payment_method now takes card, payment_link and bank_transfer`);
+      }
+    } catch (e) { console.error(`[DB] ${t}.payment_method:`, e.message); }
+  }
 
   // ── MODULE A: Pre-generated barcode tokens (pre-print before order creation) ──
   try {
@@ -546,6 +715,9 @@ async function runMultiTenantMigrations() {
   try { await execute(`ALTER TABLE orders ADD COLUMN pickup_confirmed_at DATETIME DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN pickup_notes TEXT DEFAULT NULL`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN pickup_proof_url VARCHAR(500) DEFAULT NULL`); } catch (e) {}
+  // A pickup driver set on purpose (Dispatch, the Orders bulk bar, an order's page): only then is the
+  // pickup split from the delivery (pickup_driver_id is also left behind by older assign paths)
+  try { await execute(`ALTER TABLE orders ADD COLUMN pickup_driver_explicit TINYINT(1) NOT NULL DEFAULT 0`); } catch (e) {}
 
   // Pickup requests table — detailed tracking of each pickup request
   try {
@@ -583,9 +755,11 @@ async function runMultiTenantMigrations() {
     console.log('pickup_requests table ready');
   } catch (e) { /* exists */ }
 
-  // ── Add 'accepted' to order status ENUMs (workflow: assigned → accepted → picked_up) ──
-  try { await execute(`ALTER TABLE orders MODIFY COLUMN status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled') DEFAULT 'pending'`); } catch (e) {}
-  try { await execute(`ALTER TABLE order_status_logs MODIFY COLUMN status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled') NOT NULL`); } catch (e) {}
+  // ── Order status ENUMs: 'accepted' (assigned → accepted → picked_up), 'out_for_delivery' (after
+  //    in_transit), 'pickup_assigned' and 'delivery_assigned' (lib/order-status.js). This runs on every start: a list without a value in use would
+  //    empty those rows, so a new status is added here too, always at the end (an instant change) ──
+  try { await execute(`ALTER TABLE orders MODIFY COLUMN status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled','out_for_delivery','pickup_assigned','delivery_assigned') DEFAULT 'pending'`); } catch (e) {}
+  try { await execute(`ALTER TABLE order_status_logs MODIFY COLUMN status ENUM('pending','confirmed','assigned','accepted','picked_up','in_transit','delivered','failed','returned','cancelled','out_for_delivery','pickup_assigned','delivery_assigned') NOT NULL`); } catch (e) {}
 
   // ── delivery_photos table for multi-photo proof of delivery ──
   try {
@@ -621,6 +795,113 @@ async function runMultiTenantMigrations() {
   // ── Driver-app enhancements: priority + estimated delivery ──
   try { await execute(`ALTER TABLE orders ADD COLUMN priority ENUM('normal','urgent','express','vip') DEFAULT 'normal'`); } catch (e) {}
   try { await execute(`ALTER TABLE orders ADD COLUMN estimated_delivery_at DATETIME DEFAULT NULL`); } catch (e) {}
+
+  // ── Driver extensions (migrations/2026_04_22_driver_extensions.sql), which production never ran:
+  //    driver documents and their daily expiry check, driver-app refresh tokens, the app version
+  //    gate and phone verification ──
+  const driverExtensionTables = {
+    driver_documents: `
+      CREATE TABLE IF NOT EXISTS driver_documents (
+        id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        tenant_id     BIGINT UNSIGNED NOT NULL,
+        driver_id     BIGINT UNSIGNED NOT NULL,
+        doc_type      ENUM('national_id','license','insurance','registration','other') NOT NULL,
+        file_url      VARCHAR(512) NOT NULL,
+        file_name     VARCHAR(255) DEFAULT NULL,
+        expiry_date   DATE DEFAULT NULL,
+        status        ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+        reviewed_by   BIGINT UNSIGNED DEFAULT NULL,
+        reviewed_at   DATETIME DEFAULT NULL,
+        notes         TEXT DEFAULT NULL,
+        created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_dd_tenant_driver (tenant_id, driver_id),
+        KEY idx_dd_expiry (expiry_date),
+        KEY idx_dd_status (status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+    driver_refresh_tokens: `
+      CREATE TABLE IF NOT EXISTS driver_refresh_tokens (
+        id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        tenant_id     BIGINT UNSIGNED NOT NULL,
+        driver_id     BIGINT UNSIGNED NOT NULL,
+        user_id       BIGINT UNSIGNED DEFAULT NULL,
+        token_hash    CHAR(64) NOT NULL,
+        user_agent    VARCHAR(255) DEFAULT NULL,
+        ip            VARCHAR(64) DEFAULT NULL,
+        expires_at    DATETIME NOT NULL,
+        revoked_at    DATETIME DEFAULT NULL,
+        created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_drt_token (token_hash),
+        KEY idx_drt_driver (driver_id, revoked_at),
+        KEY idx_drt_expires (expires_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+    driver_app_versions: `
+      CREATE TABLE IF NOT EXISTS driver_app_versions (
+        id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        tenant_id       BIGINT UNSIGNED DEFAULT NULL,
+        platform        ENUM('android','ios') NOT NULL,
+        min_version     VARCHAR(32) NOT NULL,
+        latest_version  VARCHAR(32) DEFAULT NULL,
+        force_update    TINYINT(1) NOT NULL DEFAULT 0,
+        release_notes   TEXT DEFAULT NULL,
+        store_url       VARCHAR(512) DEFAULT NULL,
+        updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_dav_tenant_platform (tenant_id, platform)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  };
+  for (const [name, ddl] of Object.entries(driverExtensionTables)) {
+    try { await execute(ddl); } catch (e) { console.error(`[Migrations] ${name} table failed:`, e.message); }
+  }
+  // Existing drivers count as verified (the migration's backward-compatible default)
+  for (const column of ['phone_verified TINYINT(1) NOT NULL DEFAULT 1', 'phone_verified_at DATETIME DEFAULT NULL']) {
+    try { await execute(`ALTER TABLE drivers ADD COLUMN ${column}`); }
+    catch (e) { if (e.code !== 'ER_DUP_FIELDNAME') console.error('[Migrations] drivers column failed:', e.message); }
+  }
+
+  // ── Signup verification codes (WhatsApp + email, lib/signup-code.js; 2026-10-25) ──
+  try {
+    await execute(`
+      CREATE TABLE IF NOT EXISTS signup_codes (
+        user_id         BIGINT UNSIGNED NOT NULL,
+        code_hash       CHAR(64) NOT NULL,
+        expires_at      DATETIME NOT NULL,
+        attempts        TINYINT UNSIGNED NOT NULL DEFAULT 0,
+        last_sent_at    DATETIME NOT NULL,
+        window_start    DATETIME NOT NULL,
+        sent_in_window  TINYINT UNSIGNED NOT NULL DEFAULT 1,
+        PRIMARY KEY (user_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  } catch (e) { console.error('[Migrations] signup_codes table failed:', e.message); }
+
+  // ── Email codes for the three step signup: the address is proved before the account exists, so
+  //    these are keyed by email (lib/signup-email-code.js). utf8mb4_bin, not the default collation:
+  //    under that one a code sent to víctim@ would also match victim@ ──
+  try {
+    await execute(`
+      CREATE TABLE IF NOT EXISTS signup_email_codes (
+        email              VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        code_hash          CHAR(64) NOT NULL,
+        prev_code_hash     CHAR(64) DEFAULT NULL,
+        expires_at         DATETIME NOT NULL,
+        attempts           TINYINT UNSIGNED NOT NULL DEFAULT 0,
+        last_sent_at       DATETIME NOT NULL,
+        window_start       DATETIME NOT NULL,
+        sent_in_window     TINYINT UNSIGNED NOT NULL DEFAULT 1,
+        ticket_hash        CHAR(64) DEFAULT NULL,
+        ticket_expires_at  DATETIME DEFAULT NULL,
+        PRIMARY KEY (email)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  } catch (e) { console.error('[Migrations] signup_email_codes table failed:', e.message); }
+
+  // ── Plans: Growth includes 3,000 orders a month (owner decision 2026-10-19; was 2,000) ──
+  // Guarded so it runs once and never overrides a later change made in Super Admin › Plans
+  try {
+    await execute(`UPDATE plans SET max_orders_per_month = 3000 WHERE slug IN ('growth','professional') AND max_orders_per_month = 2000`);
+    await execute(`UPDATE plans SET base_stops = 3000 WHERE slug IN ('growth','professional') AND base_stops = 2000`);
+  } catch (e) { console.error('[Migrations] Growth plan limit update failed:', e.message); }
 
   console.log('Migrations completed');
 }

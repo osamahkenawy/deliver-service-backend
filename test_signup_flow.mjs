@@ -263,15 +263,15 @@ async function testSignupDbState() {
 
   assertEq(sub?.plan, 'trial', 'Subscription plan = trial');
   assertEq(sub?.status, 'trialing', 'Subscription status = trialing');
-  assertEq(sub?.trial_days, 7, 'Trial days = 7');
+  assertEq(sub?.trial_days, 3, 'Trial days = 3');
   assertEq(sub?.max_users, 5, 'Max users = 5');
   assert(sub?.trial_start != null, 'Trial start set');
   assert(sub?.trial_end != null, 'Trial end set');
 
-  // Trial end is ~7 days from trial start
+  // Trial end is ~3 days from trial start
   if (sub?.trial_start && sub?.trial_end) {
     const diffDays = (new Date(sub.trial_end) - new Date(sub.trial_start)) / (1000 * 60 * 60 * 24);
-    assert(diffDays >= 6.9 && diffDays <= 7.1, 'Trial period = 7 days');
+    assert(diffDays >= 2.9 && diffDays <= 3.1, 'Trial period = 3 days');
   }
 }
 

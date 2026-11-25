@@ -1,14 +1,26 @@
 /**
  * Seed default credentials for Trasealla Solutions Platform
- * Run: node src/seeds/seed-defaults.mjs
- * 
- * Credentials created:
- *  - Delivery login  (/login):             admin / Admin@123
- *  - Super admin     (/super-admin/login): info@traseallo.com / ALPHa251611@
+ * Run: SEED_ADMIN_PASSWORD=... SEED_SUPERADMIN_PASSWORD=... node src/seeds/seed-defaults.mjs
+ *
+ * Accounts created (INSERT IGNORE — existing accounts are left untouched):
+ *  - Delivery login  (/login):             admin / $SEED_ADMIN_PASSWORD
+ *  - Super admin     (/super-admin/login): info@traseallo.com / $SEED_SUPERADMIN_PASSWORD
+ * Passwords come from the environment only — never hard-code or print them here.
  */
 import 'dotenv/config';
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
+import { validatePassword } from '../lib/validation.js';
+
+const adminPassword = process.env.SEED_ADMIN_PASSWORD;
+const superPassword = process.env.SEED_SUPERADMIN_PASSWORD;
+for (const [name, value] of [['SEED_ADMIN_PASSWORD', adminPassword], ['SEED_SUPERADMIN_PASSWORD', superPassword]]) {
+  const pw = validatePassword(value);
+  if (!pw.ok) {
+    console.error(`${name}: ${value ? pw.message : 'not set'} — set it in the environment and re-run.`);
+    process.exit(1);
+  }
+}
 
 const conn = await mysql.createConnection({
   host: process.env.DB_HOST || '127.0.0.1',
@@ -57,22 +69,22 @@ try {
   console.log('✓ super_admins table ready');
 
   // 5. Hash passwords
-  const adminHash = await bcrypt.hash('Admin@123', 10);
-  const superHash = await bcrypt.hash('ALPHa251611@', 10);
+  const adminHash = await bcrypt.hash(adminPassword, 12);
+  const superHash = await bcrypt.hash(superPassword, 12);
 
   // 6. Insert admin user
   await conn.execute(`
     INSERT IGNORE INTO users (tenant_id, full_name, username, email, password, role, is_active, is_owner)
     VALUES (1, 'Traseallo Admin', 'admin', 'admin@traseallo.com', ?, 'admin', TRUE, TRUE)
   `, [adminHash]);
-  console.log('✓ Admin user ready  → username: admin  / password: Admin@123');
+  console.log('✓ Admin user ready  → username: admin');
 
   // 7. Insert super admin
   await conn.execute(`
     INSERT IGNORE INTO super_admins (username, email, password, full_name, role, is_active)
     VALUES ('superadmin', 'info@traseallo.com', ?, 'Super Admin', 'super_admin', TRUE)
   `, [superHash]);
-  console.log('✓ Super admin ready → email: info@traseallo.com / password: ALPHa251611@');
+  console.log('✓ Super admin ready → email: info@traseallo.com');
 
   // 8. Print final state
   const [users] = await conn.execute('SELECT id, username, email, role FROM users');

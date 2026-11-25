@@ -138,6 +138,7 @@ publicCareersRouter.post('/careers/apply', upload.single('resume'), async (req, 
       const opening = openings[0];
       await sendEmail({
         to: 'hr@traseallo.com',
+        replyTo: email,
         subject: `New Application: ${opening.title} — ${full_name}`,
         html: buildEmailTemplate({
           logoUrl: `${process.env.BACKEND_URL || 'https://delivery.traseallo.com'}/uploads/logos/email/traseallo-logo.png`,

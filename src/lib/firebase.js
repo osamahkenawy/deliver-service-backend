@@ -119,6 +119,10 @@ export async function sendFCMToUser(userId, payload) {
   let sent = 0, failed = 0;
   const staleIds = [];
 
+  // The driver app (1.6.4 and older) opens the order on tap from data.order_id; senders use orderId
+  const data = { ...(payload.data || {}) };
+  if (data.orderId != null && data.order_id == null) data.order_id = data.orderId;
+
   for (const t of tokens) {
     try {
       const message = {
@@ -128,9 +132,7 @@ export async function sendFCMToUser(userId, payload) {
           body: payload.body || '',
         },
         data: {
-          ...(payload.data ? Object.fromEntries(
-            Object.entries(payload.data).map(([k, v]) => [k, String(v)])
-          ) : {}),
+          ...Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)])),
           click_action: payload.url || '/',
         },
         // Platform-specific configs

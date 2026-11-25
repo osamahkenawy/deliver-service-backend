@@ -12,6 +12,9 @@
 
 import { query, execute } from '../lib/database.js';
 import crypto from 'crypto';
+import { ensureShipperColumns, shipperOf, shipperName, SHIPPER_PERMISSIONS, SHIPPER_KEY_PREFIX } from '../lib/shipper-keys.js';
+
+const isKey = (k) => typeof k === 'string' && (k.startsWith('td_') || k.startsWith(SHIPPER_KEY_PREFIX));
 
 // ── Permission map ────────────────────────────────────────────
 // Frontend sends 'read', 'write', 'full' but DB stores JSON array
@@ -29,13 +32,13 @@ const PERM_EXPAND = {
 function extractApiKey(req) {
   // 1. X-API-Key header (preferred)
   const xKey = req.headers['x-api-key'];
-  if (xKey && xKey.startsWith('td_')) return xKey;
+  if (isKey(xKey)) return xKey;
 
   // 2. Authorization: Bearer td_XXXX
   const authHeader = req.headers.authorization;
   if (authHeader) {
     const parts = authHeader.split(' ');
-    if (parts.length === 2 && parts[0] === 'Bearer' && parts[1].startsWith('td_')) {
+    if (parts.length === 2 && parts[0] === 'Bearer' && isKey(parts[1])) {
       return parts[1];
     }
   }
@@ -86,9 +89,10 @@ export async function apiKeyAuth(req, res, next) {
 
   try {
     const api_key_hash = crypto.createHash('sha256').update(apiKey).digest('hex');
+    await ensureShipperColumns();
+    // ak.* so a key keeps working on a database that has no client_id column yet
     const [keyRow] = await query(
-      `SELECT ak.id, ak.tenant_id, ak.name, ak.permissions, ak.expires_at, ak.is_active,
-              t.status AS tenant_status, t.name AS tenant_name
+      `SELECT ak.*, t.status AS tenant_status, t.name AS tenant_name
        FROM api_keys ak
        JOIN tenants t ON ak.tenant_id = t.id
        WHERE ak.api_key = ?`, [api_key_hash]
@@ -115,11 +119,33 @@ export async function apiKeyAuth(req, res, next) {
       });
     }
 
+    // A key that belongs to one shipper (docs/shipper-api-2026-11-23): only that shipper's orders, never more than
+    // send, read and track, and only while the shipper is still the company's and switched on
+    let shipper = null;
+    if (keyRow.client_id) {
+      // Only with the routes that limit a shipper key to its own orders: never served by an older api-v1.js
+      const v1 = await import('../routes/api-v1.js').catch(() => ({}));
+      if (v1.SHIPPER_SCOPE !== 1) {
+        return res.status(503).json({ success: false, code: 'SHIPPER_KEYS_UNAVAILABLE', message: 'Shipper keys are not available right now. Ask the courier' });
+      }
+      shipper = await shipperOf(keyRow.tenant_id, keyRow.client_id);
+      if (!shipper) {
+        return res.status(403).json({ success: false, code: 'SHIPPER_GONE', message: 'This API key belongs to a shipper who is no longer on the courier\'s list' });
+      }
+      if (!shipper.is_active) {
+        return res.status(403).json({ success: false, code: 'SHIPPER_OFF', message: 'This shipper account is switched off. Ask the courier to switch it on again' });
+      }
+    }
+
     // Populate request context
     req.tenantId       = keyRow.tenant_id;
+    req.tenantName     = keyRow.tenant_name;
     req.apiKeyId       = keyRow.id;
     req.apiKeyName     = keyRow.name;
     req.apiPermissions = resolvePermissions(keyRow.permissions);
+    if (shipper) req.apiPermissions = req.apiPermissions.filter(p => SHIPPER_PERMISSIONS.includes(p));
+    req.apiClientId    = shipper ? shipper.id : null;
+    req.apiClient      = shipper ? { ...shipper, name: shipperName(shipper) } : null;
     req.isApiKey       = true;
 
     // Synthetic user object so downstream route handlers work

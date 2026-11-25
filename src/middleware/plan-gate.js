@@ -14,6 +14,12 @@
  */
 
 import { query } from '../lib/database.js';
+import { seatUsersSql } from '../lib/driver-access.js';
+import { TRIAL_MAX_ORDERS } from '../lib/trial-config.js';
+import { billingCurrencyFor } from '../lib/billing-config.js';
+import { introOfferStatus } from '../lib/plan-pricing.js';
+import { ensureOrderSourceColumns } from '../lib/order-source.js';
+import { addonStatus } from '../lib/accounting-addon.js';
 
 /* ── Plan hierarchy & feature matrix ──────────────────────────── */
 const PLAN_LEVEL = {
@@ -30,17 +36,10 @@ const PLAN_FEATURES = {
     route_optimization: true,
     multi_stop: true,
     max_stops_per_order: 50,
-    custom_sms_sender: true,
-    branded_tracking: true,
-    custom_stop_properties: 3,
     photo_capture_limit: 10,
     data_retention_days: 365,
-    customizable_manifests: true,
-    notification_quiet_hours: true,
-    actual_time_at_stop: true,
     proof_of_custody: true,
     personalized_onboarding: false,
-    geofencing: false,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -51,17 +50,10 @@ const PLAN_FEATURES = {
     route_optimization: true,
     multi_stop: false,
     max_stops_per_order: 1,
-    custom_sms_sender: false,
-    branded_tracking: false,
-    custom_stop_properties: 1,
     photo_capture_limit: 5,
     data_retention_days: 30,
-    customizable_manifests: false,
-    notification_quiet_hours: false,
-    actual_time_at_stop: false,
     proof_of_custody: false,
     personalized_onboarding: false,
-    geofencing: false,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -72,17 +64,10 @@ const PLAN_FEATURES = {
     route_optimization: true,
     multi_stop: true,
     max_stops_per_order: 50,
-    custom_sms_sender: true,
-    branded_tracking: true,
-    custom_stop_properties: 3,
     photo_capture_limit: 10,
     data_retention_days: 365,
-    customizable_manifests: true,
-    notification_quiet_hours: true,
-    actual_time_at_stop: true,
     proof_of_custody: true,
     personalized_onboarding: false,
-    geofencing: false,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -93,17 +78,10 @@ const PLAN_FEATURES = {
     route_optimization: true,
     multi_stop: true,
     max_stops_per_order: 200,
-    custom_sms_sender: true,
-    branded_tracking: true,
-    custom_stop_properties: 10,
     photo_capture_limit: 10,
     data_retention_days: 1825,
-    customizable_manifests: true,
-    notification_quiet_hours: true,
-    actual_time_at_stop: true,
     proof_of_custody: true,
     personalized_onboarding: true,
-    geofencing: true,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -114,17 +92,10 @@ const PLAN_FEATURES = {
     route_optimization: true,
     multi_stop: true,
     max_stops_per_order: 999,
-    custom_sms_sender: true,
-    branded_tracking: true,
-    custom_stop_properties: 999,
     photo_capture_limit: 999,
     data_retention_days: 99999,
-    customizable_manifests: true,
-    notification_quiet_hours: true,
-    actual_time_at_stop: true,
     proof_of_custody: true,
     personalized_onboarding: true,
-    geofencing: true,
     api_access: true,
     bulk_import: true,
     advanced_reporting: true,
@@ -138,7 +109,7 @@ PLAN_FEATURES.professional = PLAN_FEATURES.growth;
 
 /* ── Plan-specific limits (used when DB plans table has no row) ── */
 const PLAN_LIMITS = {
-  trial:        { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
+  trial:        { max_orders_per_month: TRIAL_MAX_ORDERS, max_users: 20, max_drivers: 50 },
   starter:      { max_orders_per_month: 1000,  max_users: 5,   max_drivers: 10  },
   growth:       { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
   professional: { max_orders_per_month: 3000,  max_users: 20,  max_drivers: 50  },
@@ -189,9 +160,10 @@ export async function loadSubscription(req, _res, next) {
 
     // Load tenant + subscription + plan in one query
     const rows = await query(`
-      SELECT 
+      SELECT
         t.status AS tenant_status,
         t.trial_ends_at,
+        t.currency AS tenant_currency,
         s.id AS subscription_id,
         s.plan AS subscription_plan,
         s.status AS subscription_status,
@@ -199,6 +171,7 @@ export async function loadSubscription(req, _res, next) {
         s.current_users,
         s.features AS sub_features,
         s.current_period_end,
+        s.billing_cycle,
         s.trial_end AS sub_trial_end,
         s.trial_start AS sub_trial_start,
         s.trial_days AS sub_trial_days,
@@ -244,7 +217,8 @@ export async function loadSubscription(req, _res, next) {
       const now = new Date();
       const trialEnd = new Date(trialEndDate);
       trialDaysRemaining = Math.ceil((trialEnd - now) / (1000 * 60 * 60 * 24));
-      isTrialExpired = trialDaysRemaining < 0;
+      // Over at the exact end time (the rounded day count stays 0 for a day after it)
+      isTrialExpired = trialEnd.getTime() <= now.getTime();
     }
 
     // Resolve limits — prefer DB plan table → PLAN_LIMITS fallback
@@ -252,7 +226,10 @@ export async function loadSubscription(req, _res, next) {
     const planDefaults = PLAN_LIMITS[planSlug] || PLAN_LIMITS.starter;
     const maxDrivers = row.plan_max_drivers ?? planDefaults.max_drivers;
     const maxUsers = row.plan_max_users ?? planDefaults.max_users;
-    const maxOrdersPerMonth = row.plan_max_orders ?? planDefaults.max_orders_per_month;
+    // The trial's order cap is set in code (lib/trial-config.js), like its length
+    const maxOrdersPerMonth = planSlug === 'trial'
+      ? TRIAL_MAX_ORDERS
+      : (row.plan_max_orders ?? planDefaults.max_orders_per_month);
 
     req.subscription = {
       subscription_id: row.subscription_id,
@@ -263,11 +240,14 @@ export async function loadSubscription(req, _res, next) {
       display_name: PLAN_DISPLAY[planSlug] || planSlug,
       status: row.subscription_status || 'none',
       tenant_status: row.tenant_status,
+      currency: row.tenant_currency || 'AED',
       is_trial: isTrialSub,
+      trial_days: row.sub_trial_days ?? null,
       trial_days_remaining: trialDaysRemaining,
       trial_expired: isTrialExpired,
       trial_end: trialEndDate || null,
       current_period_end: row.current_period_end,
+      billing_cycle: row.billing_cycle || null,
       cancel_at_period_end: !!row.cancel_at_period_end,
       cancel_at: row.cancel_at || null,
       features: hasAllOverride ? PLAN_FEATURES.self_hosted : features,
@@ -445,7 +425,7 @@ export function requireFeature(featureName) {
       });
     }
 
-    // Numeric features (e.g., custom_stop_properties: 3)
+    // Numeric features (e.g., photo_capture_limit: 10)
     // Store the allowed value on req so route handlers can use it
     if (typeof featureValue === 'number') {
       req.featureLimit = req.featureLimit || {};
@@ -524,20 +504,23 @@ export function checkLimit(limitType) {
 /* ── getUsageStats — compute current usage for a tenant ───────── */
 
 export async function getUsageStats(tenantId) {
+  const bySource = await ensureOrderSourceColumns();
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 19).replace('T', ' ');
 
   const [[orderCount], [userCount], [driverRoleCount]] = await Promise.all([
     query(
-      'SELECT COUNT(*) AS cnt FROM orders WHERE tenant_id = ? AND created_at >= ?',
+      // Past orders brought in from a previous system (Import › Past orders) are not this month's work
+      `SELECT COUNT(*) AS cnt FROM orders WHERE tenant_id = ? AND created_at >= ?${bySource ? " AND COALESCE(created_via, '') <> 'import_history'" : ''}`,
       [tenantId, monthStart]
     ),
     query(
-      'SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND is_active = 1',
+      // Merchant portal logins (role 'client') and deactivated drivers are not team seats
+      `SELECT COUNT(*) AS cnt FROM users u WHERE u.tenant_id = ? AND ${seatUsersSql('u')}`,
       [tenantId]
     ),
     query(
-      "SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND is_active = 1 AND role = 'driver'",
+      `SELECT COUNT(*) AS cnt FROM users u WHERE u.tenant_id = ? AND u.role = 'driver' AND ${seatUsersSql('u')}`,
       [tenantId]
     ),
   ]);
@@ -568,6 +551,21 @@ export async function getPlanUsageHandler(req, res) {
     const sub = req.subscription;
     const usage = await getUsageStats(tenantId);
 
+    // The currency plan prices are shown and charged in: an active Stripe subscription's own
+    // (Stripe can't change it), else what a first checkout would use (lib/billing-config.js)
+    let billingCurrency = billingCurrencyFor(sub.currency);
+    if (sub.has_stripe && sub.subscription_id && ['active', 'past_due'].includes(sub.status)) {
+      try {
+        const [row] = await query('SELECT currency FROM subscriptions WHERE id = ?', [sub.subscription_id]);
+        if (row?.currency) billingCurrency = String(row.currency).toUpperCase();
+      } catch { /* column not there yet: the tenant default */ }
+    }
+    let offer = null;
+    try { offer = await introOfferStatus(tenantId); } catch (e) { console.error('getPlanUsage offer:', e.message); }
+    // The accounting connector add-on (QB1): what the company pays for QuickBooks or Zoho Books, or would on connecting
+    let accountingAddon = null;
+    try { accountingAddon = await addonStatus(tenantId); } catch (e) { console.error('getPlanUsage accounting add-on:', e.message); }
+
     return res.json({
       success: true,
       data: {
@@ -576,11 +574,22 @@ export async function getPlanUsageHandler(req, res) {
         plan_level: sub.plan_level,
         status: sub.status,
         tenant_status: sub.tenant_status,
+        currency: sub.currency || 'AED',
+        billing_currency: billingCurrency,
+        // Pricing v2: the account's price list and launch offer (lib/plan-pricing.js)
+        price_list: offer?.priceList || 'regular',
+        intro_offer: offer ? {
+          eligible: offer.eligible, months: offer.months, percent_off: offer.percentOff,
+          ends_at: offer.endsAt ? offer.endsAt.toISOString() : null,
+        } : null,
+        accounting_addon: accountingAddon,
         is_trial: sub.is_trial,
+        trial_days: sub.trial_days ?? null,
         trial_end: sub.trial_end || null,
         trial_days_remaining: sub.trial_days_remaining,
         trial_expired: sub.trial_expired,
         current_period_end: sub.current_period_end,
+        billing_cycle: sub.billing_cycle || null,
         cancel_at_period_end: sub.cancel_at_period_end || false,
         cancel_at: sub.cancel_at || null,
         has_stripe: sub.has_stripe || false,

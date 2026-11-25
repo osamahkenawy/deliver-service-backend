@@ -7,7 +7,8 @@
  *     - If `estimated_delivery_at` is set and past → overdue
  *     - If `scheduled_at` is set and past → overdue
  *     - If order has been in_transit or picked_up for more than a configurable threshold (default: 3 hours) → delayed
- *     - If order has been assigned/accepted for more than 6 hours without pickup → delayed
+ *     - If order has been assigned/accepted for more than a configurable threshold (default: 6 hours) without pickup → delayed
+ *     (Settings › Automation › "Late order alerts", lib/automation.js: switched off per company, or other hours)
  *  3. Sends in-app + push notifications to the driver and tenant admin/ops team
  *  4. Tracks which orders have already been notified to avoid duplicate alerts
  */
@@ -18,15 +19,17 @@ import { createInAppNotification } from './notify.js';
 import { sendPushToUser, sendPushToTenant } from './push.js';
 import { sendFCMToUser } from './firebase.js';
 import { getIO } from './socket.js';
+import { isSplitOpen } from './pickup-assignment.js';
+import { getAutomationByTenant, AUTOMATION_DEFAULTS } from './automation.js';
+import { setOffSql } from './order-status.js';
+import { atWarehouseSql } from './warehouses.js';
+
+// Who collects the order, when it isn't its delivery driver (lib/pickup-assignment.js)
+const PICKUP_COLS = `o.pickup_driver_id, o.pickup_driver_explicit, o.pickup_status,
+           pd.full_name as pickup_driver_name, pd.user_id as pickup_driver_user_id`;
 
 let cronJob = null;
 let isRunning = false; // re-entry guard — if a tick is still running, skip the next
-
-// Thresholds (in hours)
-const DELAY_THRESHOLDS = {
-  assigned_no_pickup: 6,    // Assigned/accepted but not picked up after 6h
-  in_transit_too_long: 3,   // Picked up / in transit but not delivered after 3h
-};
 
 // Hard caps to keep memory + DB pressure bounded under load
 const MAX_ORDERS_PER_TICK = 500;     // never process more than this in one cron run
@@ -67,15 +70,25 @@ export function startDeliveryDelayChecker() {
 async function checkDeliveryDelays() {
   const now = new Date();
 
+  // Per company: alerts on or off, and after how many hours (assigned not picked up / not delivered).
+  // The queries use the shortest limit any company has; each order is then held to its own company's.
+  const automation = await getAutomationByTenant();
+  const alertsFor = (tenantId) => (automation.get(tenantId) || AUTOMATION_DEFAULTS).lateAlerts;
+  const switchedOn = [...automation.values()].map(c => c.lateAlerts).filter(a => a.enabled);
+  const minAssignedHours = Math.min(AUTOMATION_DEFAULTS.lateAlerts.assignedHours, ...switchedOn.map(a => a.assignedHours));
+  const minTransitHours = Math.min(AUTOMATION_DEFAULTS.lateAlerts.transitHours, ...switchedOn.map(a => a.transitHours));
+
   // ── 1. Orders past their estimated_delivery_at or scheduled_at ──
   const overdueOrders = await query(`
     SELECT o.id, o.order_number, o.tenant_id, o.driver_id, o.status,
            o.recipient_name, o.recipient_address, o.scheduled_at,
            o.estimated_delivery_at, o.created_at, o.picked_up_at,
-           d.full_name as driver_name, d.user_id as driver_user_id
+           d.full_name as driver_name, d.user_id as driver_user_id,
+           ${PICKUP_COLS}
     FROM orders o
     LEFT JOIN drivers d ON o.driver_id = d.id
-    WHERE o.status IN ('assigned', 'accepted', 'picked_up', 'in_transit')
+    LEFT JOIN drivers pd ON o.pickup_driver_id = pd.id
+    WHERE o.status IN ('assigned', 'accepted', 'pickup_assigned', 'picked_up', 'in_transit', 'delivery_assigned', 'out_for_delivery')
       AND (
         (o.estimated_delivery_at IS NOT NULL AND o.estimated_delivery_at < NOW())
         OR (o.scheduled_at IS NOT NULL AND o.scheduled_at < NOW())
@@ -88,46 +101,54 @@ async function checkDeliveryDelays() {
            o.recipient_name, o.recipient_address, o.scheduled_at,
            o.estimated_delivery_at, o.created_at, o.picked_up_at,
            d.full_name as driver_name, d.user_id as driver_user_id,
+           ${PICKUP_COLS},
            TIMESTAMPDIFF(HOUR, COALESCE(
              (SELECT MAX(osl.created_at) FROM order_status_logs osl WHERE osl.order_id = o.id),
              o.created_at
            ), NOW()) as hours_since_last_update
     FROM orders o
     LEFT JOIN drivers d ON o.driver_id = d.id
-    WHERE o.status IN ('assigned', 'accepted')
+    LEFT JOIN drivers pd ON o.pickup_driver_id = pd.id
+    WHERE o.status IN ('assigned', 'accepted', 'pickup_assigned')
       AND o.estimated_delivery_at IS NULL
       AND o.scheduled_at IS NULL
       AND TIMESTAMPDIFF(HOUR, COALESCE(
         (SELECT MAX(osl.created_at) FROM order_status_logs osl WHERE osl.order_id = o.id),
         o.created_at
       ), NOW()) >= ?
-  `, [DELAY_THRESHOLDS.assigned_no_pickup]);
+  `, [minAssignedHours]);
 
+  // (on its way: a parcel waiting in a warehouse is not late; Out for delivery counts from when it left)
   const stuckInTransit = await query(`
     SELECT o.id, o.order_number, o.tenant_id, o.driver_id, o.status,
            o.recipient_name, o.recipient_address, o.scheduled_at,
            o.estimated_delivery_at, o.created_at, o.picked_up_at,
            d.full_name as driver_name, d.user_id as driver_user_id,
-           TIMESTAMPDIFF(HOUR, COALESCE(o.picked_up_at, o.created_at), NOW()) as hours_in_transit
+           TIMESTAMPDIFF(HOUR, ${setOffSql('o')}, NOW()) as hours_in_transit
     FROM orders o
     LEFT JOIN drivers d ON o.driver_id = d.id
-    WHERE o.status IN ('picked_up', 'in_transit')
+    WHERE o.status IN ('picked_up', 'in_transit', 'out_for_delivery') AND NOT ${atWarehouseSql('o')}
       AND o.estimated_delivery_at IS NULL
       AND o.scheduled_at IS NULL
-      AND TIMESTAMPDIFF(HOUR, COALESCE(o.picked_up_at, o.created_at), NOW()) >= ?
-  `, [DELAY_THRESHOLDS.in_transit_too_long]);
+      AND TIMESTAMPDIFF(HOUR, ${setOffSql('o')}, NOW()) >= ?
+  `, [minTransitHours]);
 
   // Merge all delayed orders, deduplicate by order id
   const allDelayed = new Map();
   for (const o of overdueOrders) {
+    if (!alertsFor(o.tenant_id).enabled) continue;
     allDelayed.set(o.id, { ...o, reason: 'overdue', detail: `Past ${o.estimated_delivery_at ? 'estimated' : 'scheduled'} delivery time` });
   }
   for (const o of stuckAssigned) {
+    const alerts = alertsFor(o.tenant_id);
+    if (!alerts.enabled || o.hours_since_last_update < alerts.assignedHours) continue;
     if (!allDelayed.has(o.id)) {
       allDelayed.set(o.id, { ...o, reason: 'no_pickup', detail: `Assigned ${o.hours_since_last_update}h ago — not yet picked up` });
     }
   }
   for (const o of stuckInTransit) {
+    const alerts = alertsFor(o.tenant_id);
+    if (!alerts.enabled || o.hours_in_transit < alerts.transitHours) continue;
     if (!allDelayed.has(o.id)) {
       allDelayed.set(o.id, { ...o, reason: 'slow_transit', detail: `In transit for ${o.hours_in_transit}h — not yet delivered` });
     }
@@ -240,6 +261,14 @@ async function checkDeliveryDelays() {
  * Send delay notifications for a single order
  */
 async function notifyDelay(order) {
+  // Still waiting for another driver's pickup: the delay is the pickup driver's to answer
+  if (isSplitOpen(order)) {
+    order = {
+      ...order,
+      driver_user_id: order.pickup_driver_user_id, driver_name: order.pickup_driver_name,
+      detail: `${order.detail} (pickup by ${order.pickup_driver_name || 'the pickup driver'})`,
+    };
+  }
   const { tenant_id: tenantId, driver_user_id: driverUserId, order_number: orderNumber, driver_name: driverName } = order;
 
   // N12: plain titles (no emoji) — UI renders the icon separately.

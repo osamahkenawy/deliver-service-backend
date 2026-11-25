@@ -10,6 +10,11 @@ function getClient() {
   return client;
 }
 
+/** True when the SMS sender is set up on this server (Twilio keys and a sender number). */
+export function smsConfigured() {
+  return !!(SID && TOKEN && FROM);
+}
+
 /**
  * Send an SMS (or WhatsApp) message.
  * @param {string} to    - recipient phone in E.164 format e.g. +971501234567

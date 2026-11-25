@@ -2,6 +2,7 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import { query, execute } from '../lib/database.js';
 import { config } from '../config.js';
+import { enforceScope } from '../lib/super-admin-scope.js';
 
 const adminRouter = express.Router();
 const publicRouter = express.Router();
@@ -58,6 +59,8 @@ const verifySuperAdmin = async (req, res, next) => {
     if (!admins?.length) return res.status(401).json({ error: 'Super admin not found or inactive.' });
 
     req.superAdmin = admins[0];
+    // A limited super admin (lib/super-admin-scope.js) has no legal pages: refused here too, with this router's token
+    if (!(await enforceScope(req, res, decoded))) return;
     next();
   } catch {
     res.status(401).json({ error: 'Invalid token.' });

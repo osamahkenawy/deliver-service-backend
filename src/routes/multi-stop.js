@@ -14,10 +14,17 @@
 import express from 'express';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
-import { optimizeStops, getRouteMulti } from '../lib/routing.js';
+import { staffOnly, ownOrder, orderOf } from '../middleware/driver-scope.js';
+import { optimizeStops, getRouteMulti, optimizeStopsStraight, straightPath } from '../lib/routing.js';
+import { notifyStatusChange } from '../lib/notify.js';
+import { dispatchOrderWebhooks, dispatchReturnWebhook } from '../lib/webhook-dispatcher.js';
+import { onOrderDelivered, onOrderFailed } from '../lib/order-lifecycle.js';
+import { driverStepRefusal, stepName } from '../lib/driver-steps.js';
 
 const router = express.Router();
 router.use(authMiddleware);
+// Driver privacy (2026-11-14, middleware/driver-scope.js): a driver reads, completes and reorders only the stops of their
+// own orders; adding, editing and deleting stops is staff work.
 
 /* ═══════════════════════════════════════════════════════════════
    ENSURE SCHEMA — idempotent table creation on startup
@@ -63,7 +70,7 @@ ensureOrderStopsTable().catch(e => console.error('order_stops schema:', e.messag
    1. GET /api/multi-stop/orders/:orderId/stops
       Fetch all stops for an order (sorted by sequence)
    ═══════════════════════════════════════════════════════════════ */
-router.get('/orders/:orderId/stops', async (req, res) => {
+router.get('/orders/:orderId/stops', ownOrder(orderOf.param('orderId')), async (req, res) => {
   try {
     const stops = await query(
       `SELECT * FROM order_stops
@@ -94,7 +101,7 @@ router.get('/orders/:orderId/stops', async (req, res) => {
       Add one or more stops to an order
       Body: { stops: [{ contact_name, contact_phone, address, ... }] }
    ═══════════════════════════════════════════════════════════════ */
-router.post('/orders/:orderId/stops', async (req, res) => {
+router.post('/orders/:orderId/stops', staffOnly, async (req, res) => {
   try {
     const { stops } = req.body;
     if (!Array.isArray(stops) || !stops.length) {
@@ -182,7 +189,7 @@ router.post('/orders/:orderId/stops', async (req, res) => {
        Reorder stops: { stop_ids: [3, 1, 2] }  — new sequence
        ⚠ MUST be registered BEFORE :stopId params
    ═══════════════════════════════════════════════════════════════ */
-router.put('/orders/:orderId/stops/reorder', async (req, res) => {
+router.put('/orders/:orderId/stops/reorder', staffOnly, async (req, res) => {
   try {
     const { stop_ids } = req.body;
     if (!Array.isArray(stop_ids) || !stop_ids.length) {
@@ -225,7 +232,7 @@ router.put('/orders/:orderId/stops/reorder', async (req, res) => {
    3b. PUT /api/multi-stop/orders/:orderId/stops/:stopId
        Update a single stop (address, instructions, etc.)
    ═══════════════════════════════════════════════════════════════ */
-router.put('/orders/:orderId/stops/:stopId', async (req, res) => {
+router.put('/orders/:orderId/stops/:stopId', staffOnly, async (req, res) => {
   try {
     const [stop] = await query(
       'SELECT * FROM order_stops WHERE id = ? AND order_id = ? AND tenant_id = ?',
@@ -278,7 +285,7 @@ router.put('/orders/:orderId/stops/:stopId', async (req, res) => {
    4. DELETE /api/multi-stop/orders/:orderId/stops/:stopId
       Remove a pending stop
    ═══════════════════════════════════════════════════════════════ */
-router.delete('/orders/:orderId/stops/:stopId', async (req, res) => {
+router.delete('/orders/:orderId/stops/:stopId', staffOnly, async (req, res) => {
   try {
     const [stop] = await query(
       'SELECT * FROM order_stops WHERE id = ? AND order_id = ? AND tenant_id = ?',
@@ -328,7 +335,7 @@ const STOP_TRANSITIONS = {
   skipped:   ['pending'],  // allow retry
 };
 
-router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
+router.patch('/orders/:orderId/stops/:stopId/status', ownOrder(orderOf.param('orderId')), async (req, res) => {
   try {
     const { status, failure_reason, notes, lat, lng, signature_url, proof_photo_url } = req.body;
     if (!status) return res.status(400).json({ success: false, message: 'status is required' });
@@ -346,6 +353,23 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
         success: false,
         message: `Cannot change stop from "${stop.status}" to "${status}". Allowed: ${allowed.join(', ') || 'none'}`
       });
+    }
+
+    // Next step only (owner, Nov 13 2026; lib/driver-steps.js): a delivery stop is Completed only when its order can be
+    // Delivered now (Out for Delivery, or In Transit not in a hub) and Failed only when the order can be Failed (it is
+    // collected); the order's own step comes first. A closed order's stops may still catch up.
+    const orderStep = (!stop.stop_type || stop.stop_type === 'delivery') ? { completed: 'delivered', failed: 'failed' }[status] : null;
+    if (orderStep) {
+      const [ord] = await query('SELECT * FROM orders WHERE id = ? AND tenant_id = ?', [req.params.orderId, req.tenantId]);
+      const why = ord && !['delivered', 'failed', 'returned', 'cancelled'].includes(ord.status) ? driverStepRefusal(ord, orderStep) : null;
+      if (why) {
+        const message = why.next
+          ? `The order is ${stepName(ord.status)}. Next step is ${stepName(why.next)}, then ${status === 'completed' ? 'complete' : 'fail'} the stop`
+          : (status === 'completed'
+            ? `The order is ${stepName(ord.status)}: this stop can't be completed now`
+            : `The order is ${stepName(ord.status)}: a stop can be marked failed once the order is picked up`);
+        return res.status(400).json({ ...why, code: 'ORDER_STEP_FIRST', message, stop_status: stop.status });
+      }
     }
 
     // Build the update
@@ -405,8 +429,10 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
       );
       const allFailed = failedRow.cnt === totalRow.total;
 
-      const [order] = await query('SELECT id, status, payment_method, cod_amount, driver_id, tenant_id, order_number FROM orders WHERE id = ?', [req.params.orderId]);
-      if (order && !['delivered','failed','cancelled','returned'].includes(order.status)) {
+      const [order] = await query('SELECT * FROM orders WHERE id = ?', [req.params.orderId]);
+      // The order is finished only when that is its next step (lib/driver-steps.js); else its stops wait for it
+      if (order && !['delivered','failed','cancelled','returned'].includes(order.status)
+          && !driverStepRefusal(order, allFailed ? 'failed' : 'delivered')) {
         if (allFailed) {
           // ALL stops failed → mark order as failed
           await execute(
@@ -419,6 +445,9 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
             'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
             [req.params.orderId, 'failed', req.user?.id || null, 'All stops failed — order auto-failed', lat || null, lng || null]
           );
+          await onOrderFailed({ tenantId: req.tenantId, orderId: Number(req.params.orderId), userId: req.user?.id || null, reason: 'All delivery stops failed' });
+          notifyStatusChange({ orderId: req.params.orderId, status: 'failed', tenantId: req.tenantId, changedBy: req.user?.id || null });
+          dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'failed' });
         } else {
           // Some completed, some failed → partial delivery, mark as delivered
           const orderSets = ["status = 'delivered'", 'delivered_at = NOW()', 'completed_stops = ?'];
@@ -441,6 +470,9 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
             'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
             [req.params.orderId, 'delivered', req.user?.id || null, `Partial delivery: ${completedRow.cnt} completed, ${failedRow.cnt} failed`, lat || null, lng || null]
           );
+          notifyStatusChange({ orderId: req.params.orderId, status: 'delivered', tenantId: req.tenantId, changedBy: req.user?.id || null });
+          dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'delivered' });
+          await onOrderDelivered({ tenantId: req.tenantId, orderId: order.id, userId: req.user?.id || null });
         }
 
         // Cascade to packages: mark non-terminal packages based on their stop status
@@ -465,21 +497,22 @@ router.patch('/orders/:orderId/stops/:stopId/status', async (req, res) => {
             [req.params.orderId]
           );
           for (const fs of failedStops) {
-            await execute(
+            const ret = await execute(
               `INSERT IGNORE INTO returns_requests (tenant_id, order_id, order_number, reason, notes, status, created_by)
                VALUES (?, ?, ?, ?, ?, 'requested', ?)`,
               [req.tenantId, req.params.orderId, order.order_number || '',
                fs.failure_reason || 'Delivery failed',
                `Auto-created: Stop #${fs.sequence_number} (${fs.contact_name || 'N/A'}) failed`,
                req.user?.id || null]
-            ).catch(() => {});
+            ).catch(() => null);
+            if (ret?.affectedRows) dispatchReturnWebhook(req.tenantId, ret.insertId, 'return.created');
           }
         }
 
         // Release driver back to available
         if (order.driver_id) {
           const stillActive = await query(
-            "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','accepted','picked_up','in_transit') LIMIT 1",
+            "SELECT id FROM orders WHERE driver_id = ? AND id != ? AND status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery') LIMIT 1",
             [order.driver_id, req.params.orderId]
           );
           if (!stillActive.length) {
@@ -535,7 +568,7 @@ router.get('/driver/route', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND o.is_multi_stop = 1
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
        ORDER BY o.created_at ASC`,
       [driver.id, req.tenantId]
     );
@@ -576,7 +609,7 @@ router.get('/driver/route', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND (o.is_multi_stop = 0 OR o.is_multi_stop IS NULL)
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
        ORDER BY o.created_at ASC`,
       [driver.id, req.tenantId]
     );
@@ -678,7 +711,7 @@ router.get('/driver/route/summary', async (req, res) => {
     // Count all active orders
     const [orderCount] = await query(
       `SELECT COUNT(*) as cnt FROM orders
-       WHERE driver_id = ? AND tenant_id = ? AND status IN ('assigned','accepted','picked_up','in_transit')`,
+       WHERE driver_id = ? AND tenant_id = ? AND status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')`,
       [driver.id, req.tenantId]
     );
 
@@ -687,7 +720,7 @@ router.get('/driver/route/summary', async (req, res) => {
       `SELECT COUNT(*) as cnt FROM order_stops s
        JOIN orders o ON s.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
          AND s.status IN ('pending','arrived')`,
       [driver.id, req.tenantId]
     );
@@ -697,7 +730,7 @@ router.get('/driver/route/summary', async (req, res) => {
       `SELECT COUNT(*) as cnt FROM orders
        WHERE driver_id = ? AND tenant_id = ?
          AND (is_multi_stop = 0 OR is_multi_stop IS NULL)
-         AND status IN ('assigned','accepted','picked_up','in_transit')`,
+         AND status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')`,
       [driver.id, req.tenantId]
     );
 
@@ -713,14 +746,14 @@ router.get('/driver/route/summary', async (req, res) => {
       `SELECT COALESCE(SUM(cod_amount), 0) as amt FROM orders
        WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
          AND (is_multi_stop = 0 OR is_multi_stop IS NULL)
-         AND status IN ('assigned','accepted','picked_up','in_transit')`,
+         AND status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')`,
       [driver.id, req.tenantId]
     );
     const [codMulti] = await query(
       `SELECT COALESCE(SUM(s.cod_amount), 0) as amt FROM order_stops s
        JOIN orders o ON s.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
          AND s.status IN ('pending','arrived')`,
       [driver.id, req.tenantId]
     );
@@ -742,12 +775,103 @@ router.get('/driver/route/summary', async (req, res) => {
 
 
 /* ═══════════════════════════════════════════════════════════════
+   Optimize helpers — shared with routes/routing.js (optimize-driver)
+   ═══════════════════════════════════════════════════════════════ */
+
+/**
+ * OSRM TSP, then each order's pickup stops are put back ahead of its other stops (the solver
+ * knows nothing about stop_type). Only the positions an order already holds in the trip are
+ * refilled, so orders stay interleaved as optimized. If that moved anything the line and totals
+ * are re-fetched for the final order; if that fails no line is returned rather than a wrong one.
+ * stops = [{ id, order_id, stop_type?, lat, lng, ... }]
+ */
+export async function optimizeStopsPickupFirst(driverPos, stops) {
+  // Off the road map (it covers the Gulf states and Iraq): the order by straight line distance instead of an error (Nov 22 2026)
+  let result;
+  try {
+    result = await optimizeStops(driverPos, stops);
+  } catch (err) {
+    if (!err.unroutable) throw err;
+    result = optimizeStopsStraight(driverPos, stops);
+  }
+  const trip = result.optimized_order;
+  const slotsByOrder = new Map();
+  trip.forEach((s, i) => {
+    if (!slotsByOrder.has(s.order_id)) slotsByOrder.set(s.order_id, []);
+    slotsByOrder.get(s.order_id).push(i);
+  });
+  const ordered = [...trip];
+  for (const slots of slotsByOrder.values()) {
+    const own = slots.map(i => trip[i]);
+    const pickupFirst = [...own.filter(s => s.stop_type === 'pickup'), ...own.filter(s => s.stop_type !== 'pickup')];
+    pickupFirst.forEach((s, k) => { ordered[slots[k]] = s; });
+  }
+  if (ordered.some((s, i) => s !== trip[i])) {
+    result.optimized_order = ordered;
+    if (result.road === false) {
+      const line = straightPath(driverPos, ordered);
+      result.polyline = line.polyline;
+      result.straight_line_km = line.km;
+      return result;
+    }
+    try {
+      const r = await getRouteMulti([driverPos, ...ordered]);
+      result.total_distance_km = r.distance_km;
+      result.total_duration_min = r.duration_min;
+      result.polyline = r.polyline;
+    } catch {
+      // The trip's totals were for its own order: don't report them for this one
+      result.polyline = [];
+      result.total_distance_km = null;
+      result.total_duration_min = null;
+    }
+  }
+  return result;
+}
+
+/**
+ * Persist an optimized trip as per-order stop sequence numbers (1..n within each order).
+ * The trip's stops fill the places they held in their order, in trip order; the order's other
+ * stops (done, or without GPS) keep their place. Entries not of type 'multi' are skipped.
+ */
+export async function saveStopSequence(trip, tenantId) {
+  const tripIds = new Map(); // order_id -> stop ids in trip order
+  for (const s of trip) {
+    if (s.type !== 'multi') continue;
+    if (!tripIds.has(s.order_id)) tripIds.set(s.order_id, []);
+    tripIds.get(s.order_id).push(s.id);
+  }
+  if (!tripIds.size) return;
+
+  const rows = await query(
+    `SELECT id, order_id, sequence_number FROM order_stops
+     WHERE order_id IN (?) AND tenant_id = ?
+     ORDER BY order_id, sequence_number ASC, id ASC`,
+    [[...tripIds.keys()], tenantId]
+  );
+  for (const [orderId, tripOrder] of tripIds) {
+    const own = rows.filter(r => r.order_id === orderId);
+    const current = new Map(own.map(r => [r.id, r.sequence_number]));
+    const ids = tripOrder.filter(id => current.has(id));
+    const inTrip = new Set(ids);
+    let k = 0;
+    const final = own.map(r => (inTrip.has(r.id) ? ids[k++] : r.id));
+    for (let i = 0; i < final.length; i++) {
+      if (current.get(final[i]) !== i + 1) {
+        await execute('UPDATE order_stops SET sequence_number = ? WHERE id = ?', [i + 1, final[i]]);
+      }
+    }
+  }
+}
+
+
+/* ═══════════════════════════════════════════════════════════════
    9. POST /api/multi-stop/orders/:orderId/stops/optimize
       Auto-optimize stop order using OSRM TSP solver.
       Requires driver's current GPS position.
       Body: { driver_lat, driver_lng }
    ═══════════════════════════════════════════════════════════════ */
-router.post('/orders/:orderId/stops/optimize', async (req, res) => {
+router.post('/orders/:orderId/stops/optimize', ownOrder(orderOf.param('orderId')), async (req, res) => {
   try {
     const { driver_lat, driver_lng } = req.body;
     if (!driver_lat || !driver_lng) {
@@ -768,19 +892,17 @@ router.post('/orders/:orderId/stops/optimize', async (req, res) => {
     const driverPos = { lat: parseFloat(driver_lat), lng: parseFloat(driver_lng) };
     const stops = pendingStops.map(s => ({
       id: s.id,
+      order_id: s.order_id,
+      stop_type: s.stop_type,
+      type: 'multi',
       lat: parseFloat(s.lat),
       lng: parseFloat(s.lng),
     }));
 
-    const result = await optimizeStops(driverPos, stops);
+    const result = await optimizeStopsPickupFirst(driverPos, stops);
 
-    // Update sequence_number according to optimized order
-    for (let i = 0; i < result.optimized_order.length; i++) {
-      await execute(
-        'UPDATE order_stops SET sequence_number = ? WHERE id = ? AND order_id = ?',
-        [i + 1, result.optimized_order[i].id, req.params.orderId]
-      );
-    }
+    // Update sequence_number according to optimized order (finished stops keep their place)
+    await saveStopSequence(result.optimized_order, req.tenantId);
 
     const updatedStops = await query(
       'SELECT * FROM order_stops WHERE order_id = ? AND tenant_id = ? ORDER BY sequence_number ASC',
@@ -795,6 +917,8 @@ router.post('/orders/:orderId/stops/optimize', async (req, res) => {
         total_distance_km: result.total_distance_km,
         total_duration_min: result.total_duration_min,
         polyline: result.polyline,
+        road: result.road !== false,
+        straight_line_km: result.straight_line_km ?? null,
       }
     });
   } catch (err) {
@@ -825,11 +949,11 @@ router.post('/driver/optimize-all', async (req, res) => {
 
     // Gather all pending stops with GPS across all active orders
     const stops = await query(
-      `SELECT s.id, s.order_id, s.lat, s.lng, s.sequence_number, s.contact_name, s.address
+      `SELECT s.id, s.order_id, s.lat, s.lng, s.sequence_number, s.stop_type, s.contact_name, s.address
        FROM order_stops s
        JOIN orders o ON s.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
          AND s.status IN ('pending','arrived')
          AND s.lat IS NOT NULL AND s.lng IS NOT NULL`,
       [driver.id, req.tenantId]
@@ -842,7 +966,7 @@ router.post('/driver/optimize-all', async (req, res) => {
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND (o.is_multi_stop = 0 OR o.is_multi_stop IS NULL)
-         AND o.status IN ('assigned','accepted','picked_up','in_transit')
+         AND o.status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')
          AND o.recipient_lat IS NOT NULL AND o.recipient_lng IS NOT NULL`,
       [driver.id, req.tenantId]
     );
@@ -857,19 +981,10 @@ router.post('/driver/optimize-all', async (req, res) => {
     }
 
     const driverPos = { lat: parseFloat(driver_lat), lng: parseFloat(driver_lng) };
-    const result = await optimizeStops(driverPos, allStops);
+    const result = await optimizeStopsPickupFirst(driverPos, allStops);
 
-    // Re-sequence the multi-stop entries based on optimized order
-    let seq = 1;
-    for (const stop of result.optimized_order) {
-      if (stop.type === 'multi') {
-        await execute(
-          'UPDATE order_stops SET sequence_number = ? WHERE id = ?',
-          [seq, stop.id]
-        );
-      }
-      seq++;
-    }
+    // Re-sequence the multi-stop entries based on optimized order (numbered per order)
+    await saveStopSequence(result.optimized_order, req.tenantId);
 
     return res.json({
       success: true,
@@ -888,6 +1003,8 @@ router.post('/driver/optimize-all', async (req, res) => {
         total_distance_km: result.total_distance_km,
         total_duration_min: result.total_duration_min,
         polyline: result.polyline,
+        road: result.road !== false,
+        straight_line_km: result.straight_line_km ?? null,
       }
     });
   } catch (err) {

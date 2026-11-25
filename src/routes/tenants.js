@@ -1,8 +1,13 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import { query, execute } from '../lib/database.js';
-import { authMiddleware, platformOwnerOnly, tenantOwnerOnly, generateToken } from '../middleware/auth.js';
+import { seatUsersSql } from '../lib/driver-access.js';
+import { authMiddleware, platformOwnerOnly, tenantOwnerOnly, generateToken, requireRole } from '../middleware/auth.js';
+
+// Company account, subscription and usage are for the company's staff, not merchants or drivers
+const staffOnly = requireRole('admin', 'dispatcher', 'superadmin');
 import crypto from 'crypto';
+import { validatePassword, validatePhoneDigits } from '../lib/validation.js';
 
 const router = express.Router();
 
@@ -11,118 +16,12 @@ const router = express.Router();
 // =====================================================
 
 /**
- * Register a new tenant (Sign up)
- * Creates tenant, subscription, and admin user
+ * Old self-service signup, no longer used by any app. It skipped email
+ * verification, trusted a plan from the request and its trial never ended,
+ * so it is switched off: signups go through POST /api/public/signup.
  */
-router.post('/register', async (req, res) => {
-  try {
-    const { 
-      company_name, 
-      email, 
-      password, 
-      full_name, 
-      phone,
-      industry,
-      plan = 'trial'
-    } = req.body;
-    
-    if (!company_name || !email || !password) {
-      return res.status(400).json({ success: false, message: 'Company name, email, and password are required' });
-    }
-    
-    // Generate slug from company name
-    const slug = company_name.toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-|-$)/g, '')
-      .substring(0, 50);
-    
-    // Check if slug/email already exists
-    const [existing] = await query('SELECT id FROM tenants WHERE slug = ? OR email = ?', [slug, email]);
-    if (existing) {
-      return res.status(400).json({ success: false, message: 'Company or email already registered' });
-    }
-    
-    // Create tenant
-    const trialEnds = new Date();
-    trialEnds.setDate(trialEnds.getDate() + 14); // 14-day trial
-    
-    const tenantResult = await execute(
-      `INSERT INTO tenants (name, slug, subdomain, email, phone, industry, status, trial_ends_at) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [company_name, slug, slug, email, phone || null, industry || null, 'pending_verification', trialEnds]
-    );
-    const tenantId = tenantResult.insertId;
-    
-    // Create subscription
-    const planConfig = getPlanConfig(plan);
-    await execute(
-      `INSERT INTO subscriptions (tenant_id, plan, status, max_users, features, started_at, current_period_start, current_period_end) 
-       VALUES (?, ?, ?, ?, ?, NOW(), NOW(), ?)`,
-      [tenantId, 'trial', 'active', planConfig.maxUsers, JSON.stringify(planConfig.features), trialEnds]
-    );
-    
-    // Create admin user
-    const hashedPassword = await bcrypt.hash(password, 10);
-    const username = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
-    
-    const userResult = await execute(
-      `INSERT INTO users (tenant_id, username, email, password, full_name, role, permissions, is_owner) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [tenantId, username, email, hashedPassword, full_name || company_name, 'admin', JSON.stringify({ all: true }), 1]
-    );
-    
-    // Create default UAE delivery zones
-    const defaultZones = [
-      { name: 'Dubai', city: 'Dubai', emirate: 'Dubai', base_fee: 15.00 },
-      { name: 'Abu Dhabi', city: 'Abu Dhabi', emirate: 'Abu Dhabi', base_fee: 20.00 },
-      { name: 'Sharjah', city: 'Sharjah', emirate: 'Sharjah', base_fee: 18.00 }
-    ];
-    for (const zone of defaultZones) {
-      await execute(
-        'INSERT INTO zones (tenant_id, name, city, emirate, base_delivery_fee, is_active) VALUES (?, ?, ?, ?, ?, 1)',
-        [tenantId, zone.name, zone.city, zone.emirate, zone.base_fee]
-      );
-    }
-    
-    // Generate token for auto-login
-    const token = generateToken({
-      id: userResult.insertId,
-      tenant_id: tenantId,
-      username,
-      role: 'admin',
-      permissions: { all: true }
-    });
-    
-    // Log the registration
-    await execute(
-      'INSERT INTO audit_logs (tenant_id, user_id, action, entity_type, entity_id, new_values) VALUES (?, ?, ?, ?, ?, ?)',
-      [tenantId, userResult.insertId, 'tenant_registered', 'tenant', tenantId, JSON.stringify({ company_name, email })]
-    );
-    
-    res.status(201).json({
-      success: true,
-      message: 'Registration successful',
-      data: {
-        tenant: {
-          id: tenantId,
-          name: company_name,
-          slug,
-          subdomain: slug,
-          trial_ends_at: trialEnds
-        },
-        user: {
-          id: userResult.insertId,
-          username,
-          email,
-          role: 'admin'
-        },
-        token
-      }
-    });
-  } catch (error) {
-    console.error('Registration error:', error);
-    res.status(500).json({ success: false, message: 'Registration failed' });
-  }
+router.post('/register', (req, res) => {
+  return res.status(410).json({ success: false, message: 'This signup endpoint is no longer available. Please sign up at /signup.' });
 });
 
 /**
@@ -130,17 +29,14 @@ router.post('/register', async (req, res) => {
  */
 router.get('/check-availability', async (req, res) => {
   try {
-    const { slug, email } = req.query;
+    // Slug only. tenants.email is the owner's login now, so checking it here would tell anyone
+    // whether an address has an account. email_available stays for callers that read it.
+    const { slug } = req.query;
     const result = { slug_available: true, email_available: true };
     
     if (slug) {
       const [existing] = await query('SELECT id FROM tenants WHERE slug = ? OR subdomain = ?', [slug, slug]);
       result.slug_available = !existing;
-    }
-    
-    if (email) {
-      const [existing] = await query('SELECT id FROM tenants WHERE email = ?', [email]);
-      result.email_available = !existing;
     }
     
     res.json({ success: true, data: result });
@@ -156,7 +52,7 @@ router.get('/check-availability', async (req, res) => {
 /**
  * Get current tenant info
  */
-router.get('/current', authMiddleware, async (req, res) => {
+router.get('/current', authMiddleware, staffOnly, async (req, res) => {
   try {
     if (!req.tenantId) {
       return res.status(400).json({ success: false, message: 'No tenant context' });
@@ -176,7 +72,7 @@ router.get('/current', authMiddleware, async (req, res) => {
     }
     
     // Get user count
-    const [userCount] = await query('SELECT COUNT(*) as count FROM users WHERE tenant_id = ? AND is_active = 1', [req.tenantId]);
+    const [userCount] = await query(`SELECT COUNT(*) as count FROM users u WHERE u.tenant_id = ? AND ${seatUsersSql('u')}`, [req.tenantId]);
     tenant.current_users = userCount?.count || 0;
     
     res.json({ success: true, data: tenant });
@@ -225,7 +121,7 @@ router.patch('/current', authMiddleware, tenantOwnerOnly, async (req, res) => {
 /**
  * Get subscription info
  */
-router.get('/subscription', authMiddleware, async (req, res) => {
+router.get('/subscription', authMiddleware, staffOnly, async (req, res) => {
   try {
     const [subscription] = await query(
       `SELECT s.*, t.trial_ends_at, t.status as tenant_status
@@ -253,11 +149,11 @@ router.get('/subscription', authMiddleware, async (req, res) => {
 /**
  * Get usage statistics
  */
-router.get('/usage', authMiddleware, async (req, res) => {
+router.get('/usage', authMiddleware, staffOnly, async (req, res) => {
   try {
     const tenantId = req.tenantId;
     
-    const [users] = await query('SELECT COUNT(*) as count FROM users WHERE tenant_id = ? AND is_active = 1', [tenantId]);
+    const [users] = await query(`SELECT COUNT(*) as count FROM users u WHERE u.tenant_id = ? AND ${seatUsersSql('u')}`, [tenantId]);
     const [orders] = await query('SELECT COUNT(*) as count FROM orders WHERE tenant_id = ?', [tenantId]);
     const [drivers] = await query('SELECT COUNT(*) as count FROM drivers WHERE tenant_id = ?', [tenantId]);
     const [clients] = await query('SELECT COUNT(*) as count FROM clients WHERE tenant_id = ?', [tenantId]);
@@ -413,25 +309,6 @@ router.post('/:id/activate', authMiddleware, platformOwnerOnly, async (req, res)
   }
 });
 
-/**
- * Delete tenant (Platform admin only)
- */
-router.delete('/:id', authMiddleware, platformOwnerOnly, async (req, res) => {
-  try {
-    const tenantId = req.params.id;
-    
-    // Delete in order due to foreign keys
-    await execute('DELETE FROM subscriptions WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM users WHERE tenant_id = ?', [tenantId]);
-    await execute('DELETE FROM tenants WHERE id = ?', [tenantId]);
-    
-    res.json({ success: true, message: 'Tenant deleted' });
-  } catch (error) {
-    console.error('Delete tenant error:', error);
-    res.status(500).json({ success: false, message: 'Failed to delete tenant' });
-  }
-});
-
 // =====================================================
 // LICENSE KEY ROUTES
 // =====================================================
@@ -521,6 +398,11 @@ router.post('/licenses/validate', async (req, res) => {
 router.post('/licenses/activate', async (req, res) => {
   try {
     const { license_key, company_name, email, password, full_name } = req.body;
+    if (typeof license_key !== 'string' || !license_key || !company_name || !email) {
+      return res.status(400).json({ success: false, message: 'License key, company name, email and password are required' });
+    }
+    const pw = validatePassword(password);
+    if (!pw.ok) return res.status(400).json({ success: false, message: pw.message });
     
     // Validate license
     const [license] = await query(
@@ -559,7 +441,7 @@ router.post('/licenses/activate', async (req, res) => {
     );
     
     // Create admin user
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const hashedPassword = await bcrypt.hash(password, 12);
     const username = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
     
     const userResult = await execute(

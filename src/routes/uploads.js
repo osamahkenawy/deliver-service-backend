@@ -5,10 +5,13 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { query, execute } from '../lib/database.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { ownOrder, orderOf, ownDriver } from '../middleware/driver-scope.js';
 import { uploadToS3 } from '../lib/s3.js';
 
 const router = express.Router();
 router.use(authMiddleware);
+// Driver privacy (2026-11-14, middleware/driver-scope.js): a driver uploads proof and signatures only for their own orders
+// and stops (checked before the file is saved), and only their own photo.
 
 /* ── Upload Directory Setup ─────────────────────────────────── */
 const UPLOADS_DIR = path.resolve('uploads');
@@ -53,7 +56,12 @@ const stopProofPhoto = makeUpload('stop-proofs', 10);
 const signaturePhoto = makeUpload('signatures', 5);
 
 /* ── POST /api/uploads/logo/:variant — company logo upload (colored or white) ── */
-router.post('/logo/:variant?', logoUpload.single('file'), async (req, res) => {
+// Only admins change the company logo (this router is also open to dispatchers and drivers)
+const adminOnlyUpload = (req, res, next) => (['admin', 'superadmin', 'super_admin'].includes(req.user?.role)
+  ? next()
+  : res.status(403).json({ success: false, message: 'Only admins can change the company logo' }));
+
+router.post('/logo/:variant?', adminOnlyUpload, logoUpload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
 
@@ -102,7 +110,7 @@ router.post('/logo/:variant?', logoUpload.single('file'), async (req, res) => {
 });
 
 /* ── POST /api/uploads/drivers/:id/photo ───────────────────── */
-router.post('/drivers/:id/photo', driverPhoto.single('file'), async (req, res) => {
+router.post('/drivers/:id/photo', ownDriver('id'), driverPhoto.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const [driver] = await query(
@@ -144,7 +152,7 @@ async function saveBase64Signature(base64DataUrl, orderId) {
 }
 
 /* ── POST /api/uploads/orders/:id/proof ────────────────────── */
-router.post('/orders/:id/proof', proofPhoto.single('file'), async (req, res) => {
+router.post('/orders/:id/proof', ownOrder(orderOf.param('id')), proofPhoto.single('file'), async (req, res) => {
   try {
     const [order] = await query(
       'SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]
@@ -177,7 +185,7 @@ router.post('/orders/:id/proof', proofPhoto.single('file'), async (req, res) => 
 });
 
 /* ── POST /api/uploads/stops/:stopId/proof — Per-stop proof photo ── */
-router.post('/stops/:stopId/proof', stopProofPhoto.single('file'), async (req, res) => {
+router.post('/stops/:stopId/proof', ownOrder(orderOf.stop('stopId')), stopProofPhoto.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const [stop] = await query(
@@ -195,7 +203,7 @@ router.post('/stops/:stopId/proof', stopProofPhoto.single('file'), async (req, r
 });
 
 /* ── POST /api/uploads/orders/:id/signature — Recipient signature capture ── */
-router.post('/orders/:id/signature', signaturePhoto.single('file'), async (req, res) => {
+router.post('/orders/:id/signature', ownOrder(orderOf.param('id')), signaturePhoto.single('file'), async (req, res) => {
   try {
     const [order] = await query(
       'SELECT id, status FROM orders WHERE id = ? AND tenant_id = ?', [req.params.id, req.tenantId]

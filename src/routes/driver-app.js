@@ -33,17 +33,38 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
-import { query, execute } from '../lib/database.js';
-import { authMiddleware, generateToken } from '../middleware/auth.js';
+import pool, { query, execute } from '../lib/database.js';
+import { ensureDriverApplications } from '../lib/driver-applications.js';
+import { authMiddleware } from '../middleware/auth.js';
+import { issueSessionToken, revokeSession, revokeUserSessions } from '../lib/auth-sessions.js';
+import { hasInternalNotesColumn } from '../lib/support-tickets.js';
 import { loadSubscription } from '../middleware/plan-gate.js';
-import { recordDriverEarning, getFinancialConfig, computeDriverEarning } from '../lib/financial.js';
+import { getFinancialConfig, computeDriverEarning } from '../lib/financial.js';
 import { uploadToS3 } from '../lib/s3.js';
-import { sendEmail, buildEmailTemplate, getTenantBranding, getLogoCidAttachment } from '../lib/email.js';
-import { detectZone, haversineMeters } from '../lib/zone-detect.js';
+import { sendEmail, getTenantBranding } from '../lib/email.js';
+import { passwordResetCodeEmail } from '../lib/email-templates.js';
+import { haversineMeters } from '../lib/zone-detect.js';
 import { getIO } from '../lib/socket.js';
-import { driverLoginLimiter, driverOtpLimiter, driverPasswordResetLimiter } from '../lib/rate-limits.js';
+import { createInAppNotification, notifyStatusChange } from '../lib/notify.js';
+import { dispatchOrderWebhooks } from '../lib/webhook-dispatcher.js';
+import { onOrderDelivered, onOrderReturned, onOrderFailed, onOrderPickedUp, onPickupFailed, postCodCollected } from '../lib/order-lifecycle.js';
+import {
+  splitOpenSql, myOpenPickupSql, canPickupSql, canPickupParams,
+  isSplitOpen, canDoPickup, projectForDriver, pickupStep, afterDeliveryDriverChange,
+} from '../lib/pickup-assignment.js';
+import { logAudit } from '../lib/audit.js';
+import { appStatusSql, ensureOutForDeliveryStatus } from '../lib/order-status.js';
+import { codCashReady, codCashSql, readCollectedAmount, tellCashShort } from '../lib/cod-cash.js';
+import { DOOR_METHODS, ensurePaidByColumn, ensurePaidProofColumn } from '../lib/driver-cash.js';
+import { CASH_PAID_SQL } from '../lib/cash-limit.js';
+import { atWarehouse, atWarehouseSql, warehouseColumnsReady } from '../lib/warehouses.js';
+import { driverLoginLimiter, driverOtpLimiter, driverPasswordResetLimiter, authFailureIpLimiter } from '../lib/rate-limits.js';
+import { verifyLoginPassword } from '../lib/passwords.js';
+import { driverBlockedSql, driverDeactivatedBody, isBlocked } from '../lib/driver-access.js';
+import { validatePassword } from '../lib/validation.js';
 import jwt from 'jsonwebtoken';
 import { config as authConfig } from '../config.js';
+import { ensureSenderSchema } from '../lib/senders.js';
 
 const router = express.Router();
 
@@ -112,6 +133,17 @@ async function ensureDeliveryPhotosTable() {
         INDEX idx_dp_driver (driver_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+    // 'payment_proof' (driver app 2.0.3: a photo of a bank transfer or card receipt at the door) added to whatever list
+    // the column has, so no value it holds is ever dropped
+    const [col] = await query(
+      `SELECT COLUMN_TYPE AS t FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'delivery_photos' AND COLUMN_NAME = 'photo_type'`
+    );
+    const type = String(col?.t || '');
+    if (/^enum\(/i.test(type) && !type.includes("'payment_proof'")) {
+      await execute(`ALTER TABLE delivery_photos MODIFY photo_type ${type.replace(/\)\s*$/, ",'payment_proof')")} DEFAULT 'proof_of_delivery'`);
+      console.log('[DriverApp] delivery_photos.photo_type takes payment_proof');
+    }
     deliveryPhotosTableReady = true;
   } catch (e) {
     // Table might already exist — that's fine
@@ -122,6 +154,12 @@ async function ensureDeliveryPhotosTable() {
     }
   }
 }
+
+/* Order-level delivery photos: what the delivery photo grid lists and the per-order photo limit counts.
+   Pickup photos and per-package photos are also stored against the order with stop_id NULL; package
+   photos are the rows the package endpoint captions "Package #<id>". */
+const ORDER_DELIVERY_PHOTOS_WHERE =
+  "stop_id IS NULL AND photo_type NOT IN ('pickup_proof', 'payment_proof') AND (caption IS NULL OR caption NOT REGEXP '^Package #[0-9]+$')";
 
 /* ── Helper: save base64 signature (S3 with local fallback) ── */
 async function saveBase64Signature(base64DataUrl, id) {
@@ -199,6 +237,102 @@ async function getDriver(req) {
   return driver || null;
 }
 
+/* ── Helper: move an order's packages along with the order ──
+   Packages still in one of `fromStatuses` go to `toStatus`, each with a package_status_logs row.
+   Any other status (delivered, failed, returned, cancelled, already further along) is left alone,
+   so a repeat call is a no-op. Never throws: the order has already moved and must not fail here. */
+const PACKAGE_CASCADE_STAMPS = {
+  picked_up:  'picked_up_at = NOW()',
+  in_transit: 'in_transit_at = NOW(), picked_up_at = COALESCE(picked_up_at, NOW())',
+  out_for_delivery: 'in_transit_at = COALESCE(in_transit_at, NOW()), picked_up_at = COALESCE(picked_up_at, NOW())',
+};
+async function advanceOrderPackages(orderId, tenantId, fromStatuses, toStatus, { changedBy, note, lat, lng } = {}) {
+  try {
+    const inList = fromStatuses.map(() => '?').join(', ');
+    const pkgs = await query(
+      `SELECT id FROM packages WHERE order_id = ? AND tenant_id = ? AND status IN (${inList})`,
+      [orderId, tenantId, ...fromStatuses]
+    );
+    let moved = 0;
+    for (const pkg of pkgs) {
+      // Status re-checked here so a package changed since the SELECT is not overwritten
+      const result = await execute(
+        `UPDATE packages SET status = ?, ${PACKAGE_CASCADE_STAMPS[toStatus]}
+         WHERE id = ? AND tenant_id = ? AND status IN (${inList})`,
+        [toStatus, pkg.id, tenantId, ...fromStatuses]
+      );
+      if (!result.affectedRows) continue;
+      moved++;
+      await execute(
+        `INSERT INTO package_status_logs (package_id, order_id, tenant_id, status, changed_by, note, lat, lng)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [pkg.id, orderId, tenantId, toStatus, changedBy || null, note || null, lat || null, lng || null]
+      ).catch(e => console.error('[DriverApp] package status log error:', e.message));
+    }
+    return moved;
+  } catch (err) {
+    console.error(`[DriverApp] package cascade to ${toStatus} failed for order ${orderId}:`, err.message);
+    return 0;
+  }
+}
+
+/* One driver can collect an order and another deliver it (lib/pickup-assignment.js). The
+   released app has no roles, so an order waiting for another driver's pickup is hidden from its
+   delivery driver (SPLIT), the pickup driver's open pickups are listed as "accepted" (MY_PICKUP),
+   and every pickup and delivery action checks whose part it is. */
+const SPLIT = splitOpenSql('o');
+const MY_PICKUP = myOpenPickupSql('o');   // takes the driver id
+const CAN_PICKUP = canPickupSql('o');     // takes canPickupParams(driver id)
+// The status the app is shown (rows are either this driver's deliveries or their open pickups):
+// projectForDriver in SQL, for the app's status tabs and sort (Out for delivery reads as In transit,
+// an order waiting in a warehouse as Picked up: lib/order-status.js appStatus)
+const shownStatus = () => `(CASE WHEN ${SPLIT} THEN 'accepted' ELSE ${appStatusSql('o')} END)`;
+// The real status, a pickup done for another driver's delivery as "accepted" (the location checks)
+const WORK_STATUS = `(CASE WHEN ${SPLIT} THEN 'accepted' ELSE o.status END)`;
+// The timeline in the app labels the steps it knows
+const APP_LOG_STATUS = { out_for_delivery: 'in_transit', pickup_assigned: 'assigned', delivery_assigned: 'assigned' };
+const appLog = (l) => (APP_LOG_STATUS[l.status] ? { ...l, status: APP_LOG_STATUS[l.status], real_status: l.status } : l);
+// The parcel is with the driver on the way to the recipient (not waiting in a warehouse)
+const onTheWay = (o) => o.status === 'picked_up' || o.status === 'out_for_delivery' || (o.status === 'in_transit' && !atWarehouse(o));
+const OPEN_PICKUP_STEPS = "('none','pending_pickup','pickup_scheduled','en_route_to_pickup','driver_arrived')";
+
+/** The order's pickup if this driver may act on it: { order } or { error: [httpStatus, body] } */
+async function pickupFor(req, driver, columns = '') {
+  const [order] = await query(
+    `SELECT id, status, pickup_status, pickup_driver_id, pickup_driver_explicit, driver_id${columns ? ', ' + columns : ''}
+     FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)`,
+    [req.params.orderId, req.tenantId, driver.id, driver.id]
+  );
+  if (!order) return { error: [404, { success: false, message: 'Order not found or not assigned to you' }] };
+  if (!canDoPickup(order, driver.id)) {
+    return { error: [403, { success: false, code: 'NOT_YOUR_PICKUP', message: 'Another driver collects this order. You will be told when it is ready to deliver.' }] };
+  }
+  if (['delivered', 'failed', 'returned', 'cancelled'].includes(order.status)) {
+    return { error: [409, { success: false, code: 'ORDER_CLOSED', order_status: order.status, message: `This order is ${order.status}, so there is nothing to collect` }] };
+  }
+  return { order };
+}
+
+/** Why this driver can't do a delivery step on the order yet: [httpStatus, body], or null when they can */
+async function deliveryBlock(req, driver, orderId) {
+  const [o] = await query(
+    'SELECT id, status, pickup_status, pickup_driver_id, pickup_driver_explicit, driver_id FROM orders WHERE id = ? AND tenant_id = ?',
+    [orderId, req.tenantId]
+  );
+  if (!o) return null;
+  const mine = Number(o.driver_id) === Number(driver.id);
+  if (mine && isSplitOpen(o)) {
+    return [409, { success: false, code: 'WAITING_FOR_PICKUP', message: 'Another driver is collecting this order first. You will be told when it is ready to deliver.' }];
+  }
+  if (!mine && Number(o.pickup_driver_id) === Number(driver.id)) {
+    return [403, {
+      success: false, code: 'PICKUP_DRIVER_ONLY',
+      message: isSplitOpen(o) ? 'You are collecting this order: open it and tap "Pick up from client".' : 'Another driver delivers this order.',
+    }];
+  }
+  return null;
+}
+
 /* ╔═══════════════════════════════════════════════════════════════╗
    ║  A. AUTHENTICATION & PROFILE                                 ║
    ╚═══════════════════════════════════════════════════════════════╝ */
@@ -210,34 +344,8 @@ async function getDriver(req) {
  */
 router.post('/apply', async (req, res) => {
   try {
-    // Ensure the applications table exists (idempotent migration)
-    await execute(`
-      CREATE TABLE IF NOT EXISTS driver_applications (
-        id                INT AUTO_INCREMENT PRIMARY KEY,
-        full_name         VARCHAR(150) NOT NULL,
-        email             VARCHAR(200) NOT NULL,
-        phone             VARCHAR(50)  DEFAULT NULL,
-        password_hash     VARCHAR(255) NOT NULL,
-        vehicle_type      VARCHAR(80)  DEFAULT NULL,
-        preferred_company VARCHAR(200) DEFAULT NULL,
-        notes             TEXT         DEFAULT NULL,
-        status            ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
-        reviewed_by       INT          DEFAULT NULL,
-        assigned_tenant_id INT         DEFAULT NULL,
-        created_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        UNIQUE KEY uq_email (email)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    `);
-    // Add preferred_company column if it was created without it (existing installs)
-    await execute(`
-      ALTER TABLE driver_applications
-      ADD COLUMN IF NOT EXISTS preferred_company VARCHAR(200) DEFAULT NULL
-    `).catch(() => {});
-    await execute(`
-      ALTER TABLE driver_applications
-      ADD COLUMN IF NOT EXISTS assigned_tenant_id INT DEFAULT NULL
-    `).catch(() => {});
+    // One schema for driver_applications (lib/driver-applications.js, release 1.1 N8)
+    await ensureDriverApplications();
 
     const { full_name, email, phone, password, vehicle_type, preferred_company, notes } = req.body;
 
@@ -246,8 +354,9 @@ router.post('/apply', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Full name is required' });
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()))
       return res.status(400).json({ success: false, message: 'A valid email is required' });
-    if (!password || password.length < 6)
-      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+    const pw = validatePassword(password);
+    if (!pw.ok)
+      return res.status(400).json({ success: false, message: pw.message });
 
     // Check for duplicate email
     const [existing] = await query(
@@ -287,7 +396,7 @@ router.post('/apply', async (req, res) => {
  * Driver-only login (username, email, or phone)
  * B2/S1 — rate-limited to 5 failed attempts / 15 min per IP+username.
  */
-router.post('/login', driverLoginLimiter, async (req, res) => {
+router.post('/login', authFailureIpLimiter, driverLoginLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) {
@@ -299,7 +408,8 @@ router.post('/login', driverLoginLimiter, async (req, res) => {
               u.role, u.is_active, u.avatar_url,
               t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
               t.logo_url as tenant_logo, t.logo_url_white as tenant_logo_white,
-              d.id as driver_id
+              d.id as driver_id,
+              ${driverBlockedSql('u')} AS driver_blocked
        FROM users u
        LEFT JOIN tenants t ON u.tenant_id = t.id
        LEFT JOIN drivers d ON d.user_id = u.id
@@ -308,9 +418,13 @@ router.post('/login', driverLoginLimiter, async (req, res) => {
       [username, username, username, username]
     );
 
-    if (!users.length) return res.status(401).json({ success: false, message: 'Invalid credentials' });
-
     const user = users[0];
+    // Password first (dummy compare when no match) — account/subscription state is
+    // only revealed once the caller has proven they know the password.
+    const valid = await verifyLoginPassword(password, user?.password);
+    if (!user || !valid) return res.status(401).json({ success: false, message: 'Invalid credentials' });
+
+    if (isBlocked(user.driver_blocked)) return res.status(403).json(driverDeactivatedBody());
     if (!user.is_active) return res.status(403).json({ success: false, message: 'Account is inactive' });
     if (user.tenant_status === 'suspended') return res.status(403).json({ success: false, message: 'Account suspended. Your company account has been suspended. Please contact your administrator.' });
 
@@ -336,10 +450,8 @@ router.post('/login', driverLoginLimiter, async (req, res) => {
       }
     }
 
-    const valid = await bcrypt.compare(password, user.password);
-    if (!valid) return res.status(401).json({ success: false, message: 'Invalid credentials' });
-
-    const token = generateToken(user);
+    // The app's session, remembered (lib/auth-sessions.js): ends after 30 days without use, at logout or a new password
+    const { token } = await issueSessionToken(user, { remember: true, client: 'app', req });
     await execute('UPDATE users SET last_login_at = NOW() WHERE id = ?', [user.id]);
 
     // Load full driver profile
@@ -401,6 +513,18 @@ router.post('/login', driverLoginLimiter, async (req, res) => {
   }
 });
 
+/* Wrong reset-code guesses per user (in memory, per process). After MAX_OTP_FAILURES the code is
+ * cleared and the driver has to request a new one — bounds guessing across many IPs. */
+const MAX_OTP_FAILURES = 5;
+const otpFailures = new Map(); // userId -> { count, at }
+function recordOtpFailure(userId) {
+  const prev = otpFailures.get(userId);
+  const count = (prev && Date.now() - prev.at < 60 * 60 * 1000 ? prev.count : 0) + 1;
+  if (count >= MAX_OTP_FAILURES) { otpFailures.delete(userId); return true; }
+  otpFailures.set(userId, { count, at: Date.now() });
+  return false;
+}
+
 /**
  * POST /api/driver-app/forgot-password
  * Request password reset — sends OTP to driver's phone/email
@@ -426,8 +550,19 @@ router.post('/forgot-password', driverOtpLimiter, async (req, res) => {
     }
 
     const user = users[0];
-    // Generate 6-digit OTP
-    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    // Generate 6-digit OTP (CSPRNG)
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    otpFailures.delete(user.id);
+
+    // Answer before any per-account work (tenant settings, DB write, branding, email) so the
+    // response time doesn't reveal whether the account exists. The code is stored and sent below.
+    res.json({
+      success: true,
+      message: 'If the account exists, a reset code has been sent',
+      // B14 — only echo OTP when explicitly enabled. Hides OTPs from logs/responses
+      // even if NODE_ENV is misconfigured in a staging/prod environment.
+      _dev_otp: process.env.LOG_OTP_SECRET === 'true' ? otp : undefined,
+    });
     // B8 — OTP expiry is configurable per tenant via tenants.settings.otp_expiry_minutes (default 15)
     let otpMinutes = 15;
     try {
@@ -459,40 +594,14 @@ router.post('/forgot-password', driverOtpLimiter, async (req, res) => {
       );
       const tenantId = driverRows[0]?.tenant_id || null;
       const branding = await getTenantBranding(tenantId);
-      const cidLogo = getLogoCidAttachment();
-
-      const emailHtml = buildEmailTemplate({
-        logoUrl: branding.isSystem ? cidLogo.src : branding.logoUrl,
-        logoAlt: branding.name,
-        accentColor: '#0d9488',
-        title: 'Password Reset Code',
-        bodyHtml: `
-          <p style="color:#6b7280;line-height:1.75;margin-bottom:16px;">
-            Hi ${user.full_name || user.username},
-          </p>
-          <p style="color:#6b7280;line-height:1.75;margin-bottom:16px;">
-            You requested to reset your password. Use the following code in the Driver App:
-          </p>
-          <div style="background:#f0fdfa;border-radius:8px;padding:24px;text-align:center;margin:24px 0;">
-            <span style="font-size:32px;font-weight:700;letter-spacing:8px;color:#0d9488;">${otp}</span>
-          </div>
-          <p style="color:#6b7280;line-height:1.75;margin-bottom:16px;">
-            This code will expire in <strong>${otpMinutes} minutes</strong>.
-          </p>
-          <p style="color:#9ca3af;font-size:14px;margin-top:24px;">
-            If you didn't request this, please ignore this email.
-          </p>
-        `,
-        footerName: branding.name,
-        isSystem: branding.isSystem,
-      });
+      // Under the driver's company (email kit, Figma reset code 290:9)
+      const resetMail = passwordResetCodeEmail({ name: user.full_name || user.username, code: otp, minutes: otpMinutes, branding });
 
       sendEmail({
         to: driverEmail,
-        subject: `Your Password Reset Code: ${otp}`,
-        html: emailHtml,
+        subject: resetMail.subject, // code stays out of the subject (lock-screen / inbox previews)
+        html: resetMail.html,
         tenantId,
-        attachments: branding.isSystem ? [cidLogo.attachment] : [],
       }).then(result => {
         if (result.success) {
           console.log(`[DriverApp] Password reset OTP email sent to ${driverEmail}`);
@@ -510,17 +619,9 @@ router.post('/forgot-password', driverOtpLimiter, async (req, res) => {
     if (process.env.LOG_OTP_SECRET === 'true') {
       console.log(`[DriverApp] Password reset OTP for ${user.username}: ${otp}`);
     }
-
-    return res.json({
-      success: true,
-      message: 'If the account exists, a reset code has been sent',
-      // B14 — only echo OTP when explicitly enabled. Hides OTPs from logs/responses
-      // even if NODE_ENV is misconfigured in a staging/prod environment.
-      _dev_otp: process.env.LOG_OTP_SECRET === 'true' ? otp : undefined,
-    });
   } catch (err) {
     console.error('[DriverApp] forgot-password error:', err);
-    return res.status(500).json({ success: false, message: 'Failed to process request' });
+    if (!res.headersSent) return res.status(500).json({ success: false, message: 'Failed to process request' });
   }
 });
 
@@ -529,15 +630,14 @@ router.post('/forgot-password', driverOtpLimiter, async (req, res) => {
  * Reset password using OTP
  * B2/S1 — rate-limited to 10 attempts / 15 min per IP+identifier.
  */
-router.post('/reset-password', driverPasswordResetLimiter, async (req, res) => {
+router.post('/reset-password', authFailureIpLimiter, driverPasswordResetLimiter, async (req, res) => {
   try {
     const { identifier, otp, new_password } = req.body;
     if (!identifier || !otp || !new_password) {
       return res.status(400).json({ success: false, message: 'identifier, otp, and new_password are required' });
     }
-    if (new_password.length < 6) {
-      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
-    }
+    const pw = validatePassword(new_password);
+    if (!pw.ok) return res.status(400).json({ success: false, message: pw.message });
 
     const users = await query(
       `SELECT u.id, u.password_reset_token, u.password_reset_expires
@@ -548,10 +648,15 @@ router.post('/reset-password', driverPasswordResetLimiter, async (req, res) => {
       [identifier, identifier, identifier, identifier]
     );
 
-    if (!users.length) return res.status(400).json({ success: false, message: 'Invalid request' });
+    // Same answer for an unknown account as for a wrong code, so this can't be used to find accounts
+    if (!users.length) return res.status(400).json({ success: false, message: 'Invalid or expired reset code' });
 
     const user = users[0];
     if (!user.password_reset_token || user.password_reset_token !== otp) {
+      // The rate limiters are per IP — also burn the code after a few wrong guesses on this account
+      if (user.password_reset_token && recordOtpFailure(user.id)) {
+        await execute('UPDATE users SET password_reset_token = NULL, password_reset_expires = NULL WHERE id = ?', [user.id]);
+      }
       return res.status(400).json({ success: false, message: 'Invalid or expired reset code' });
     }
     if (new Date(user.password_reset_expires) < new Date()) {
@@ -563,6 +668,8 @@ router.post('/reset-password', driverPasswordResetLimiter, async (req, res) => {
       'UPDATE users SET password = ?, password_reset_token = NULL, password_reset_expires = NULL WHERE id = ?',
       [hash, user.id]
     );
+    otpFailures.delete(user.id);
+    await revokeUserSessions(user.id); // a new password signs every device out
 
     return res.json({ success: true, message: 'Password reset successfully. Please login with your new password.' });
   } catch (err) {
@@ -573,6 +680,198 @@ router.post('/reset-password', driverPasswordResetLimiter, async (req, res) => {
 
 // ── All routes below require authentication ──────────────────
 router.use(authMiddleware);
+
+// authMiddleware already refuses a driver login whose driver profile was deactivated (401, code
+// DRIVER_DEACTIVATED). A staff login linked to a deactivated driver profile is refused the driver
+// app too, with 403 so the app shows why instead of signing a staff member out on every call.
+router.use(async (req, res, next) => {
+  if (req.user.role === 'driver') return next();
+  try {
+    const [row] = await query(
+      'SELECT COUNT(*) AS n, COALESCE(SUM(is_active = 1), 0) AS active FROM drivers WHERE user_id = ? AND tenant_id = ?',
+      [req.user.id, req.tenantId]
+    );
+    if (Number(row?.n) > 0 && Number(row?.active) === 0) return res.status(403).json(driverDeactivatedBody());
+  } catch (err) {
+    console.error('[DriverApp] driver profile check failed:', err.message);
+  }
+  return next();
+});
+
+/* ── Account deletion (App Store guideline 5.1.1(v)) ───────────
+   POST /api/driver-app/account/delete  { password }
+   The driver re-enters their password. In one transaction their login is disabled for good and their
+   own personal details are anonymised (drivers, users and their sign-up application). Tenant records
+   stay: orders, earnings, COD, ratings, proof photos and GPS history are kept for the company under
+   "Deleted driver #<id>" (owner decision 2026-10-22 — tenant data is never deleted). Company admins get
+   an in-app notification. Registered before the subscription check so a driver whose company's plan
+   has lapsed can still delete their account. */
+const ACTIVE_DRIVER_ORDER_STATUSES = ['assigned', 'accepted', 'pickup_assigned', 'picked_up', 'in_transit', 'delivery_assigned', 'out_for_delivery'];
+let accountDeletionsTableReady = false;
+async function ensureAccountDeletionsTable() {
+  if (accountDeletionsTableReady) return;
+  await execute(`
+    CREATE TABLE IF NOT EXISTS driver_account_deletions (
+      id             INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id      INT DEFAULT NULL,
+      driver_id      INT DEFAULT NULL,
+      user_id        INT NOT NULL,
+      active_orders  INT NOT NULL DEFAULT 0,
+      source         VARCHAR(30) NOT NULL DEFAULT 'driver_app',
+      created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      KEY idx_dad_tenant (tenant_id, created_at),
+      KEY idx_dad_driver (driver_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+  accountDeletionsTableReady = true;
+}
+
+router.post('/account/delete', authFailureIpLimiter, async (req, res) => {
+  if (req.user.role !== 'driver') {
+    return res.status(403).json({ success: false, message: 'Only driver accounts can be deleted here' });
+  }
+  const { password } = req.body || {};
+  if (!password || typeof password !== 'string') {
+    return res.status(400).json({ success: false, code: 'password_required', message: 'Enter your password to confirm' });
+  }
+
+  let conn;
+  try {
+    // 400 rather than 401: the app treats any 401 as an expired session and signs the driver out
+    const [user] = await query('SELECT id, email, password FROM users WHERE id = ?', [req.user.id]);
+    if (!(await verifyLoginPassword(password, user?.password))) {
+      return res.status(400).json({ success: false, code: 'invalid_password', message: 'Password is incorrect' });
+    }
+
+    await ensureAccountDeletionsTable(); // DDL commits implicitly, so it runs before the transaction
+    const columnRows = await query(
+      `SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS col FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME IN ('users', 'drivers', 'driver_applications', 'driver_refresh_tokens', 'device_tokens')`
+    );
+    const columns = new Set(columnRows.map(r => r.col));
+    // Only columns this database actually has, so an older schema doesn't fail the whole request
+    const setExisting = (table, values) => {
+      const keys = Object.keys(values).filter(k => columns.has(`${table}.${k}`));
+      return { sql: keys.map(k => `${k} = ?`).join(', '), params: keys.map(k => values[k]) };
+    };
+
+    const driver = await getDriver(req);
+    const label = `Deleted driver #${driver?.id ?? user.id}`;
+    const emails = [...new Set([user.email, driver?.email].filter(Boolean).map(e => String(e).trim().toLowerCase()))];
+    let activeOrders = 0;
+    if (driver) {
+      const [row] = await query(
+        `SELECT COUNT(*) AS n FROM orders WHERE driver_id = ? AND tenant_id = ?
+            AND status IN (${ACTIVE_DRIVER_ORDER_STATUSES.map(() => '?').join(', ')})`,
+        [driver.id, req.tenantId, ...ACTIVE_DRIVER_ORDER_STATUSES]
+      );
+      activeOrders = Number(row?.n) || 0;
+    }
+    // A password nobody knows, so the row can't be signed into even if an admin re-activates it
+    const lockedPassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+
+    const u = setExisting('users', {
+      full_name: label,
+      username: `deleted-driver-${user.id}`,
+      email: `deleted-driver-${user.id}@deleted.invalid`,
+      phone: null,
+      avatar_url: null,
+      password: lockedPassword,
+      is_active: 0,
+      password_reset_token: null,
+      password_reset_expires: null,
+      email_verification_token: null,
+      email_verification_expires: null,
+    });
+    await conn.query(`UPDATE users SET ${u.sql} WHERE id = ?`, [...u.params, user.id]);
+
+    if (driver) {
+      const d = setExisting('drivers', {
+        full_name: label,
+        phone: '',
+        email: null,
+        national_id: null,
+        license_number: null,
+        vehicle_plate: null,
+        vehicle_model: null,
+        vehicle_color: null,
+        avatar_url: null,
+        photo_url: null,
+        phone_verified_at: null,
+        status: 'offline',
+        is_active: 0,
+      });
+      await conn.query(`UPDATE drivers SET ${d.sql} WHERE id = ? AND tenant_id = ?`, [...d.params, driver.id, req.tenantId]);
+    }
+
+    // The sign-up application (/apply) holds the same name, email and phone plus a password hash
+    if (emails.length && columns.has('driver_applications.email')) {
+      const a = setExisting('driver_applications', { full_name: 'Deleted applicant', phone: null, password_hash: '', notes: null });
+      await conn.query(
+        `UPDATE driver_applications SET ${a.sql}, email = CONCAT('deleted-application-', id, '@deleted.invalid')
+          WHERE LOWER(email) IN (?)`,
+        [...a.params, emails]
+      );
+    }
+
+    if (columns.has('driver_refresh_tokens.user_id')) {
+      await conn.query(
+        'UPDATE driver_refresh_tokens SET revoked_at = NOW() WHERE (user_id = ? OR driver_id = ?) AND revoked_at IS NULL',
+        [user.id, driver?.id ?? null]
+      );
+    }
+    if (columns.has('device_tokens.user_id')) {
+      await conn.query('DELETE FROM device_tokens WHERE user_id = ?', [user.id]);
+    }
+
+    await conn.query(
+      'INSERT INTO driver_account_deletions (tenant_id, driver_id, user_id, active_orders) VALUES (?, ?, ?, ?)',
+      [req.tenantId || null, driver?.id ?? null, user.id, activeOrders]
+    );
+    await conn.commit();
+
+    // Nothing below may throw: the deletion is committed.
+    // Avatar files are the driver's own photo; proof photos and signatures stay with the orders.
+    for (const url of new Set([driver?.avatar_url, driver?.photo_url])) {
+      if (typeof url === 'string' && url.startsWith('/uploads/drivers/')) {
+        fs.promises.unlink(path.join(UPLOADS_DIR, 'drivers', path.basename(url))).catch(() => {});
+      }
+    }
+    logAudit({
+      tenantId: req.tenantId, userId: user.id, action: 'driver.account_deleted', entityType: 'driver',
+      entityId: driver?.id, newValue: { source: 'driver_app', active_orders: activeOrders },
+    });
+    const admins = await query(
+      "SELECT id FROM users WHERE tenant_id = ? AND role IN ('admin','manager','dispatcher') AND is_active = 1",
+      [req.tenantId]
+    ).catch(() => []);
+    const name = driver?.full_name || req.user.full_name || 'A driver';
+    const body = `${name} (driver #${driver?.id ?? '-'}) deleted their account in the driver app. `
+      + `Their personal details were removed; their orders, earnings and COD records are kept under "${label}".`
+      + (activeOrders
+        ? ` ${activeOrders} active order${activeOrders === 1 ? ' is' : 's are'} still assigned to them and need${activeOrders === 1 ? 's' : ''} reassigning.`
+        : '');
+    for (const admin of admins) {
+      createInAppNotification({
+        tenantId: req.tenantId, userId: admin.id, title: 'A driver deleted their account',
+        body, type: 'warning', icon: '⚠️', link: '/drivers',
+      });
+    }
+    console.log(`[DriverApp] account deleted: user ${user.id}, driver ${driver?.id ?? '-'}, tenant ${req.tenantId}, active orders ${activeOrders}`);
+
+    return res.json({ success: true, message: 'Your account has been deleted' });
+  } catch (err) {
+    if (conn) await conn.rollback().catch(() => {});
+    console.error('[DriverApp] account delete error:', err);
+    return res.status(500).json({ success: false, message: 'Could not delete the account. Nothing was changed.' });
+  } finally {
+    if (conn) conn.release();
+  }
+});
 
 // ── Load subscription/plan features (photo limits, etc.) ─────
 router.use(loadSubscription);
@@ -619,12 +918,22 @@ router.get('/profile', async (req, res) => {
          SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
          SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
-         SUM(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 ELSE 0 END) as active,
-         COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END), 0) as total_earned,
-         COALESCE(SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN delivery_fee ELSE 0 END), 0) as earned_today
+         SUM(CASE WHEN status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery') THEN 1 ELSE 0 END) as active,
+         0 as total_earned,
+         0 as earned_today
        FROM orders WHERE driver_id = ? AND tenant_id = ?`,
       [driver.id, req.tenantId]
     );
+    // Earned = the driver's pay entries (driver_earnings), never the customer's delivery fee (release 1.0, Q9)
+    try {
+      const [pay] = await query(
+        `SELECT COALESCE(SUM(CASE WHEN status <> 'cancelled' THEN net_amount ELSE 0 END), 0) AS total,
+                COALESCE(SUM(CASE WHEN status <> 'cancelled' AND DATE(created_at) = CURDATE() THEN net_amount ELSE 0 END), 0) AS today
+           FROM driver_earnings WHERE driver_id = ? AND tenant_id = ?`,
+        [driver.id, req.tenantId]
+      );
+      if (stats && pay) { stats.total_earned = Number(pay.total) || 0; stats.earned_today = Number(pay.today) || 0; }
+    } catch (_) { /* no earnings table yet: stays 0 */ }
 
     const [zone] = driver.zone_id
       ? await query('SELECT id, name, city FROM zones WHERE id = ?', [driver.zone_id])
@@ -729,9 +1038,8 @@ router.post('/change-password', async (req, res) => {
     if (!current_password || !new_password) {
       return res.status(400).json({ success: false, message: 'current_password and new_password required' });
     }
-    if (new_password.length < 6) {
-      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
-    }
+    const pw = validatePassword(new_password);
+    if (!pw.ok) return res.status(400).json({ success: false, message: pw.message });
 
     const [user] = await query('SELECT password FROM users WHERE id = ?', [req.user.id]);
     const valid = await bcrypt.compare(current_password, user.password);
@@ -739,6 +1047,7 @@ router.post('/change-password', async (req, res) => {
 
     const hashed = await bcrypt.hash(new_password, 12);
     await execute('UPDATE users SET password = ? WHERE id = ?', [hashed, req.user.id]);
+    await revokeUserSessions(req.user.id, { keepSid: req.sessionId }); // other devices sign in again
 
     return res.json({ success: true, message: 'Password changed successfully' });
   } catch (err) {
@@ -838,56 +1147,39 @@ router.get('/dashboard', async (req, res) => {
     // Today's stats
     const [today] = await query(
       `SELECT
-         COUNT(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 END) as active_orders,
+         COUNT(CASE WHEN status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery') THEN 1 END) as active_orders,
          COUNT(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN 1 END) as delivered_today,
          COUNT(CASE WHEN status = 'failed' AND DATE(failed_at) = CURDATE() THEN 1 END) as failed_today,
          COUNT(CASE WHEN status = 'returned' AND DATE(returned_at) = CURDATE() THEN 1 END) as returned_today,
          COUNT(CASE WHEN DATE(created_at) = CURDATE() AND status NOT IN ('cancelled') THEN 1 END) as assigned_today,
-         COALESCE(SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN delivery_fee ELSE 0 END), 0) as earned_today,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN cod_amount ELSE 0 END), 0) as cod_collected_today,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','accepted','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as cod_pending
-       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
+         0 as earned_today,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN ${codCashSql('o')} ELSE 0 END), 0) as cod_collected_today,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery') THEN cod_amount ELSE 0 END), 0) as cod_pending
+       FROM orders o WHERE o.driver_id = ? AND o.tenant_id = ? AND NOT ${SPLIT}`,
       [driver.id, req.tenantId]
     );
+    // Pickups this driver does for other drivers' deliveries are active work too
+    const [pickupWork] = await query(`SELECT COUNT(*) AS n FROM orders o WHERE o.tenant_id = ? AND ${MY_PICKUP}`, [req.tenantId, driver.id]);
+    today.active_orders = Number(today.active_orders || 0) + Number(pickupWork?.n || 0);
 
-    // Use driver_earnings for accurate earned_today if available
+    // Earned today: the earnings recorded for the driver today (release 2.1f-a, D116: never one worked out here),
+    // cancelled ones left out, fines counted against
     try {
       const [earnRow] = await query(
-        `SELECT COALESCE(SUM(net_amount), 0) as total FROM driver_earnings WHERE driver_id = ? AND tenant_id = ? AND DATE(created_at) = CURDATE()`,
+        `SELECT COALESCE(SUM(CASE WHEN COALESCE(earning_type, 'delivery') = 'penalty' THEN -ABS(net_amount) ELSE net_amount END), 0) as total
+         FROM driver_earnings WHERE driver_id = ? AND tenant_id = ? AND status <> 'cancelled' AND DATE(created_at) = CURDATE()`,
         [driver.id, req.tenantId]
       );
-      if (parseFloat(earnRow?.total) > 0) {
-        today.earned_today = parseFloat(earnRow.total);
-      } else if (parseFloat(today.delivered_today) > 0) {
-        // No driver_earnings yet — compute from settings on-the-fly
-        try {
-          const { getFinancialConfig, computeDriverEarning } = await import('../lib/financial.js');
-          const config = await getFinancialConfig(req.tenantId);
-          const rate = parseFloat(config.driverEarningRate) || 0;
-          if (rate > 0) {
-            const todaysOrders = await query(
-              `SELECT delivery_fee, cod_amount, payment_method FROM orders WHERE driver_id = ? AND tenant_id = ? AND status = 'delivered' AND DATE(delivered_at) = CURDATE()`,
-              [driver.id, req.tenantId]
-            );
-            let totalEarned = 0;
-            for (const o of todaysOrders) {
-              const codAmt = o.payment_method === 'cod' ? (parseFloat(o.cod_amount) || 0) : 0;
-              const { netEarning } = computeDriverEarning({ deliveryFee: parseFloat(o.delivery_fee) || 0, codAmount: codAmt, config });
-              totalEarned += netEarning;
-            }
-            if (totalEarned > 0) today.earned_today = Math.round(totalEarned * 100) / 100;
-          }
-        } catch (_) {}
-      }
+      today.earned_today = Math.round((parseFloat(earnRow?.total) || 0) * 100) / 100;
     } catch (_) {}
 
     // Pending pickup count
     const [pickups] = await query(
       `SELECT COUNT(*) as pending_pickups
-       FROM orders WHERE tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)
-         AND pickup_status IN ('none','pending_pickup','pickup_scheduled','en_route_to_pickup')
-         AND status NOT IN ('cancelled','delivered','returned')`,
-      [req.tenantId, driver.id, driver.id]
+       FROM orders o WHERE o.tenant_id = ? AND ${CAN_PICKUP}
+         AND o.pickup_status IN ${OPEN_PICKUP_STEPS}
+         AND o.status IN ('pending','confirmed','assigned','accepted','pickup_assigned')`,
+      [req.tenantId, ...canPickupParams(driver.id)]
     );
 
     // Next pending stop (for "Navigate to next" button)
@@ -898,7 +1190,7 @@ router.get('/dashboard', async (req, res) => {
        JOIN orders o ON o.id = os.order_id
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND os.status = 'pending'
-         AND o.status IN ('picked_up','in_transit')
+         AND o.status IN ('picked_up','in_transit','delivery_assigned','out_for_delivery')
        ORDER BY os.sequence_number ASC
        LIMIT 3`,
       [driver.id, req.tenantId]
@@ -943,6 +1235,9 @@ router.post('/orders/:id/accept', async (req, res) => {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
+    const blocked = await deliveryBlock(req, driver, req.params.id);
+    if (blocked) return res.status(blocked[0]).json(blocked[1]);
+
     const [order] = await query(
       'SELECT * FROM orders WHERE id = ? AND driver_id = ? AND tenant_id = ?',
       [req.params.id, driver.id, req.tenantId]
@@ -969,6 +1264,7 @@ router.post('/orders/:id/accept', async (req, res) => {
        VALUES (?, 'accepted', ?, 'Driver accepted order')`,
       [order.id, req.user.id]
     );
+    dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'accepted' });
 
     return res.json({ success: true, message: 'Order accepted', order_id: order.id });
   } catch (err) {
@@ -1003,10 +1299,11 @@ router.post('/orders/:id/reject', async (req, res) => {
       `UPDATE orders SET driver_id = NULL, status = 'pending' WHERE id = ?`,
       [order.id]
     );
+    await afterDeliveryDriverChange({ tenantId: req.tenantId, orderId: order.id, oldDriverId: driver.id, newDriverId: null });
 
     // Release driver back to available if they have no other active orders
     const [activeCount] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','picked_up','in_transit')",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')",
       [driver.id]
     );
     if (!activeCount?.cnt || activeCount.cnt === 0) {
@@ -1019,6 +1316,7 @@ router.post('/orders/:id/reject', async (req, res) => {
        VALUES (?, 'pending', ?, ?)`,
       [order.id, req.user.id, `Driver rejected: ${reason}`]
     );
+    dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'pending' });
 
     return res.json({ success: true, message: 'Order rejected and returned to dispatch pool', order_id: order.id });
   } catch (err) {
@@ -1039,16 +1337,18 @@ router.get('/orders', async (req, res) => {
     const { status, date, page = 1, limit = 50, search, sort, payment_method, has_cod, priority, order_type } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
 
-    let where = 'o.driver_id = ? AND o.tenant_id = ?';
-    const params = [driver.id, req.tenantId];
+    // The orders this driver delivers (not those still waiting for another driver's pickup) and
+    // the pickups they do for other drivers, shown as "accepted"
+    let where = `o.tenant_id = ? AND ((o.driver_id = ? AND NOT ${SPLIT}) OR ${MY_PICKUP})`;
+    const params = [req.tenantId, driver.id, driver.id];
 
     if (status) {
       if (status === 'active') {
-        where += " AND o.status IN ('assigned','accepted','picked_up','in_transit')";
+        where += ` AND ${shownStatus()} IN ('assigned','accepted','picked_up','in_transit')`;
       } else if (status === 'completed') {
-        where += " AND o.status IN ('delivered','returned')";
+        where += ` AND ${shownStatus()} IN ('delivered','returned')`;
       } else {
-        where += ' AND o.status = ?';
+        where += ` AND ${shownStatus()} = ?`;
         params.push(status);
       }
     }
@@ -1107,7 +1407,7 @@ router.get('/orders', async (req, res) => {
         break;
       default:
         // Default: status priority then newest
-        orderBy = `CASE o.status
+        orderBy = `CASE ${shownStatus()}
            WHEN 'in_transit' THEN 1
            WHEN 'picked_up' THEN 2
            WHEN 'accepted' THEN 3
@@ -1117,13 +1417,21 @@ router.get('/orders', async (req, res) => {
         break;
     }
 
+    // A person sender's columns, for the order total (lib/pickup-assignment.js projectForDriver); NULL when they
+    // could not be made, so the list never fails over them
+    let senderCols = 'o.sender_type, o.item_price, o.fee_payer';
+    try { await ensureSenderSchema(); } catch { senderCols = 'NULL AS sender_type, NULL AS item_price, NULL AS fee_payer'; }
+
     const orders = await query(
       `SELECT o.id, o.order_number, o.tracking_token, o.status,
               o.sender_name, o.sender_phone, o.sender_address, o.sender_lat, o.sender_lng,
               o.recipient_name, o.recipient_phone, o.recipient_address,
               o.recipient_area, o.recipient_emirate, o.recipient_lat, o.recipient_lng,
               o.pickup_status, o.pickup_scheduled_at, o.pickup_confirmed_at,
+              o.driver_id, o.pickup_driver_id, o.pickup_driver_explicit,
+              ${warehouseColumnsReady() ? 'o.warehouse_id' : 'NULL AS warehouse_id'},
               o.order_type, o.category, o.payment_method, o.cod_amount, o.delivery_fee,
+              o.discount, o.vat_amount, ${senderCols},
               o.weight_kg, o.description, o.special_instructions,
               o.is_multi_stop, o.total_stops, o.completed_stops, o.total_packages,
               o.signature_url, o.proof_of_delivery_url,
@@ -1152,7 +1460,7 @@ router.get('/orders', async (req, res) => {
       `SELECT COUNT(*) as total FROM orders o WHERE ${where}`, params
     );
 
-    return res.json({ success: true, data: orders, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+    return res.json({ success: true, data: orders.map(o => projectForDriver(o, driver.id)), pagination: { page: parseInt(page), limit: parseInt(limit), total } });
   } catch (err) {
     console.error('[DriverApp] orders error:', err);
     return res.status(500).json({ success: false, message: 'Failed to load orders' });
@@ -1208,13 +1516,23 @@ router.get('/orders/:id', async (req, res) => {
       [order.id]
     );
 
+    // Driver app 2.0.0 to 2.0.3 match a scanned code only against a package's barcode and tracking number, so a shop's
+    // own label (orders.reference_id, Velora Nov 23 2026) never checked the package and a required scan blocked the stop.
+    // For a one package order those apps get the shop's number as that package's tracking number: they show the barcode,
+    // and the tracking number is only a second code their scanner takes. 2.0.4 matches the order's own codes itself.
+    const appVersion = /^2\.0\.(\d+)$/.exec(String(req.get('X-App-Version') || '').trim());
+    const shopRef = order.reference_id == null ? '' : String(order.reference_id).trim();
+    if (appVersion && Number(appVersion[1]) <= 3 && shopRef && packages.length === 1 && packages[0].barcode && packages[0].barcode !== shopRef) {
+      packages[0] = { ...packages[0], tracking_number: shopRef };
+    }
+
     return res.json({
       success: true,
       data: {
-        ...order,
+        ...projectForDriver(order, driver.id),
         packages,
         stops,
-        status_logs: statusLogs,
+        status_logs: statusLogs.map(appLog),
       },
     });
   } catch (err) {
@@ -1244,11 +1562,11 @@ router.get('/route', async (req, res) => {
               'pickup' as stop_type
        FROM orders o
        LEFT JOIN tenants t ON t.id = o.tenant_id
-       WHERE o.tenant_id = ? AND (o.pickup_driver_id = ? OR o.driver_id = ?)
-         AND o.pickup_status IN ('none','pending_pickup','pickup_scheduled','en_route_to_pickup')
-         AND o.status NOT IN ('cancelled','delivered','returned')
+       WHERE o.tenant_id = ? AND ${CAN_PICKUP}
+         AND o.pickup_status IN ${OPEN_PICKUP_STEPS}
+         AND o.status IN ('pending','confirmed','assigned','accepted','pickup_assigned')
        ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
-      [req.tenantId, driver.id, driver.id]
+      [req.tenantId, ...canPickupParams(driver.id)]
     );
 
     // Delivery stops (from order_stops for multi-stop, or from order itself for single-stop)
@@ -1262,7 +1580,7 @@ router.get('/route', async (req, res) => {
        JOIN orders o ON o.id = os.order_id
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND os.status = 'pending'
-         AND o.status IN ('picked_up','in_transit')
+         AND o.status IN ('picked_up','in_transit','delivery_assigned','out_for_delivery')
        ORDER BY os.sequence_number ASC`,
       [driver.id, req.tenantId]
     );
@@ -1279,7 +1597,7 @@ router.get('/route', async (req, res) => {
        FROM orders o
        LEFT JOIN order_stops os ON os.order_id = o.id
        WHERE o.driver_id = ? AND o.tenant_id = ?
-         AND o.status IN ('picked_up','in_transit')
+         AND o.status IN ('picked_up','in_transit','delivery_assigned','out_for_delivery')
          AND o.is_multi_stop = 0
          AND os.id IS NULL
        ORDER BY o.created_at ASC`,
@@ -1289,13 +1607,15 @@ router.get('/route', async (req, res) => {
     // Summary
     const [summary] = await query(
       `SELECT
-         COUNT(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 END) as total_active_orders,
-         SUM(CASE WHEN status IN ('picked_up','in_transit') THEN total_stops - completed_stops ELSE 0 END) as remaining_stops,
+         COUNT(CASE WHEN status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery') THEN 1 END) as total_active_orders,
+         SUM(CASE WHEN status IN ('picked_up','in_transit','delivery_assigned','out_for_delivery') THEN total_stops - completed_stops ELSE 0 END) as remaining_stops,
          SUM(CASE WHEN status = 'delivered' AND DATE(delivered_at) = CURDATE() THEN 1 ELSE 0 END) as completed_today,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','accepted','picked_up','in_transit') THEN cod_amount ELSE 0 END), 0) as pending_cod
-       FROM orders WHERE driver_id = ? AND tenant_id = ?`,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery') THEN cod_amount ELSE 0 END), 0) as pending_cod
+       FROM orders o WHERE o.driver_id = ? AND o.tenant_id = ? AND NOT ${SPLIT}`,
       [driver.id, req.tenantId]
     );
+    const [pickupWork] = await query(`SELECT COUNT(*) AS n FROM orders o WHERE o.tenant_id = ? AND ${MY_PICKUP}`, [req.tenantId, driver.id]);
+    summary.total_active_orders = Number(summary.total_active_orders || 0) + Number(pickupWork?.n || 0);
 
     return res.json({
       success: true,
@@ -1334,21 +1654,34 @@ router.get('/pickups', async (req, res) => {
               o.pickup_notes, o.pickup_confirmed_at,
               o.order_type, o.category, o.payment_method, o.cod_amount,
               o.weight_kg, o.description, o.special_instructions,
-              o.total_packages,
-              c.full_name AS client_name, c.phone AS client_phone,
+              o.total_packages, o.driver_id, o.pickup_driver_id, o.pickup_driver_explicit,
+              c.full_name AS client_name, c.phone AS client_phone, c.company_name AS client_company,
               z.name AS zone_name
        FROM orders o
        LEFT JOIN clients c ON o.client_id = c.id
        LEFT JOIN zones z ON o.zone_id = z.id
        WHERE o.tenant_id = ?
-         AND (o.pickup_driver_id = ? OR o.driver_id = ?)
-         AND o.pickup_status IN ('none', 'pending_pickup', 'pickup_scheduled', 'en_route_to_pickup', 'driver_arrived')
-         AND o.status NOT IN ('cancelled', 'delivered', 'returned')
+         AND ${CAN_PICKUP}
+         AND o.pickup_status IN ${OPEN_PICKUP_STEPS}
+         AND o.status IN ('pending','confirmed','assigned','accepted','pickup_assigned')
        ORDER BY o.pickup_scheduled_at ASC, o.created_at ASC`,
-      [req.tenantId, driver.id, driver.id]
+      [req.tenantId, ...canPickupParams(driver.id)]
     );
 
-    return res.json({ success: true, data: rows });
+    // The released pickup screens read the step as `status` (the order's own status, e.g.
+    // "confirmed", left them with no button), and merchant_name, pickup_address, package_count, scheduled_at
+    const data = rows.map(r => ({
+      ...r,
+      order_id: r.id,
+      order_status: r.status,
+      status: pickupStep(r.pickup_status),
+      merchant_name: r.client_company || r.client_name || r.sender_name || null,
+      pickup_address: r.sender_address,
+      package_count: r.total_packages || 1,
+      scheduled_at: r.pickup_scheduled_at,
+      driver_role: 'pickup',
+    }));
+    return res.json({ success: true, data });
   } catch (err) {
     console.error('[DriverApp] pickups error:', err);
     return res.status(500).json({ success: false, message: 'Failed to load pickups' });
@@ -1365,21 +1698,20 @@ router.post('/pickups/:orderId/en-route', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const { lat, lng } = req.body;
-    const [order] = await query(
-      'SELECT id, pickup_status, status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
-      [req.params.orderId, req.tenantId, driver.id, driver.id]
-    );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found or not assigned to you' });
+    const chk = await pickupFor(req, driver);
+    if (chk.error) return res.status(chk.error[0]).json(chk.error[1]);
+    const { order } = chk;
+    if (order.pickup_status === 'picked_up') return res.status(400).json({ success: false, message: 'Already picked up' });
 
     await execute(
-      "UPDATE orders SET pickup_status = 'en_route_to_pickup' WHERE id = ? AND tenant_id = ?",
+      "UPDATE orders SET pickup_status = 'en_route_to_pickup' WHERE id = ? AND tenant_id = ? AND COALESCE(pickup_status, 'none') <> 'picked_up'",
       [order.id, req.tenantId]
     );
 
     // Log pickup sub-step (don't duplicate the main order status)
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'accepted', req.user.id, 'Driver en route to pickup', lat || null, lng || null]
+      [order.id, order.status, req.user.id, 'Driver en route to pickup', lat || null, lng || null]
     );
 
     return res.json({ success: true, message: 'En route to pickup' });
@@ -1399,11 +1731,16 @@ router.post('/pickups/:orderId/arrived', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const { lat, lng } = req.body;
-    const [order] = await query(
-      'SELECT id, pickup_status, status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
-      [req.params.orderId, req.tenantId, driver.id, driver.id]
+    const chk = await pickupFor(req, driver);
+    if (chk.error) return res.status(chk.error[0]).json(chk.error[1]);
+    const { order } = chk;
+    if (order.pickup_status === 'picked_up') return res.status(400).json({ success: false, message: 'Already picked up' });
+
+    // Saved on the order too, so the pickup screen opened again from the order offers "Confirm"
+    await execute(
+      "UPDATE orders SET pickup_status = 'driver_arrived' WHERE id = ? AND tenant_id = ? AND COALESCE(pickup_status, 'none') <> 'picked_up'",
+      [order.id, req.tenantId]
     );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
     // Update pickup_request
     const [existingReq] = await query(
@@ -1419,7 +1756,7 @@ router.post('/pickups/:orderId/arrived', async (req, res) => {
 
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'accepted', req.user.id, 'Driver arrived at pickup location', lat || null, lng || null]
+      [order.id, order.status, req.user.id, 'Driver arrived at pickup location', lat || null, lng || null]
     );
 
     return res.json({ success: true, message: 'Arrived at pickup location' });
@@ -1439,11 +1776,9 @@ router.post('/pickups/:orderId/proof-photo', proofUpload.single('file'), async (
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const [order] = await query(
-      'SELECT id FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
-      [req.params.orderId, req.tenantId, driver.id, driver.id]
-    );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const chk = await pickupFor(req, driver);
+    if (chk.error) return res.status(chk.error[0]).json(chk.error[1]);
+    const { order } = chk;
 
     await ensureDeliveryPhotosTable();
 
@@ -1476,11 +1811,9 @@ router.post('/pickups/:orderId/signature', signatureUpload.single('file'), async
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const [order] = await query(
-      'SELECT id FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
-      [req.params.orderId, req.tenantId, driver.id, driver.id]
-    );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const chk = await pickupFor(req, driver);
+    if (chk.error) return res.status(chk.error[0]).json(chk.error[1]);
+    const { order } = chk;
 
     let url;
     if (!req.file && req.body?.signature) {
@@ -1512,60 +1845,43 @@ router.post('/pickups/:orderId/confirm', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const { barcode_scanned, notes, lat, lng, scanned_packages, signature, signature_url, proof_photo_url } = req.body;
-    const [order] = await query(
-      'SELECT id, pickup_status, status, tracking_token FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
-      [req.params.orderId, req.tenantId, driver.id, driver.id]
-    );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const chk = await pickupFor(req, driver, 'tracking_token');
+    if (chk.error) return res.status(chk.error[0]).json(chk.error[1]);
+    const { order } = chk;
     if (order.pickup_status === 'picked_up') {
       return res.status(400).json({ success: false, message: 'Already picked up' });
     }
-
-    const now = new Date();
 
     // Handle signature (pre-uploaded URL or raw base64)
     const resolvedSignatureUrl = sanitizeMediaUrl(signature_url) || (signature ? await saveBase64Signature(signature, order.id) : null);
     const safeProofUrl = sanitizeMediaUrl(proof_photo_url);
 
-    // Mark order as picked up (pickup signature goes to pickup_signature_url, NOT signature_url which is the client/recipient signature)
+    // The pickup's own proof (pickup_signature_url, NOT signature_url which is the recipient's)
     await execute(
       `UPDATE orders SET
-         pickup_status = 'picked_up', pickup_confirmed_at = ?,
          pickup_notes = COALESCE(?, pickup_notes),
          pickup_signature_url = COALESCE(?, pickup_signature_url),
-         pickup_proof_url = COALESCE(?, pickup_proof_url),
-         status = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN 'picked_up' ELSE status END,
-         picked_up_at = CASE WHEN status IN ('pending','confirmed','assigned','accepted') THEN ? ELSE picked_up_at END
+         pickup_proof_url = COALESCE(?, pickup_proof_url)
        WHERE id = ? AND tenant_id = ?`,
-      [now, notes || null, resolvedSignatureUrl || null, safeProofUrl || null, now, order.id, req.tenantId]
+      [notes || null, resolvedSignatureUrl || null, safeProofUrl || null, order.id, req.tenantId]
     );
 
-    // Update packages status if scanned
+    // Picked up: the order and its packages, the pickup request, the pickup commission, and the
+    // delivery driver told the parcel is ready (or the team that it needs one)
+    await onOrderPickedUp({
+      tenantId: req.tenantId, orderId: order.id, userId: req.user.id, driverId: driver.id,
+      note: `Pickup confirmed by driver. ${notes || ''}`.trim(), lat, lng,
+      request: { barcode: barcode_scanned, proofUrl: safeProofUrl, signatureUrl: resolvedSignatureUrl },
+    });
+
+    // Scanned packages (never resets a package that is further along)
     if (Array.isArray(scanned_packages) && scanned_packages.length) {
       for (const barcode of scanned_packages) {
         await execute(
-          "UPDATE packages SET status = 'picked_up', picked_up_at = ? WHERE barcode = ? AND order_id = ? AND tenant_id = ?",
-          [now, barcode, order.id, req.tenantId]
+          "UPDATE packages SET status = 'picked_up', picked_up_at = NOW() WHERE barcode = ? AND order_id = ? AND tenant_id = ? AND status IN ('created','warehouse_in','assigned')",
+          [barcode, order.id, req.tenantId]
         );
       }
-    }
-
-    // Log
-    await execute(
-      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'picked_up', req.user.id, `Pickup confirmed by driver. ${notes || ''}`.trim(), lat || null, lng || null]
-    );
-
-    // Update pickup_request
-    const [existingReq] = await query(
-      `SELECT id FROM pickup_requests WHERE order_id = ? AND tenant_id = ? AND status NOT IN ('picked_up','failed','cancelled') ORDER BY id DESC LIMIT 1`,
-      [order.id, req.tenantId]
-    );
-    if (existingReq) {
-      await execute(
-        "UPDATE pickup_requests SET status = 'picked_up', picked_up_at = ?, barcode_scanned = ?, proof_photo_url = COALESCE(?, proof_photo_url), signature_url = COALESCE(?, signature_url), lat = ?, lng = ? WHERE id = ?",
-        [now, barcode_scanned || null, safeProofUrl || null, resolvedSignatureUrl || null, lat || null, lng || null, existingReq.id]
-      );
     }
 
     return res.json({ success: true, message: 'Pickup confirmed successfully' });
@@ -1587,34 +1903,13 @@ router.post('/pickups/:orderId/fail', async (req, res) => {
     const { reason, lat, lng } = req.body;
     if (!reason) return res.status(400).json({ success: false, message: 'reason is required' });
 
-    const [order] = await query(
-      'SELECT id, pickup_status FROM orders WHERE id = ? AND tenant_id = ? AND (pickup_driver_id = ? OR driver_id = ?)',
-      [req.params.orderId, req.tenantId, driver.id, driver.id]
-    );
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const chk = await pickupFor(req, driver);
+    if (chk.error) return res.status(chk.error[0]).json(chk.error[1]);
+    const { order } = chk;
+    if (order.pickup_status === 'picked_up') return res.status(400).json({ success: false, message: 'Already picked up' });
 
-    await execute(
-      "UPDATE orders SET pickup_status = 'pickup_failed', pickup_notes = ?, pickup_driver_id = NULL WHERE id = ? AND tenant_id = ?",
-      [reason, order.id, req.tenantId]
-    );
-
-    // Log — keep current status (accepted), don't regress to 'assigned'
-    await execute(
-      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'accepted', req.user.id, `Pickup failed: ${reason}`, lat || null, lng || null]
-    );
-
-    // Update pickup_request
-    const [existingReq] = await query(
-      `SELECT id FROM pickup_requests WHERE order_id = ? AND tenant_id = ? AND status NOT IN ('picked_up','failed','cancelled') ORDER BY id DESC LIMIT 1`,
-      [order.id, req.tenantId]
-    );
-    if (existingReq) {
-      await execute(
-        "UPDATE pickup_requests SET status = 'failed', failed_at = NOW(), failure_reason = ?, lat = ?, lng = ? WHERE id = ?",
-        [reason, lat || null, lng || null, existingReq.id]
-      );
-    }
+    // Waits for the team (who get a bell) to reschedule or reassign it
+    await onPickupFailed({ tenantId: req.tenantId, orderId: order.id, userId: req.user.id, reason, lat, lng });
 
     return res.json({ success: true, message: 'Pickup failure reported' });
   } catch (err) {
@@ -1625,7 +1920,9 @@ router.post('/pickups/:orderId/fail', async (req, res) => {
 
 /**
  * POST /api/driver-app/orders/:orderId/start-delivery
- * Transition order from picked_up → in_transit (out for delivery)
+ * The driver sets off to the recipient: Out for delivery, from Picked up or from a warehouse
+ * (In transit there, which the app in the stores shows as Picked up). Until the database takes the
+ * new status (lib/order-status.js) it is In transit, as before.
  */
 router.post('/orders/:orderId/start-delivery', async (req, res) => {
   try {
@@ -1633,28 +1930,44 @@ router.post('/orders/:orderId/start-delivery', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const { lat, lng } = req.body;
+    const blocked = await deliveryBlock(req, driver, req.params.orderId);
+    if (blocked) return res.status(blocked[0]).json(blocked[1]);
     const [order] = await query(
-      "SELECT id, status FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
+      "SELECT * FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!['picked_up'].includes(order.status)) {
+    const to = (await ensureOutForDeliveryStatus()) ? 'out_for_delivery' : 'in_transit';
+    if (order.status === to) return res.json({ success: true, message: 'Delivery already started' });
+    if (!['picked_up', 'in_transit', 'delivery_assigned'].includes(order.status)) {
       return res.status(400).json({ success: false, message: `Cannot start delivery from status '${order.status}'. Pickup must be completed first.` });
     }
+    const leaving = atWarehouse(order) ? order.warehouse_id : null; // the warehouse it leaves, for its report
 
-    await execute(
-      "UPDATE orders SET status = 'in_transit', in_transit_at = NOW() WHERE id = ? AND tenant_id = ?",
-      [order.id, req.tenantId]
+    const moved = await execute(
+      `UPDATE orders SET status = ?, ${to === 'out_for_delivery' ? 'out_for_delivery_at' : 'in_transit_at'} = NOW()
+       WHERE id = ? AND tenant_id = ? AND status = ?`,
+      [to, order.id, req.tenantId, order.status]
     );
+    if (!moved.affectedRows) return res.status(409).json({ success: false, message: 'The order changed meanwhile. Please refresh.' });
+    // Cascade to packages (also catches packages a pickup left in created / assigned), so the
+    // app's later PATCH /packages/:id/status (delivered / failed) is a valid transition
+    await advanceOrderPackages(order.id, req.tenantId, ['created', 'warehouse_in', 'assigned', 'picked_up', ...(to === 'in_transit' ? [] : ['in_transit'])], to, {
+      changedBy: req.user.id, note: 'Out for delivery', lat, lng,
+    });
     await execute(
       "UPDATE drivers SET status = 'busy' WHERE id = ?", [driver.id]
     );
     await execute(
-      'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'in_transit', req.user.id, 'Out for delivery', lat || null, lng || null]
+      `INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng${leaving ? ', warehouse_id' : ''})
+       VALUES (?, ?, ?, ?, ?, ?${leaving ? ', ?' : ''})`,
+      [order.id, to, req.user.id, 'Out for delivery', lat || null, lng || null, ...(leaving ? [leaving] : [])]
     );
+    // The customer's "on the way" messages (email, WhatsApp when connected), as from the dashboard
+    notifyStatusChange({ orderId: order.id, status: to, tenantId: req.tenantId, changedBy: req.user.id });
+    dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: to });
 
-    return res.json({ success: true, message: 'Delivery started — out for delivery' });
+    return res.json({ success: true, message: 'Delivery started: out for delivery' });
   } catch (err) {
     console.error('[DriverApp] start-delivery error:', err);
     return res.status(500).json({ success: false, message: 'Failed to start delivery' });
@@ -1776,7 +2089,7 @@ router.post('/stops/:stopId/complete', async (req, res) => {
 
     // If all stops completed → mark order as delivered
     if (allDone) {
-      await execute(
+      const done = await execute(
         `UPDATE orders SET status = 'delivered', delivered_at = ? WHERE id = ? AND status != 'delivered'`,
         [now, stop.order_id]
       );
@@ -1784,20 +2097,24 @@ router.post('/stops/:stopId/complete', async (req, res) => {
         'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
         [stop.order_id, 'delivered', req.user.id, 'All stops completed', lat || null, lng || null]
       );
+      if (done.affectedRows) {
+        notifyStatusChange({ orderId: stop.order_id, status: 'delivered', tenantId: req.tenantId, changedBy: req.user.id });
+        dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: stop.order_id, status: 'delivered' });
+      }
 
-      // #201 — Auto-record driver earning
-      const [orderForEarning] = await query(
-        'SELECT delivery_fee, cod_amount FROM orders WHERE id = ?', [stop.order_id]
-      ).catch(() => [{}]);
-      recordDriverEarning({
-        tenantId: req.tenantId, driverId: driver.id, orderId: stop.order_id,
-        deliveryFee: parseFloat(orderForEarning?.delivery_fee) || 0,
-        codAmount: parseFloat(orderForEarning?.cod_amount) || 0,
-      }).catch(e => console.error('[DriverApp] stop earning error:', e.message));
+      // Invoice, driver earning (#201), COD ledger, packages. COD counts as collected only when
+      // every stop with cash on delivery says it was collected.
+      const [codOpen] = await query(
+        "SELECT COUNT(*) AS n FROM order_stops WHERE order_id = ? AND cod_amount > 0 AND COALESCE(cod_collected, 0) = 0 AND status = 'completed'",
+        [stop.order_id]
+      ).catch(() => [{ n: 0 }]);
+      if (done.affectedRows) {
+        await onOrderDelivered({ tenantId: req.tenantId, orderId: stop.order_id, userId: req.user.id, codCollected: !(Number(codOpen?.n) > 0) });
+      }
 
       // Release driver
       const [activeCount] = await query(
-        "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
+        "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','pickup_assigned','in_transit','delivery_assigned','out_for_delivery','picked_up') AND id != ?",
         [driver.id, stop.order_id]
       );
       if (activeCount.cnt === 0) {
@@ -1905,25 +2222,32 @@ router.post('/scan', async (req, res) => {
     const { barcode } = req.body;
     if (!barcode) return res.status(400).json({ success: false, message: 'barcode is required' });
 
-    // Try packages table first
+    // Try packages table first (a package's barcode or its tracking number; the driver's own package first)
     const [pkg] = await query(
       `SELECT p.*, o.order_number, o.status as order_status, o.driver_id, o.pickup_driver_id,
               o.tracking_token, o.payment_method, o.recipient_name as order_recipient,
               o.recipient_phone as order_phone, o.recipient_address as order_address
        FROM packages p
        JOIN orders o ON o.id = p.order_id
-       WHERE p.barcode = ? AND p.tenant_id = ?`,
-      [barcode, req.tenantId]
+       WHERE (p.barcode = ? OR p.tracking_number = ?) AND p.tenant_id = ?
+       ORDER BY (o.driver_id <=> ? OR o.pickup_driver_id <=> ?) DESC, p.id DESC
+       LIMIT 1`,
+      [barcode, barcode, req.tenantId, driver.id, driver.id]
     );
 
     if (!pkg) {
-      // Try order barcode / tracking token
+      // The order's own codes: the tracking number, the order number, the AWB, and the shop's own number
+      // (orders.reference_id, which shops print on their own labels). orders has no barcode column: asking for one
+      // failed every lookup that reached here with a 500 (Velora's drivers scanning shop labels, Nov 23 2026).
+      // A shop's number can repeat across shippers, so the driver's own order comes first, then the newest.
       const [order] = await query(
         `SELECT id, order_number, tracking_token, status, driver_id, pickup_driver_id,
                 recipient_name, recipient_phone, recipient_address, cod_amount, payment_method
          FROM orders
-         WHERE (barcode = ? OR tracking_token = ? OR order_number = ?) AND tenant_id = ?`,
-        [barcode, barcode, barcode, req.tenantId]
+         WHERE (tracking_token = ? OR order_number = ? OR awb_number = ? OR reference_id = ?) AND tenant_id = ?
+         ORDER BY (driver_id <=> ? OR pickup_driver_id <=> ?) DESC, id DESC
+         LIMIT 1`,
+        [barcode, barcode, barcode, barcode, req.tenantId, driver.id, driver.id]
       );
       if (!order) {
         return res.status(404).json({ success: false, message: 'Barcode not found', barcode });
@@ -1934,12 +2258,19 @@ router.post('/scan', async (req, res) => {
         success: true,
         type: 'order',
         is_assigned: isAssigned,
-        data: order,
+        // Driver privacy (2026-11-14): another driver's order answers only which order it is
+        data: isAssigned ? order : { id: order.id, order_number: order.order_number, status: order.status },
       });
     }
 
     // Validate driver assignment
     const isAssigned = pkg.driver_id === driver.id || pkg.pickup_driver_id === driver.id;
+    // Driver privacy (2026-11-14): another driver's package answers only which package it is, never the customer or money
+    if (!isAssigned) {
+      return res.json({ success: true, type: 'package', is_assigned: false, data: { package_id: pkg.id, barcode: pkg.barcode,
+        tracking_number: pkg.tracking_number, order_id: pkg.order_id, order_number: pkg.order_number, order_status: pkg.order_status,
+        status: pkg.status } });
+    }
 
     return res.json({
       success: true,
@@ -2094,41 +2425,102 @@ router.post('/orders/:orderId/proof-photo', proofUpload.single('file'), async (r
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
     await ensureDeliveryPhotosTable();
+    const { photo_type, caption, lat, lng } = req.body;
+    // A photo of a bank transfer or a card receipt at the door (driver app 2.0.3): its own type, outside the delivery
+    // photos' limit and grid, and never the order's proof of delivery. The delivery saves its url on the order
+    const payment = photo_type === 'payment_proof';
 
-    // Plan-based photo limit
+    // Plan-based photo limit (delivery photos only; pickup and package photos don't use it up)
     const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
     const [countRow] = await query(
-      'SELECT COUNT(*) as cnt FROM delivery_photos WHERE order_id = ? AND stop_id IS NULL',
+      `SELECT COUNT(*) as cnt FROM delivery_photos WHERE order_id = ? AND ${ORDER_DELIVERY_PHOTOS_WHERE}`,
       [order.id]
     );
-    if (countRow.cnt >= photoLimit) {
+    if (!payment && countRow.cnt >= photoLimit) {
       // Clean up uploaded file
       fs.unlink(req.file.path, () => {});
       return res.status(403).json({ success: false, message: `Photo limit reached (${photoLimit} per order on your plan)`, limit: photoLimit, current: countRow.cnt });
     }
 
     const url = `/uploads/proofs/${req.file.filename}`;
-    const { photo_type, caption, lat, lng } = req.body;
+    // The delivery photo grid also offers "Pickup proof"; store it as 'other' so it stays in the grid and
+    // in the limit. Only the pickup endpoint writes 'pickup_proof' rows (excluded by ORDER_DELIVERY_PHOTOS_WHERE).
+    const type = payment ? 'payment_proof' : photo_type === 'pickup_proof' ? 'other' : (photo_type || 'proof_of_delivery');
 
     // Insert into delivery_photos
     await execute(
       `INSERT INTO delivery_photos (tenant_id, order_id, stop_id, driver_id, photo_url, photo_type, caption, lat, lng)
        VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
-      [req.tenantId, order.id, driver.id, url, photo_type || 'proof_of_delivery', caption || null, lat || null, lng || null]
+      [req.tenantId, order.id, driver.id, url, type, caption || null, lat || null, lng || null]
     );
 
-    // Also update legacy single-photo column with latest
-    await execute('UPDATE orders SET proof_of_delivery_url = ? WHERE id = ?', [url, order.id]);
+    // Also update legacy single-photo column with latest (a delivery photo, never a payment one)
+    if (!payment) await execute('UPDATE orders SET proof_of_delivery_url = ? WHERE id = ?', [url, order.id]);
 
-    // Return all photos for this order
+    // Return the order's delivery photos (same set the limit counts)
     const photos = await query(
-      'SELECT id, photo_url, photo_type, caption, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ? AND stop_id IS NULL ORDER BY uploaded_at ASC',
+      `SELECT id, photo_url, photo_type, caption, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ? AND ${ORDER_DELIVERY_PHOTOS_WHERE} ORDER BY uploaded_at ASC`,
       [order.id]
     );
 
     return res.json({ success: true, url, photos, limit: photoLimit, count: photos.length, message: 'Proof photo uploaded' });
   } catch (err) {
     console.error('[DriverApp] proof-photo upload error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Photo upload failed' });
+  }
+});
+
+/**
+ * POST /api/driver-app/packages/:packageId/proof-photo
+ * Upload a proof photo for one package (driver app: pickup and per-package delivery screens).
+ * Saved to delivery_photos against the package's order; delivery photos also set
+ * packages.proof_photo_url. The app sends no photo_type, so it is inferred from the
+ * order's pickup progress.
+ */
+router.post('/packages/:packageId/proof-photo', proofUpload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+    const driver = await getDriver(req);
+    if (!driver) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(404).json({ success: false, message: 'Driver profile not found' });
+    }
+
+    const [pkg] = await query(
+      `SELECT p.id, p.order_id, o.pickup_status
+         FROM packages p
+         JOIN orders o ON o.id = p.order_id AND o.tenant_id = p.tenant_id
+        WHERE p.id = ? AND p.tenant_id = ? AND (o.driver_id = ? OR o.pickup_driver_id = ?)`,
+      [req.params.packageId, req.tenantId, driver.id, driver.id]
+    );
+    if (!pkg) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(404).json({ success: false, message: 'Package not found' });
+    }
+
+    await ensureDeliveryPhotosTable();
+
+    const url = `/uploads/proofs/${req.file.filename}`;
+    const { photo_type, caption, lat, lng } = req.body;
+    const pickupInProgress = ['pending_pickup', 'pickup_scheduled', 'en_route_to_pickup', 'driver_arrived']
+      .includes(pkg.pickup_status);
+    const type = ['proof_of_delivery', 'pickup_proof', 'damage', 'other'].includes(photo_type)
+      ? photo_type
+      : (pickupInProgress ? 'pickup_proof' : 'proof_of_delivery');
+
+    await execute(
+      `INSERT INTO delivery_photos (tenant_id, order_id, stop_id, driver_id, photo_url, photo_type, caption, lat, lng)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+      [req.tenantId, pkg.order_id, driver.id, url, type, caption || `Package #${pkg.id}`, lat || null, lng || null]
+    );
+
+    if (type === 'proof_of_delivery') {
+      await execute('UPDATE packages SET proof_photo_url = ? WHERE id = ?', [url, pkg.id]);
+    }
+
+    return res.json({ success: true, url, data: { url }, photo_type: type, message: 'Package photo uploaded' });
+  } catch (err) {
+    console.error('[DriverApp] package proof-photo upload error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Photo upload failed' });
   }
 });
@@ -2285,7 +2677,8 @@ router.post('/stops/:stopId/signature', signatureUpload.single('file'), async (r
 
 /**
  * GET /api/driver-app/orders/:orderId/photos
- * Get all photos for an order
+ * Get the order's delivery photos (the delivery photo grid); ?scope=all returns every photo of the
+ * order, pickup, package and stop photos included
  */
 router.get('/orders/:orderId/photos', async (req, res) => {
   try {
@@ -2300,8 +2693,9 @@ router.get('/orders/:orderId/photos', async (req, res) => {
 
     await ensureDeliveryPhotosTable();
 
+    const deliveryOnly = req.query.scope !== 'all';
     const photos = await query(
-      'SELECT id, photo_url, photo_type, caption, stop_id, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ? ORDER BY uploaded_at ASC',
+      `SELECT id, photo_url, photo_type, caption, stop_id, lat, lng, uploaded_at FROM delivery_photos WHERE order_id = ?${deliveryOnly ? ` AND ${ORDER_DELIVERY_PHOTOS_WHERE}` : ''} ORDER BY uploaded_at ASC`,
       [order.id]
     );
     const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
@@ -2386,16 +2780,18 @@ router.get('/cod/pending', async (req, res) => {
   try {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+    await ensurePaidByColumn().catch(() => {});
 
+    // paid_by: how the customer paid at the door, when it wasn't cash (card, payment_link, bank_transfer)
     const rows = await query(
       `SELECT o.id, o.order_number, o.tracking_token, o.status,
               o.recipient_name, o.recipient_phone, o.recipient_address,
-              o.cod_amount, o.cod_collected, o.payment_method,
+              o.cod_amount, o.cod_collected, o.payment_method, o.cod_paid_by AS paid_by,
               o.delivered_at, o.created_at
        FROM orders o
        WHERE o.driver_id = ? AND o.tenant_id = ?
          AND o.payment_method = 'cod'
-         AND o.status IN ('in_transit','picked_up','assigned','accepted','delivered')
+         AND o.status IN ('in_transit','delivery_assigned','out_for_delivery','picked_up','assigned','accepted','pickup_assigned','delivered')
          AND (o.cod_collected = 0 OR o.cod_collected IS NULL OR o.cod_collected < 2)
        ORDER BY o.created_at DESC`,
       [driver.id, req.tenantId]
@@ -2412,8 +2808,14 @@ router.get('/cod/pending', async (req, res) => {
 
 /**
  * POST /api/driver-app/cod/:orderId/collect
- * Mark COD as collected from recipient
- * Body: { amount_collected, payment_method_detail: 'cash'|'card' }
+ * The driver took the cash for one of their COD orders (the app's COD screen).
+ * Body: { amount_collected, payment_method_detail: 'cash'|'card', notes }
+ * The amount is kept as the cash taken (orders.cod_collected_amount, lib/cod-cash.js), like the amount typed on
+ * delivery; nothing sent = the planned amount, more than planned is refused, 0 too (nothing to collect). A
+ * delivered order's cash goes in the ledger now (wallet cod_collected, once), so handing it in moves it to the
+ * balance and the merchant is paid what was taken (release 1.6a: this step wrote neither amount nor ledger row).
+ * An order not delivered yet keeps the amount; its delivery posts the ledger entry. A delivered order collected
+ * already (at the door) is left as it is, so a second tap can't overwrite the amount the ledger holds.
  */
 router.post('/cod/:orderId/collect', async (req, res) => {
   try {
@@ -2422,30 +2824,40 @@ router.post('/cod/:orderId/collect', async (req, res) => {
 
     const { amount_collected, payment_method_detail, notes } = req.body;
     const [order] = await query(
-      `SELECT id, cod_amount, cod_collected, payment_method
-       FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ? AND payment_method = 'cod'`,
+      `SELECT o.id, o.order_number, o.status, o.cod_amount, o.cod_collected, o.payment_method, ${codCashSql('o')} AS cash
+       FROM orders o WHERE o.id = ? AND o.tenant_id = ? AND o.driver_id = ? AND o.payment_method = 'cod'`,
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'COD order not found' });
+    if (Number(order.cod_collected) >= 2) return res.status(409).json({ success: false, code: 'HANDED_IN', message: 'This cash is already handed in' });
+    // Delivered and collected already (the amount typed at the door is in the ledger): nothing to change
+    if (order.status === 'delivered' && Number(order.cod_collected) === 1) {
+      return res.json({ success: true, message: 'Already collected', amount: Math.round((parseFloat(order.cash) || 0) * 100) / 100, already: true });
+    }
 
-    const amount = parseFloat(amount_collected) || parseFloat(order.cod_amount) || 0;
+    const planned = parseFloat(order.cod_amount) || 0;
+    const typed = readCollectedAmount(amount_collected, planned);
+    if (typed.error) return res.status(400).json({ success: false, code: 'MORE_THAN_COD', message: `Cannot collect more than COD amount (${order.cod_amount})` });
+    if (typed.amount === 0) return res.status(400).json({ success: false, code: 'NO_AMOUNT', message: 'Type the cash you took' });
+    const amount = typed.amount ?? planned;
     const [_t] = await query('SELECT currency FROM tenants WHERE id = ?', [req.tenantId]);
     const currency = _t?.currency || 'AED';
 
-    if (amount_collected && parseFloat(amount_collected) > parseFloat(order.cod_amount)) {
-      return res.status(400).json({ success: false, message: `Cannot collect more than COD amount (${order.cod_amount})` });
-    }
-
     // cod_collected: 0=not collected, 1=collected by driver, 2=settled with admin
+    const keep = codCashReady() && typed.amount !== null;
     await execute(
-      'UPDATE orders SET cod_collected = 1, cod_collected_at = NOW() WHERE id = ? AND tenant_id = ?',
-      [order.id, req.tenantId]
+      `UPDATE orders SET cod_collected = 1, cod_collected_at = NOW()${keep ? ', cod_collected_amount = ?' : ''} WHERE id = ? AND tenant_id = ?`,
+      [...(keep ? [typed.amount] : []), order.id, req.tenantId]
     );
+    if (order.status === 'delivered') {
+      await postCodCollected({ tenantId: req.tenantId, orderId: order.id, userId: req.user.id });
+      if (amount < planned) tellCashShort({ tenantId: req.tenantId, orderId: order.id, orderNumber: order.order_number, driverName: driver.full_name, collected: amount, planned });
+    }
 
     // Log
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)',
-      [order.id, 'in_transit', req.user.id, `COD ${amount} ${currency} collected via ${payment_method_detail || 'cash'}. ${notes || ''}`.trim()]
+      [order.id, order.status, req.user.id, `COD ${amount} ${currency} collected via ${payment_method_detail || 'cash'}. ${notes || ''}`.trim()]
     );
 
     return res.json({ success: true, message: `COD ${amount} ${currency} collected`, amount });
@@ -2466,14 +2878,19 @@ router.get('/cod/summary', async (req, res) => {
 
     const { date } = req.query;
     const targetDate = date || new Date().toISOString().split('T')[0];
+    await ensurePaidByColumn().catch(() => {});
+    // Cash only (cash-limit.js CASH_PAID_SQL): an order paid by card or bank transfer at the door is no cash in hand.
+    // paid_other_way (that day) and other_way_waiting (not confirmed at a hand in yet) say what was paid another way
+    const cash = CASH_PAID_SQL('orders');
 
     // Today's COD summary
     const [daySummary] = await query(
       `SELECT
          COUNT(*) as total_cod_orders,
-         COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as collected,
-         COALESCE(SUM(CASE WHEN status IN ('in_transit','picked_up','assigned','accepted') THEN cod_amount ELSE 0 END), 0) as pending,
-         COALESCE(SUM(CASE WHEN cod_collected >= 2 THEN cod_amount ELSE 0 END), 0) as settled,
+         COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 AND ${cash} THEN ${codCashSql('orders')} ELSE 0 END), 0) as collected,
+         COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 AND NOT ${cash} THEN ${codCashSql('orders')} ELSE 0 END), 0) as paid_other_way,
+         COALESCE(SUM(CASE WHEN status IN ('in_transit','delivery_assigned','out_for_delivery','picked_up','assigned','accepted','pickup_assigned') THEN cod_amount ELSE 0 END), 0) as pending,
+         COALESCE(SUM(CASE WHEN cod_collected >= 2 THEN ${codCashSql('orders')} ELSE 0 END), 0) as settled,
          COALESCE(SUM(cod_amount), 0) as total_cod_amount
        FROM orders
        WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
@@ -2484,16 +2901,17 @@ router.get('/cod/summary', async (req, res) => {
     // All-time COD totals (for earnings screen cards)
     const [allTime] = await query(
       `SELECT
-         COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 THEN cod_amount ELSE 0 END), 0) as total_collected,
-         COALESCE(SUM(CASE WHEN status IN ('in_transit','picked_up','assigned','accepted') AND cod_amount > 0 THEN cod_amount ELSE 0 END), 0) as total_pending
+         COALESCE(SUM(CASE WHEN status = 'delivered' AND cod_collected >= 1 THEN ${codCashSql('orders')} ELSE 0 END), 0) as total_collected,
+         COALESCE(SUM(CASE WHEN status IN ('in_transit','delivery_assigned','out_for_delivery','picked_up','assigned','accepted','pickup_assigned') AND cod_amount > 0 THEN cod_amount ELSE 0 END), 0) as total_pending
        FROM orders
        WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'`,
       [driver.id, req.tenantId]
     );
 
-    // Unsettled carried over from previous days
+    // Unsettled carried over from previous days: the cash in hand, and what was paid another way and waits for the office
     const [unsettled] = await query(
-      `SELECT COALESCE(SUM(cod_amount), 0) as unsettled_total
+      `SELECT COALESCE(SUM(CASE WHEN ${cash} THEN ${codCashSql('orders')} ELSE 0 END), 0) as unsettled_total,
+              COALESCE(SUM(CASE WHEN ${cash} THEN 0 ELSE ${codCashSql('orders')} END), 0) as other_way_total
        FROM orders WHERE driver_id = ? AND tenant_id = ? AND payment_method = 'cod'
          AND status = 'delivered' AND cod_collected < 2`,
       [driver.id, req.tenantId]
@@ -2507,6 +2925,7 @@ router.get('/cod/summary', async (req, res) => {
         total_collected: allTime.total_collected,
         total_pending: allTime.total_pending,
         unsettled_carry_over: unsettled.unsettled_total,
+        other_way_waiting: unsettled.other_way_total,
       },
     });
   } catch (err) {
@@ -2523,17 +2942,26 @@ router.get('/cod/summary', async (req, res) => {
 /**
  * POST /api/driver-app/orders/:orderId/deliver
  * Mark a single-stop order as delivered
- * Body: { signature_url?, proof_photo_url?, cod_collected?, notes?, lat, lng }
+ * Body: { signature_url?, proof_photo_url?, cod_collected?, cod_collected_amount?, notes?, lat, lng }
  */
 router.post('/orders/:orderId/deliver', async (req, res) => {
   try {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { signature_url, proof_photo_url, cod_collected, notes, lat, lng, signature } = req.body;
+    const { signature_url, proof_photo_url, cod_collected, cod_collected_amount, notes, lat, lng, signature, paid_by, paid_proof_url } = req.body;
+    // How the customer paid at the door (driver app 2.0.3; lib/driver-cash.js DOOR_METHODS): cash unless said. Only cash
+    // is cash in the driver's hand (cash-limit.js CASH_PAID_SQL): card, payment link and bank transfer wait for the next
+    // hand in, where the office confirms them with this method already chosen (Collect cash)
+    const paidBy = paid_by === undefined || paid_by === null || paid_by === '' ? 'cash' : String(paid_by);
+    if (!DOOR_METHODS.includes(paidBy)) {
+      return res.status(400).json({ success: false, code: 'BAD_METHOD', message: 'Unknown way of paying' });
+    }
+    const blocked = await deliveryBlock(req, driver, req.params.orderId);
+    if (blocked) return res.status(blocked[0]).json(blocked[1]);
 
     const [order] = await query(
-      "SELECT id, status, payment_method, cod_amount, delivery_fee FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
+      "SELECT id, order_number, status, payment_method, cod_amount, delivery_fee FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
@@ -2543,26 +2971,51 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
       return res.json({ success: true, message: 'Order already delivered' });
     }
 
-    // Auto-transition: accepted → picked_up → in_transit if needed
-    if (order.status === 'accepted') {
-      await execute("UPDATE orders SET status = 'picked_up', picked_up_at = NOW() WHERE id = ?", [order.id]);
-      await execute('INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-        [order.id, 'picked_up', req.user.id, 'Auto-transitioned during delivery', lat || null, lng || null]);
-      order.status = 'picked_up';
-    }
-    if (order.status === 'picked_up') {
-      await execute("UPDATE orders SET status = 'in_transit', in_transit_at = NOW() WHERE id = ?", [order.id]);
-      await execute('INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-        [order.id, 'in_transit', req.user.id, 'Auto-transitioned during delivery', lat || null, lng || null]);
-      order.status = 'in_transit';
+    // The cash the driver typed on the delivery screen, kept beside the planned cod_amount
+    // (lib/cod-cash.js). More than planned is refused before anything changes; none is "not collected".
+    const planned = Number(order.cod_amount) || 0;
+    const typed = order.payment_method === 'cod' && planned > 0 && cod_collected !== false
+      ? readCollectedAmount(cod_collected_amount, planned) : { amount: null };
+    if (typed.error) {
+      return res.status(400).json({
+        success: false, code: 'COD_MORE_THAN_PLANNED', cod_amount: typed.planned,
+        message: `The cash collected can't be more than the COD amount (${typed.planned.toFixed(2)})`,
+      });
     }
 
-    if (!['in_transit'].includes(order.status)) {
+    // Auto-transition: accepted → picked_up → out for delivery if needed
+    if (['accepted', 'pickup_assigned'].includes(order.status)) {
+      // The pickup was never confirmed: recorded now (packages, pickup request, pickup commission)
+      const picked = await onOrderPickedUp({
+        tenantId: req.tenantId, orderId: order.id, userId: req.user.id, driverId: driver.id,
+        note: 'Auto-transitioned during delivery', lat, lng,
+      });
+      if (!picked.statusChanged) {
+        // (a pickup recorded earlier that left the order at Accepted)
+        await execute("UPDATE orders SET status = 'picked_up', picked_up_at = COALESCE(picked_up_at, NOW()) WHERE id = ? AND status IN ('accepted','pickup_assigned')", [order.id]);
+        await execute('INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+          [order.id, 'picked_up', req.user.id, 'Auto-transitioned during delivery', lat || null, lng || null]);
+        dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'picked_up' });
+      }
+      order.status = 'picked_up';
+    }
+    if (['picked_up', 'delivery_assigned'].includes(order.status)) {
+      const to = (await ensureOutForDeliveryStatus()) ? 'out_for_delivery' : 'in_transit';
+      await execute(`UPDATE orders SET status = ?, ${to === 'out_for_delivery' ? 'out_for_delivery_at' : 'in_transit_at'} = NOW() WHERE id = ?`, [to, order.id]);
+      await execute('INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
+        [order.id, to, req.user.id, 'Auto-transitioned during delivery', lat || null, lng || null]);
+      order.status = to;
+      dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: to });
+    }
+
+    // (straight from a warehouse too, e.g. collected there)
+    if (!['in_transit', 'out_for_delivery'].includes(order.status)) {
       return res.status(400).json({ success: false, message: `Cannot deliver from status '${order.status}'. Pickup must be completed first.` });
     }
 
-    // If COD, mark as collected
-    const codVal = (order.payment_method === 'cod' && cod_collected !== false) ? 1 : 0;
+    // If COD, mark as collected (no cash taken: not collected, as when the app says so)
+    const codVal = (order.payment_method === 'cod' && cod_collected !== false && typed.amount !== 0) ? 1 : 0;
+    const keepAmount = codVal === 1 && typed.amount > 0 && codCashReady();
     const resolvedSignatureUrl = sanitizeMediaUrl(signature_url) || (signature ? await saveBase64Signature(signature, order.id) : null);
     const safeProofUrl = sanitizeMediaUrl(proof_photo_url);
 
@@ -2572,38 +3025,58 @@ router.post('/orders/:orderId/deliver', async (req, res) => {
          signature_url = COALESCE(?, signature_url),
          proof_of_delivery_url = COALESCE(?, proof_of_delivery_url),
          cod_collected = CASE WHEN payment_method = 'cod' THEN ? ELSE cod_collected END,
-         cod_collected_at = CASE WHEN payment_method = 'cod' AND ? = 1 THEN NOW() ELSE cod_collected_at END,
+         cod_collected_at = CASE WHEN payment_method = 'cod' AND ? = 1 THEN NOW() ELSE cod_collected_at END,${keepAmount ? `
+         cod_collected_amount = ?,` : ''}
          notes = COALESCE(?, notes)
        WHERE id = ? AND tenant_id = ?`,
-      [resolvedSignatureUrl || null, safeProofUrl || null, codVal, codVal, notes || null, order.id, req.tenantId]
+      [resolvedSignatureUrl || null, safeProofUrl || null, codVal, codVal, ...(keepAmount ? [typed.amount] : []), notes || null, order.id, req.tenantId]
     );
 
-    // Log status
+    // Paid another way: the method (and the photo of the transfer or the card receipt) is saved before onOrderDelivered
+    // below, so the cash limit never counts it. Cash keeps cod_paid_by empty, as every order before it
+    const otherWay = codVal === 1 && paidBy !== 'cash';
+    if (otherWay) {
+      await ensurePaidByColumn();
+      await execute('UPDATE orders SET cod_paid_by = ? WHERE id = ? AND tenant_id = ?', [paidBy, order.id, req.tenantId]);
+      const proof = sanitizeMediaUrl(paid_proof_url);
+      if (proof && proof.length <= 255) {
+        await ensurePaidProofColumn()
+          .then(() => execute('UPDATE orders SET cod_paid_proof_url = ? WHERE id = ? AND tenant_id = ?', [proof, order.id, req.tenantId]))
+          .catch(e => console.error('[DriverApp] payment proof:', e.message));
+      }
+    }
+
+    // Log status (with the cash taken when it isn't the planned amount, and how it was paid when it wasn't cash)
+    const short = typed.amount !== null && typed.amount < planned;
+    const cashNote = short ? `Cash collected ${typed.amount.toFixed(2)} of ${planned.toFixed(2)}.` : '';
+    const payNote = otherWay ? `Paid by ${paidBy.replace('_', ' ')} at the door.` : '';
     await execute(
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
-      [order.id, 'delivered', req.user.id, `Delivered by driver. ${notes || ''}`.trim(), lat || null, lng || null]
+      [order.id, 'delivered', req.user.id, `Delivered by driver. ${cashNote} ${payNote} ${notes || ''}`.replace(/\s+/g, ' ').trim(), lat || null, lng || null]
     );
+    // Customer messages + the team's bell (this path sent WhatsApp only)
+    notifyStatusChange({ orderId: order.id, status: 'delivered', tenantId: req.tenantId, changedBy: req.user.id });
+    dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'delivered' });
 
     // Update driver stats
     await execute('UPDATE drivers SET total_deliveries = total_deliveries + 1 WHERE id = ?', [driver.id]);
 
-    // #201 — Auto-record driver earning
-    recordDriverEarning({
-      tenantId: req.tenantId, driverId: driver.id, orderId: order.id,
-      deliveryFee: parseFloat(order.delivery_fee) || 0,
-      codAmount: parseFloat(order.cod_amount) || 0,
-    }).catch(e => console.error('[DriverApp] earning record error:', e.message));
+    // Invoice, driver earning (#201), COD ledger, packages and stops
+    await onOrderDelivered({ tenantId: req.tenantId, orderId: order.id, userId: req.user.id, codCollected: codVal === 1 });
+    if (short) {
+      tellCashShort({ tenantId: req.tenantId, orderId: order.id, orderNumber: order.order_number, driverName: driver.full_name, collected: typed.amount, planned });
+    }
 
     // Release driver if no more active orders
     const [activeCount] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','pickup_assigned','in_transit','delivery_assigned','out_for_delivery','picked_up') AND id != ?",
       [driver.id, order.id]
     );
     if (activeCount.cnt === 0) {
       await execute("UPDATE drivers SET status = 'available' WHERE id = ?", [driver.id]);
     }
 
-    return res.json({ success: true, message: 'Order delivered successfully' });
+    return res.json({ success: true, message: 'Order delivered successfully', ...(typed.amount !== null ? { cod_collected_amount: typed.amount } : {}), ...(codVal === 1 ? { paid_by: paidBy } : {}) });
   } catch (err) {
     console.error('[DriverApp] deliver error:', err);
     return res.status(500).json({ success: false, message: 'Failed to deliver order' });
@@ -2622,13 +3095,15 @@ router.post('/orders/:orderId/fail', async (req, res) => {
 
     const { reason, lat, lng } = req.body;
     if (!reason) return res.status(400).json({ success: false, message: 'reason is required' });
+    const blocked = await deliveryBlock(req, driver, req.params.orderId);
+    if (blocked) return res.status(blocked[0]).json(blocked[1]);
 
     const [order] = await query(
       "SELECT id, status FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!['assigned', 'accepted', 'picked_up', 'in_transit'].includes(order.status)) {
+    if (!['assigned', 'accepted', 'pickup_assigned', 'picked_up', 'in_transit', 'delivery_assigned', 'out_for_delivery'].includes(order.status)) {
       return res.status(400).json({ success: false, message: `Cannot fail order in '${order.status}' status` });
     }
 
@@ -2641,10 +3116,14 @@ router.post('/orders/:orderId/fail', async (req, res) => {
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
       [order.id, 'failed', req.user.id, `Delivery failed: ${reason}`, lat || null, lng || null]
     );
+    // Packages Failed and the invoice at the failed-delivery charge; customer messages + the team's bell
+    await onOrderFailed({ tenantId: req.tenantId, orderId: order.id, userId: req.user.id, reason });
+    notifyStatusChange({ orderId: order.id, status: 'failed', tenantId: req.tenantId, changedBy: req.user.id });
+    dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'failed' });
 
     // Release driver
     const [activeCount] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','pickup_assigned','in_transit','delivery_assigned','out_for_delivery','picked_up') AND id != ?",
       [driver.id, order.id]
     );
     if (activeCount.cnt === 0) {
@@ -2669,13 +3148,15 @@ router.post('/orders/:orderId/return', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const { reason, lat, lng } = req.body;
+    const blocked = await deliveryBlock(req, driver, req.params.orderId);
+    if (blocked) return res.status(blocked[0]).json(blocked[1]);
 
     const [order] = await query(
       "SELECT id, status FROM orders WHERE id = ? AND tenant_id = ? AND driver_id = ?",
       [req.params.orderId, req.tenantId, driver.id]
     );
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!['picked_up', 'in_transit'].includes(order.status)) {
+    if (!['picked_up', 'in_transit', 'delivery_assigned', 'out_for_delivery'].includes(order.status)) {
       return res.status(400).json({ success: false, message: `Cannot return order in '${order.status}' status. Pickup must be completed first.` });
     }
 
@@ -2688,10 +3169,13 @@ router.post('/orders/:orderId/return', async (req, res) => {
       'INSERT INTO order_status_logs (order_id, status, changed_by, note, lat, lng) VALUES (?, ?, ?, ?, ?, ?)',
       [order.id, 'returned', req.user.id, `Return: ${reason || 'No reason'}`, lat || null, lng || null]
     );
+    dispatchOrderWebhooks({ tenantId: req.tenantId, orderId: order.id, status: 'returned' });
+    await onOrderReturned({ tenantId: req.tenantId, orderId: order.id, userId: req.user.id, reason: reason || null });
+    notifyStatusChange({ orderId: order.id, status: 'returned', tenantId: req.tenantId, changedBy: req.user.id });
 
     // Release driver
     const [activeCount] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up') AND id != ?",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','pickup_assigned','in_transit','delivery_assigned','out_for_delivery','picked_up') AND id != ?",
       [driver.id, order.id]
     );
     if (activeCount.cnt === 0) {
@@ -2725,13 +3209,13 @@ router.get('/progress', async (req, res) => {
          SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) as delivered,
          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
          SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
-         SUM(CASE WHEN status IN ('assigned','accepted','picked_up','in_transit') THEN 1 ELSE 0 END) as remaining,
+         SUM(CASE WHEN status IN ('assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery') THEN 1 ELSE 0 END) as remaining,
          SUM(total_stops) as total_stops_all,
          SUM(completed_stops) as completed_stops_all,
          COALESCE(SUM(CASE WHEN status = 'delivered' THEN delivery_fee ELSE 0 END), 0) as earned,
-         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' THEN cod_amount ELSE 0 END), 0) as cod_collected
-       FROM orders WHERE driver_id = ? AND tenant_id = ?
-         AND DATE(created_at) = CURDATE()`,
+         COALESCE(SUM(CASE WHEN payment_method = 'cod' AND status = 'delivered' THEN ${codCashSql('o')} ELSE 0 END), 0) as cod_collected
+       FROM orders o WHERE o.driver_id = ? AND o.tenant_id = ? AND NOT ${SPLIT}
+         AND DATE(o.created_at) = CURDATE()`,
       [driver.id, req.tenantId]
     );
 
@@ -2773,16 +3257,6 @@ router.post('/location', async (req, res) => {
       [driver.id, order_id || null, lat, lng, speed || null, heading || null, accuracy || null]
     );
 
-    // Auto-detect zone from GPS if driver has none assigned
-    try {
-      if (!driver.zone_id) {
-        const zoneId = await detectZone(req.tenantId, parseFloat(lat), parseFloat(lng));
-        if (zoneId) {
-          await execute('UPDATE drivers SET zone_id = ? WHERE id = ?', [zoneId, driver.id]);
-        }
-      }
-    } catch (_) { /* zone detection not critical */ }
-
     // ── Geofence arrival auto-detection ─────────────────────────
     // Check if driver is within radius of pickup or delivery point
     try {
@@ -2796,19 +3270,21 @@ router.post('/location', async (req, res) => {
         const RADIUS = parseInt(radiusSetting?.value, 10) || 200;
 
         // Get all active orders for this driver
+        // (a pickup done for another driver's delivery counts as "accepted"; an order waiting for
+        // another driver's pickup doesn't count for its delivery driver)
         const activeOrders = await query(
-          `SELECT id, order_number, status, pickup_status,
-                  sender_lat, sender_lng, recipient_lat, recipient_lng,
-                  is_multi_stop
-           FROM orders
-           WHERE driver_id = ? AND tenant_id = ?
-             AND status IN ('accepted','picked_up','in_transit')`,
-          [driver.id, req.tenantId]
+          `SELECT o.id, o.order_number, ${WORK_STATUS} AS status, o.pickup_status,
+                  o.sender_lat, o.sender_lng, o.recipient_lat, o.recipient_lng,
+                  o.is_multi_stop, ${warehouseColumnsReady() ? 'o.warehouse_id' : 'NULL AS warehouse_id'}
+           FROM orders o
+           WHERE o.tenant_id = ?
+             AND ((o.driver_id = ? AND NOT ${SPLIT} AND o.status IN ('accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery')) OR ${MY_PICKUP})`,
+          [req.tenantId, driver.id, driver.id]
         );
 
         for (const ord of activeOrders) {
           // ── Pickup geofence: auto-mark "driver_arrived" at pickup ──
-          if (ord.status === 'accepted' && ord.sender_lat && ord.sender_lng &&
+          if (['accepted', 'pickup_assigned'].includes(ord.status) && ord.sender_lat && ord.sender_lng &&
               (!ord.pickup_status || ord.pickup_status === 'en_route_to_pickup' || ord.pickup_status === 'pending_pickup')) {
             const distPickup = haversineMeters(dLat, dLng, parseFloat(ord.sender_lat), parseFloat(ord.sender_lng));
             if (distPickup <= RADIUS) {
@@ -2839,8 +3315,7 @@ router.post('/location', async (req, res) => {
           }
 
           // ── Delivery geofence: auto-mark arrival at delivery for single-stop ──
-          if (!ord.is_multi_stop && ord.recipient_lat && ord.recipient_lng &&
-              (ord.status === 'picked_up' || ord.status === 'in_transit')) {
+          if (!ord.is_multi_stop && ord.recipient_lat && ord.recipient_lng && onTheWay(ord)) {
             const distDelivery = haversineMeters(dLat, dLng, parseFloat(ord.recipient_lat), parseFloat(ord.recipient_lng));
             if (distDelivery <= RADIUS) {
               // Log arrival — don't auto-deliver (driver still needs to confirm + capture POD)
@@ -2860,7 +3335,7 @@ router.post('/location', async (req, res) => {
           }
 
           // ── Multi-stop geofence: auto-mark current stop as arrived ──
-          if (ord.is_multi_stop && (ord.status === 'picked_up' || ord.status === 'in_transit')) {
+          if (ord.is_multi_stop && onTheWay(ord)) {
             const [nextStop] = await query(
               `SELECT id, lat, lng, sequence_number, contact_name
                FROM order_stops
@@ -2900,6 +3375,24 @@ router.post('/location', async (req, res) => {
       /* geofence is non-critical — don't fail the location update */
     }
 
+    // Customers following this driver's parcels see the move at once (their page also polls).
+    // Only the position: not which driver, nor their other orders.
+    try {
+      // (a parcel another driver collected shows this driver only once they are out to deliver it;
+      // a parcel waiting in a warehouse shows no driver)
+      const live = await query(
+        `SELECT o.tracking_token FROM orders o WHERE o.driver_id = ? AND o.tenant_id = ?
+           AND o.status IN ('picked_up','in_transit','out_for_delivery') AND NOT ${atWarehouseSql('o')}
+           AND (o.status IN ('in_transit','out_for_delivery') OR o.pickup_driver_explicit = 0 OR o.pickup_driver_id IS NULL OR o.pickup_driver_id = o.driver_id)`,
+        [driver.id, req.tenantId]
+      );
+      if (live.length) {
+        const io = getIO();
+        const position = { lat: parseFloat(lat), lng: parseFloat(lng), heading: heading ?? null, timestamp: new Date().toISOString() };
+        for (const o of live) io.to(`track:${o.tracking_token}`).emit('driver:location', position);
+      }
+    } catch (_) { /* sockets are not critical */ }
+
     return res.json({ success: true, message: 'Location updated' });
   } catch (err) {
     console.error('[DriverApp] location error:', err);
@@ -2922,18 +3415,35 @@ router.post('/location/batch', async (req, res) => {
       return res.status(400).json({ success: false, message: 'points array is required' });
     }
 
-    let inserted = 0;
-    for (const pt of points) {
-      if (pt.lat && pt.lng) {
+    // Nov 14 2026 (docs/driver-location-batch-2026-11): the app sends each point's time as ISO text
+    // ("2026-11-14T06:46:45.287Z"), which MySQL refused, so the whole batch failed, the app sent it again and again and every
+    // point in it was lost. The time now goes in as a Date, as the fallback always did (the server and the database keep UTC);
+    // one it can't read, or more than 10 minutes ahead, takes the time it arrived. A bad point is skipped, not the batch. At
+    // most the last 500 points of a batch are kept.
+    const now = Date.now();
+    const pointTime = (v) => {
+      const d = v ? new Date(v) : null;
+      return d && !Number.isNaN(d.getTime()) && d.getTime() <= now + 10 * 60e3 ? d : new Date(now);
+    };
+    const num = (v) => { const n = Number(v); return v == null || v === '' || !Number.isFinite(n) ? null : n; };
+    let inserted = 0, skipped = 0, logged = false;
+    for (const pt of points.slice(-500)) {
+      const lat = num(pt?.lat), lng = num(pt?.lng);
+      if (!lat || !lng || Math.abs(lat) > 90 || Math.abs(lng) > 180) { skipped++; continue; }
+      try {
         await execute(
           'INSERT INTO driver_locations (driver_id, lat, lng, speed, heading, accuracy, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          [driver.id, pt.lat, pt.lng, pt.speed || null, pt.heading || null, pt.accuracy || null, pt.recorded_at || new Date()]
+          [driver.id, lat, lng, num(pt.speed), num(pt.heading), num(pt.accuracy), pointTime(pt.recorded_at)]
         );
         inserted++;
+      } catch (err) {
+        skipped++;
+        if (!logged) { logged = true; console.error('[DriverApp] location batch point skipped:', err.message); }
       }
     }
+    skipped += Math.max(0, points.length - 500);
 
-    return res.json({ success: true, message: `${inserted} points recorded`, inserted });
+    return res.json({ success: true, message: `${inserted} points recorded`, inserted, skipped });
   } catch (err) {
     console.error('[DriverApp] location batch error:', err);
     return res.status(500).json({ success: false, message: 'Failed to record locations' });
@@ -3051,10 +3561,12 @@ router.get('/history', async (req, res) => {
     if (date_from) { where += ' AND DATE(o.delivered_at) >= ?'; params.push(date_from); }
     if (date_to) { where += ' AND DATE(o.delivered_at) <= ?'; params.push(date_to); }
 
+    // paid_by: how a cash order was paid at the door when it wasn't cash (driver app 2.0.3 says "by card" in History)
+    await ensurePaidByColumn().catch(() => {});
     const orders = await query(
       `SELECT o.id, o.order_number, o.tracking_token, o.status,
               o.recipient_name, o.recipient_address, o.recipient_emirate,
-              o.payment_method, o.cod_amount, o.delivery_fee,
+              o.payment_method, o.cod_amount, o.delivery_fee, o.cod_paid_by AS paid_by,
               o.delivered_at, o.failed_at, o.returned_at, o.failure_reason,
               o.signature_url, o.proof_of_delivery_url,
               c.full_name AS client_name
@@ -3082,7 +3594,10 @@ router.get('/history', async (req, res) => {
 
 /**
  * GET /api/driver-app/earnings
- * Driver's earnings summary and list
+ * Driver's earnings summary and list.
+ * Release 2.1f-a (DRIVERPAY.md D116): only the earnings recorded for the driver (what a closing pays), never one worked
+ * out here; with no pay rule it used to show the whole delivery fee as theirs. Cancelled ones are left out, and a fine
+ * counts against them.
  */
 router.get('/earnings', async (req, res) => {
   try {
@@ -3090,82 +3605,38 @@ router.get('/earnings', async (req, res) => {
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
     const { date_from, date_to, page = 1, limit = 30 } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
-    const config = await getFinancialConfig(req.tenantId);
+    const lim = Math.min(200, Math.max(1, parseInt(limit, 10) || 30));
+    const offset = (Math.max(1, parseInt(page, 10) || 1) - 1) * lim;
+    const signed = "CASE WHEN COALESCE(earning_type, 'delivery') = 'penalty' THEN -ABS(net_amount) ELSE net_amount END";
 
-    // 1. Get stored driver_earnings (bonuses, admin entries)
-    let storedEarnings = [];
-    let storedSummary = { total_earned: 0, total_paid: 0, total_pending: 0 };
+    let where = "de.tenant_id = ? AND de.driver_id = ? AND de.status <> 'cancelled'";
+    const params = [req.tenantId, driver.id];
+    if (date_from) { where += ' AND de.created_at >= ?'; params.push(date_from); }
+    if (date_to) { where += ' AND de.created_at <= ?'; params.push(date_to + ' 23:59:59'); }
+
+    let earnings = [], total = 0;
+    let summary = { total_earned: 0, total_paid: 0, total_pending: 0 };
     try {
-      let where = 'de.tenant_id = ? AND de.driver_id = ?';
-      const params = [req.tenantId, driver.id];
-      if (date_from) { where += ' AND de.created_at >= ?'; params.push(date_from); }
-      if (date_to) { where += ' AND de.created_at <= ?'; params.push(date_to + ' 23:59:59'); }
-
-      storedEarnings = await query(
+      earnings = await query(
         `SELECT de.*, o.order_number FROM driver_earnings de
          LEFT JOIN orders o ON de.order_id = o.id
          WHERE ${where}
-         ORDER BY de.created_at DESC`,
+         ORDER BY de.created_at DESC, de.id DESC LIMIT ${lim} OFFSET ${offset}`,
         params
       );
+      const [cnt] = await query(`SELECT COUNT(*) AS n FROM driver_earnings de WHERE ${where}`, params);
+      total = Number(cnt?.n) || 0;
       const [sumRow] = await query(
-        `SELECT COALESCE(SUM(net_amount), 0) as total_earned,
-                COALESCE(SUM(CASE WHEN status = 'paid' THEN net_amount ELSE 0 END), 0) as total_paid,
-                COALESCE(SUM(CASE WHEN status = 'pending' THEN net_amount ELSE 0 END), 0) as total_pending
-         FROM driver_earnings WHERE tenant_id = ? AND driver_id = ?`,
+        `SELECT COALESCE(SUM(${signed}), 0) as total_earned,
+                COALESCE(SUM(CASE WHEN status = 'paid' THEN ${signed} ELSE 0 END), 0) as total_paid,
+                COALESCE(SUM(CASE WHEN status = 'pending' THEN ${signed} ELSE 0 END), 0) as total_pending
+         FROM driver_earnings WHERE tenant_id = ? AND driver_id = ? AND status <> 'cancelled'`,
         [req.tenantId, driver.id]
       );
-      storedSummary = sumRow;
+      summary = { total_earned: Number(sumRow.total_earned), total_paid: Number(sumRow.total_paid), total_pending: Number(sumRow.total_pending) };
     } catch { /* driver_earnings table may not exist */ }
 
-    // Collect order_ids already in driver_earnings to avoid duplicates
-    const storedOrderIds = new Set(storedEarnings.filter(e => e.order_id).map(e => e.order_id));
-
-    // 2. Compute earnings for delivered orders NOT already in driver_earnings
-    let orderWhere = 'driver_id = ? AND tenant_id = ? AND status = ?';
-    const orderParams = [driver.id, req.tenantId, 'delivered'];
-    if (date_from) { orderWhere += ' AND delivered_at >= ?'; orderParams.push(date_from); }
-    if (date_to) { orderWhere += ' AND delivered_at <= ?'; orderParams.push(date_to + ' 23:59:59'); }
-
-    const delivered = await query(
-      `SELECT id, order_number, delivery_fee, cod_amount, delivered_at, created_at
-       FROM orders WHERE ${orderWhere} ORDER BY delivered_at DESC`,
-      orderParams
-    );
-
-    let computedEarned = 0;
-    const computedEarnings = delivered
-      .filter(o => !storedOrderIds.has(o.id))
-      .map(o => {
-        const { netEarning, baseAmount, codBonus } = computeDriverEarning({
-          deliveryFee: parseFloat(o.delivery_fee) || 0,
-          codAmount: parseFloat(o.cod_amount) || 0,
-          config,
-        });
-        const net = netEarning > 0 ? netEarning : (parseFloat(o.delivery_fee) || 0);
-        computedEarned += net;
-        return {
-          id: `computed-${o.id}`, order_id: o.id, order_number: o.order_number,
-          earning_type: 'delivery', base_amount: baseAmount || net, bonus: codBonus || 0,
-          deductions: 0, net_amount: net, status: 'pending',
-          created_at: o.delivered_at || o.created_at,
-        };
-      });
-
-    // 3. Merge stored + computed, sort by date
-    const allEarnings = [...storedEarnings, ...computedEarnings]
-      .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
-
-    const total = allEarnings.length;
-    const earnings = allEarnings.slice(offset, offset + parseInt(limit));
-    const summary = {
-      total_earned: Number(storedSummary.total_earned) + computedEarned,
-      total_paid: Number(storedSummary.total_paid),
-      total_pending: Number(storedSummary.total_pending) + computedEarned,
-    };
-
-    return res.json({ success: true, data: earnings, summary, pagination: { page: parseInt(page), limit: parseInt(limit), total } });
+    return res.json({ success: true, data: earnings, summary, pagination: { page: parseInt(page, 10) || 1, limit: lim, total } });
   } catch (err) {
     console.error('[DriverApp] earnings error:', err);
     return res.status(500).json({ success: false, message: 'Failed to load earnings' });
@@ -3174,85 +3645,52 @@ router.get('/earnings', async (req, res) => {
 
 /**
  * GET /api/driver-app/earnings/daily
- * Daily earnings breakdown — merges order-based earnings + standalone bonuses.
- * For each delivered order, uses stored driver_earnings if available,
- * otherwise computes on-the-fly from tenant config / delivery_fee.
+ * Daily earnings: the deliveries and the cash collected each day, and what the driver earned (the earnings recorded
+ * that day: deliveries, pickups, bonuses, less fines; release 2.1f-a, D116).
  */
 router.get('/earnings/daily', async (req, res) => {
   try {
     const driver = await getDriver(req);
     if (!driver) return res.status(404).json({ success: false, message: 'Driver profile not found' });
 
-    const { days = 30 } = req.query;
-    const config = await getFinancialConfig(req.tenantId);
+    const days = Math.min(366, Math.max(1, parseInt(req.query.days, 10) || 30));
 
-    // 1. Get delivered orders with optional stored earnings
     const orderRows = await query(
-      `SELECT DATE(o.delivered_at) as date,
-              o.id as order_id,
-              o.delivery_fee,
-              o.cod_amount,
-              o.payment_method,
-              de.net_amount as de_amount
+      `SELECT DATE(o.delivered_at) as date, COUNT(*) AS deliveries,
+              COALESCE(SUM(CASE WHEN o.payment_method = 'cod' THEN ${codCashSql('o')} ELSE 0 END), 0) AS cod_collected
        FROM orders o
-       LEFT JOIN driver_earnings de ON de.order_id = o.id AND de.driver_id = ? AND de.tenant_id = ?
        WHERE o.driver_id = ? AND o.tenant_id = ? AND o.status = 'delivered'
          AND o.delivered_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-       ORDER BY o.delivered_at DESC`,
-      [driver.id, req.tenantId, driver.id, req.tenantId, parseInt(days)]
+       GROUP BY DATE(o.delivered_at)`,
+      [driver.id, req.tenantId, days]
     );
 
-    // 2. Get standalone earnings (bonuses / extras with no order_id)
-    let bonusRows = [];
+    let earnRows = [];
     try {
-      bonusRows = await query(
-        `SELECT DATE(created_at) as date, COALESCE(net_amount, 0) as earned
+      earnRows = await query(
+        `SELECT DATE(created_at) as date,
+                COALESCE(SUM(CASE WHEN COALESCE(earning_type, 'delivery') = 'penalty' THEN -ABS(net_amount) ELSE net_amount END), 0) as earned
          FROM driver_earnings
-         WHERE driver_id = ? AND tenant_id = ? AND order_id IS NULL
-           AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)`,
-        [driver.id, req.tenantId, parseInt(days)]
+         WHERE driver_id = ? AND tenant_id = ? AND status <> 'cancelled'
+           AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+         GROUP BY DATE(created_at)`,
+        [driver.id, req.tenantId, days]
       );
     } catch { /* driver_earnings table may not exist */ }
 
-    // 3. Aggregate by date
     const dateMap = {};
-
-    for (const row of orderRows) {
-      const d = row.date;
-      if (!d) continue;
-      if (!dateMap[d]) dateMap[d] = { date: d, deliveries: 0, earned: 0, cod_collected: 0 };
-      dateMap[d].deliveries += 1;
-
-      // Use stored earning if available, otherwise compute on-the-fly
-      let earning = Number(row.de_amount) || 0;
-      if (earning <= 0) {
-        const computed = computeDriverEarning({
-          deliveryFee: parseFloat(row.delivery_fee) || 0,
-          codAmount: parseFloat(row.cod_amount) || 0,
-          config,
-        });
-        earning = computed.netEarning > 0 ? computed.netEarning : (parseFloat(row.delivery_fee) || 0);
-      }
-      dateMap[d].earned += earning;
-
-      if (row.payment_method === 'cod') {
-        dateMap[d].cod_collected += parseFloat(row.cod_amount) || 0;
-      }
+    const at = (d) => (dateMap[d] ||= { date: d, deliveries: 0, earned: 0, cod_collected: 0 });
+    for (const r of orderRows) {
+      if (!r.date) continue;
+      const x = at(r.date);
+      x.deliveries = Number(r.deliveries) || 0;
+      x.cod_collected = Math.round((parseFloat(r.cod_collected) || 0) * 100) / 100;
     }
-
-    // Add standalone bonuses / extras
-    for (const row of bonusRows) {
-      const d = row.date;
-      if (!d) continue;
-      if (!dateMap[d]) dateMap[d] = { date: d, deliveries: 0, earned: 0, cod_collected: 0 };
-      dateMap[d].earned += Number(row.earned) || 0;
+    for (const r of earnRows) {
+      if (!r.date) continue;
+      at(r.date).earned = Math.round((Number(r.earned) || 0) * 100) / 100;
     }
-
-    // Round earned values
-    const rows = Object.values(dateMap)
-      .map(r => ({ ...r, earned: Math.round(r.earned * 100) / 100 }))
-      .sort((a, b) => (b.date > a.date ? 1 : -1));
-
+    const rows = Object.values(dateMap).sort((a, b) => (b.date > a.date ? 1 : -1));
     return res.json({ success: true, data: rows });
   } catch (err) {
     console.error('[DriverApp] daily earnings error:', err);
@@ -3280,8 +3718,24 @@ router.get('/settings', async (req, res) => {
     let settings = tenant.settings || {};
     if (typeof settings === 'string') try { settings = JSON.parse(settings); } catch { settings = {}; }
 
+    // Settings › Delivery › Driver App Requirements saves to the settings table (not tenants.settings)
+    const reqRows = await query(
+      "SELECT `key`, `value` FROM settings WHERE tenant_id = ? AND `key` IN ('require_signature', 'require_photo_proof', 'require_barcode_scan')",
+      [req.tenantId]
+    );
+    // These rules are a Growth feature (proof_of_custody); values saved during a trial don't carry over to Starter
+    const custodyAllowed = !req.subscription || req.subscription.bypass || !!req.subscription.features?.proof_of_custody;
+    for (const row of reqRows) settings[row.key] = custodyAllowed && (row.value === 'true' || row.value === '1');
+
     // Get plan-based photo limit
     const photoLimit = req.subscription?.features?.photo_capture_limit || 5;
+
+    // Driver app 2.0.0 to 2.0.4 cannot send any photo: Expo SDK 58's fetch throws on the app's file part before the
+    // request leaves the phone, so a required door photo (or bank transfer receipt) blocked every delivery (Velora,
+    // Nov 23 2026). Those apps are told both photos are optional; 1.x and 2.0.5+ get the company's own rules.
+    // The same apps are told the package scan is optional too (owner, Nov 24 2026): 2.0.0 to 2.0.3 can't match a shop's
+    // own label on a multi parcel order, and the scan is enforced only inside the app (no route checks it).
+    const photoBroken = /^2\.0\.[0-4]$/.test(String(req.get('X-App-Version') || '').trim());
 
     return res.json({
       success: true,
@@ -3289,8 +3743,8 @@ router.get('/settings', async (req, res) => {
         tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug, logo_url: tenant.logo_url, logo_url_white: tenant.logo_url_white },
         settings: {
           require_signature: settings.require_signature || false,
-          require_photo_proof: settings.require_photo_proof || false,
-          require_barcode_scan: settings.require_barcode_scan || false,
+          require_photo_proof: photoBroken ? false : (settings.require_photo_proof || false),
+          require_barcode_scan: photoBroken ? false : (settings.require_barcode_scan || false),
           auto_cod_collect: settings.auto_cod_collect !== false,
           navigation_provider: settings.navigation_provider || 'google_maps',
           language: settings.driver_app_language || 'en',
@@ -3298,6 +3752,10 @@ router.get('/settings', async (req, res) => {
           photo_capture_limit: photoLimit,
           max_photo_size_mb: 10,
           allowed_photo_types: ['jpg', 'jpeg', 'png', 'webp'],
+          // How a customer may pay a cash on delivery order at the door (driver app 2.0.3: the choice shows when this is
+          // here; POST /orders/:id/deliver paid_by). A bank transfer needs a photo of it, a card receipt is optional
+          door_methods: ['cash', 'bank_transfer', 'card'],
+          door_proof: { bank_transfer: photoBroken ? 'optional' : 'required', card: 'optional' },
         },
       },
     });
@@ -3339,7 +3797,7 @@ router.post('/go-offline', async (req, res) => {
 
     // Check for active orders
     const [active] = await query(
-      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','in_transit','picked_up')",
+      "SELECT COUNT(*) as cnt FROM orders WHERE driver_id = ? AND status IN ('assigned','accepted','pickup_assigned','in_transit','delivery_assigned','out_for_delivery','picked_up')",
       [driver.id]
     );
     if (active.cnt > 0) {
@@ -3381,6 +3839,8 @@ router.post('/logout', async (req, res) => {
     }
     // Deactivate device tokens
     await execute('UPDATE device_tokens SET is_active = 0 WHERE user_id = ? AND tenant_id = ?', [req.user.id, req.tenantId]);
+    // The session ends on the server too (lib/auth-sessions.js)
+    if (req.sessionId) await revokeSession(req.sessionId, 'logout').catch(() => {});
 
     return res.json({ success: true, message: 'Logged out successfully' });
   } catch (err) {
@@ -3392,6 +3852,13 @@ router.post('/logout', async (req, res) => {
 /* ╔═══════════════════════════════════════════════════════════════╗
    ║  Q. SUPPORT & HELP                                            ║
    ╚═══════════════════════════════════════════════════════════════╝ */
+
+/** The ticket is the driver's (source driver_app) and its last message is theirs: the super admin
+ *  ticket list sorts and flags on these. Never fails the driver's request. */
+async function markDriverTicket(ticketId) {
+  await execute("UPDATE support_tickets SET source = COALESCE(source, 'driver_app'), last_message_at = NOW(3), last_message_by = 'driver' WHERE id = ?", [ticketId])
+    .catch(e => console.warn('[DriverApp] ticket activity:', e.message));
+}
 
 /**
  * POST /api/driver-app/support/ticket
@@ -3425,6 +3892,8 @@ router.post('/support/ticket', async (req, res) => {
         finalPriority,
       ]
     );
+
+    await markDriverTicket(result.insertId);
 
     return res.json({
       success: true,
@@ -3477,6 +3946,8 @@ router.post('/support/report-issue', async (req, res) => {
         fullDesc,
       ]
     );
+
+    await markDriverTicket(result.insertId);
 
     // Update driver location if provided
     if (driver && lat && lng) {
@@ -3556,10 +4027,11 @@ router.get('/support/tickets/:id', async (req, res) => {
     );
     if (!ticket) return res.status(404).json({ success: false, message: 'Ticket not found' });
 
+    // Support's internal notes stay in the super admin panel
     const replies = await query(
       `SELECT id, sender_type, sender_name, message, created_at
        FROM ticket_replies
-       WHERE ticket_id = ?
+       WHERE ticket_id = ?${(await hasInternalNotesColumn()) ? ' AND is_internal = 0' : ''}
        ORDER BY created_at ASC`,
       [ticketId]
     );
@@ -3605,6 +4077,7 @@ router.post('/support/tickets/:id/reply', async (req, res) => {
     if (['resolved', 'waiting'].includes(ticket.status)) {
       await execute('UPDATE support_tickets SET status = "open" WHERE id = ?', [ticketId]);
     }
+    await markDriverTicket(ticketId);
 
     return res.json({
       success: true,
@@ -3720,7 +4193,8 @@ router.post('/refresh', driverLoginLimiter, async (req, res) => {
     if (!refresh_token) return res.status(400).json({ success: false, message: 'refresh_token required' });
     const hash = sha256(refresh_token);
     const [row] = await query(
-      `SELECT rt.*, u.id AS uid, u.username, u.role, u.tenant_id, u.is_active, u.permissions
+      `SELECT rt.*, u.id AS uid, u.username, u.role, u.tenant_id, u.is_active, u.permissions,
+              ${driverBlockedSql('u')} AS driver_blocked
          FROM driver_refresh_tokens rt
          JOIN users u ON u.id = rt.user_id
         WHERE rt.token_hash = ? LIMIT 1`,
@@ -3728,6 +4202,10 @@ router.post('/refresh', driverLoginLimiter, async (req, res) => {
     );
     if (!row || row.revoked_at || new Date(row.expires_at) < new Date()) {
       return res.status(401).json({ success: false, message: 'Invalid or expired refresh token' });
+    }
+    if (isBlocked(row.driver_blocked)) {
+      await execute('UPDATE driver_refresh_tokens SET revoked_at = NOW() WHERE id = ?', [row.id]);
+      return res.status(401).json(driverDeactivatedBody());
     }
     if (!row.is_active) return res.status(403).json({ success: false, message: 'Account inactive' });
 
@@ -3764,7 +4242,7 @@ router.post('/logout', async (req, res) => {
 });
 
 /* ── POST /api/driver-app/login-v2 — opt-in short-lived access + refresh ── */
-router.post('/login-v2', driverLoginLimiter, async (req, res) => {
+router.post('/login-v2', authFailureIpLimiter, driverLoginLimiter, async (req, res) => {
   try {
     const { username, password } = req.body || {};
     if (!username || !password) {
@@ -3772,19 +4250,21 @@ router.post('/login-v2', driverLoginLimiter, async (req, res) => {
     }
     const users = await query(
       `SELECT u.id, u.tenant_id, u.username, u.email, u.password, u.role, u.is_active, u.permissions,
-              d.id AS driver_id
+              d.id AS driver_id, ${driverBlockedSql('u')} AS driver_blocked
          FROM users u
          LEFT JOIN drivers d ON d.user_id = u.id
         WHERE u.role = 'driver'
           AND (u.username = ? OR u.email = ? OR d.phone = ? OR d.email = ?) LIMIT 1`,
       [username, username, username, username]
     );
-    if (!users.length) return res.status(401).json({ success: false, message: 'Invalid credentials' });
     const u = users[0];
-    if (!u.is_active) return res.status(403).json({ success: false, message: 'Account inactive' });
-    if (!await bcrypt.compare(password, u.password)) {
+    // Password first (dummy compare when no match), then account state.
+    const valid = await verifyLoginPassword(password, u?.password);
+    if (!u || !valid) {
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
+    if (isBlocked(u.driver_blocked)) return res.status(403).json(driverDeactivatedBody());
+    if (!u.is_active) return res.status(403).json({ success: false, message: 'Account inactive' });
     const access = jwt.sign(
       { id: u.id, username: u.username, role: u.role, tenant_id: u.tenant_id, permissions: u.permissions },
       authConfig.jwt.secret,
@@ -3808,8 +4288,9 @@ router.post('/login-v2', driverLoginLimiter, async (req, res) => {
 const phoneVerifyOtps = new Map(); // driverId → { code, expires }
 router.post('/verify-phone/send', driverOtpLimiter, async (req, res) => {
   try {
-    const { driver_id } = req.body || {};
-    if (!driver_id) return res.status(400).json({ success: false, message: 'driver_id required' });
+    // The caller's own driver row (2026-11-14: it took driver_id from the body, so a driver could act on another's phone)
+    const driver_id = (await getDriver(req))?.id;
+    if (!driver_id) return res.status(404).json({ success: false, message: 'Driver profile not found' });
     const [d] = await query(
       'SELECT id, phone FROM drivers WHERE id = ? AND tenant_id = ? LIMIT 1',
       [driver_id, req.tenantId]
@@ -3826,8 +4307,10 @@ router.post('/verify-phone/send', driverOtpLimiter, async (req, res) => {
 });
 router.post('/verify-phone/check', async (req, res) => {
   try {
-    const { driver_id, code } = req.body || {};
-    if (!driver_id || !code) return res.status(400).json({ success: false, message: 'driver_id and code required' });
+    const { code } = req.body || {};
+    const driver_id = (await getDriver(req))?.id;
+    if (!driver_id) return res.status(404).json({ success: false, message: 'Driver profile not found' });
+    if (!code) return res.status(400).json({ success: false, message: 'code required' });
     const entry = phoneVerifyOtps.get(Number(driver_id));
     if (!entry || entry.expires < Date.now() || entry.code !== String(code)) {
       return res.status(400).json({ success: false, message: 'Invalid or expired code' });

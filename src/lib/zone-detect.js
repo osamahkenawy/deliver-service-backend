@@ -7,6 +7,7 @@
  * If multiple zones match, returns the one with the smallest area (most specific).
  */
 import { query } from './database.js';
+import { polygonAreaM2 } from './geo.js';
 
 /**
  * Haversine distance in meters between two lat/lng points.
@@ -91,10 +92,8 @@ export async function detectZone(tenantId, lat, lng) {
     if (poly) {
       // Polygon matching (more precise)
       matched = pointInPolygon(lat, lng, poly);
-      // Estimate polygon area as bounding-box area for priority
-      const lats = poly.map(p => p[0]);
-      const lngs = poly.map(p => p[1]);
-      area = (Math.max(...lats) - Math.min(...lats)) * (Math.max(...lngs) - Math.min(...lngs));
+      // Polygon area in m², comparable with the circle areas below (smallest zone wins)
+      area = polygonAreaM2(poly.map(p => [parseFloat(p[0]), parseFloat(p[1])]));
     } else {
       // Circle matching (fallback)
       const dist = haversineMeters(lat, lng, parseFloat(z.center_lat), parseFloat(z.center_lng));
@@ -109,4 +108,24 @@ export async function detectZone(tenantId, lat, lng) {
   }
 
   return bestZone;
+}
+
+/** Message for an order refused by refusedOutsideZones (merchant portal, API) */
+export const OUTSIDE_ZONES_MESSAGE = 'This address is outside our delivery areas. Choose an address inside them, or contact us to arrange it.';
+
+/**
+ * Settings › Delivery › "Don't accept orders outside our zones" (block_out_of_zone_orders): true
+ * when the company turned it on, has active zones and the drop-off pin is in none of them. Orders
+ * outside every zone were accepted silently and priced by the fallback rule (136 km at AED 297.86).
+ * The dashboard asks staff to confirm instead; this refuses merchant-portal and API orders.
+ * Without a pin it can't tell, so false.
+ */
+export async function refusedOutsideZones(tenantId, lat, lng) {
+  const la = parseFloat(lat), ln = parseFloat(lng);
+  if (!Number.isFinite(la) || !Number.isFinite(ln) || (la === 0 && ln === 0)) return false;
+  const [setting] = await query("SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'block_out_of_zone_orders'", [tenantId]);
+  if (String(setting?.value) !== 'true') return false;
+  const [zones] = await query('SELECT COUNT(*) AS n FROM zones WHERE tenant_id = ? AND is_active = 1', [tenantId]);
+  if (!Number(zones?.n)) return false;
+  return !(await detectZone(tenantId, la, ln));
 }

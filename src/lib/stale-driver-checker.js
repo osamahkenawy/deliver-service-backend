@@ -2,7 +2,8 @@
  * stale-driver-checker.js — Auto-offline drivers with stale GPS
  *
  * Runs every 10 minutes. For each tenant:
- *  1. Reads `driver_stale_timeout_minutes` from settings (default: 60)
+ *  1. Reads Settings › Automation (lib/automation.js): switched off → nothing; else the limit
+ *     `driver_stale_timeout_minutes` (default 60)
  *  2. Finds drivers whose last GPS ping is older than the threshold
  *     and whose status is still 'available' or 'busy'
  *  3. Marks them as 'offline'
@@ -12,8 +13,8 @@
 import cron from 'node-cron';
 import { query, execute } from './database.js';
 import { getIO } from './socket.js';
+import { getAutomation } from './automation.js';
 
-const DEFAULT_STALE_MINUTES = 60;
 let cronJob = null;
 
 export function startStaleDriverChecker() {
@@ -30,7 +31,8 @@ export function startStaleDriverChecker() {
   console.log('[StaleDriver] Cron started — checking every 10 minutes');
 }
 
-async function checkStaleDrivers() {
+// (exported so a test can run one pass without the cron)
+export async function checkStaleDrivers() {
   const tenants = await query('SELECT id FROM tenants WHERE is_active = TRUE');
 
   for (const tenant of tenants) {
@@ -43,28 +45,21 @@ async function checkStaleDrivers() {
 }
 
 async function processTenantStaleDrivers(tenantId) {
-  const [setting] = await query(
-    "SELECT `value` FROM settings WHERE tenant_id = ? AND `key` = 'driver_stale_timeout_minutes'",
-    [tenantId]
-  );
-  const timeoutMin = parseInt(setting?.value, 10) || DEFAULT_STALE_MINUTES;
-  if (timeoutMin <= 0) return;
+  // Settings › Automation › "Set drivers offline when their app goes quiet"
+  const { driverOffline } = await getAutomation(tenantId);
+  if (!driverOffline.enabled) return;
+  const timeoutMin = driverOffline.minutes;
 
   // Find drivers with stale GPS whose status is still active
   const staleDrivers = await query(
-    `SELECT d.id, d.full_name, d.status, dl.recorded_at as last_ping
-     FROM drivers d
-     LEFT JOIN (
-       SELECT driver_id, MAX(recorded_at) as recorded_at
-       FROM driver_locations
-       GROUP BY driver_id
-     ) dl ON dl.driver_id = d.id
-     WHERE d.tenant_id = ? AND d.is_active = TRUE
-       AND d.status IN ('available', 'busy')
-       AND (
-         dl.recorded_at IS NULL
-         OR dl.recorded_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)
-       )`,
+    // Each driver's own latest ping (it grouped every company's location rows; release 1.1, N7)
+    `SELECT * FROM (
+       SELECT d.id, d.full_name, d.status,
+              (SELECT MAX(x.recorded_at) FROM driver_locations x WHERE x.driver_id = d.id) AS last_ping
+       FROM drivers d
+       WHERE d.tenant_id = ? AND d.is_active = TRUE AND d.status IN ('available', 'busy')
+     ) s
+     WHERE s.last_ping IS NULL OR s.last_ping < DATE_SUB(NOW(), INTERVAL ? MINUTE)`,
     [tenantId, timeoutMin]
   );
 
