@@ -2093,7 +2093,8 @@ router.post('/', requireRole('admin', 'dispatcher'), async (req, res) => {
 
 // One order's status change: PATCH /:id/status and POST /bulk-status. ctx = { tenantId, user }.
 // Returns { status, body } for the route to send (throws only on an unexpected error).
-async function changeOrderStatus(ctx, orderId, body) {
+// Exported for the Traseallo MCP staff tools (src/mcp/tools-staff-act.js)
+export async function changeOrderStatus(ctx, orderId, body) {
   const { status, note, lat, lng } = body;
   const validStatuses = ['pending','confirmed','assigned','accepted','pickup_assigned','picked_up','in_transit','delivery_assigned','out_for_delivery','delivered','failed','returned','cancelled'];
   if (!validStatuses.includes(status)) {
@@ -2611,7 +2612,8 @@ router.get('/:id/barcode', staffReads, async (req, res) => {
 
 // One order's driver: PATCH /:id/assign-driver and POST /bulk-assign. ctx = { tenantId, user }.
 // Returns { status, body } for the route to send (throws only on an unexpected error).
-async function assignOrderDriver(ctx, orderId, body) {
+// Exported for the Traseallo MCP staff tools (src/mcp/tools-staff-act.js)
+export async function assignOrderDriver(ctx, orderId, body) {
   const { driver_id } = body;
   if (!driver_id) return reply(400, { success: false, message: 'driver_id required' });
   // Waiting for an OK over the merchant's credit limit (release 1.8d-b2, D133): no driver gets it

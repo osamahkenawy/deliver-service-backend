@@ -135,6 +135,8 @@ export async function revokeUserSessions(userId, { keepSid = null, reason = 'pas
     keepSid ? [reason, userId, String(keepSid)] : [reason, userId]
   );
   await execute('UPDATE driver_refresh_tokens SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL', [userId]).catch(() => {});
+  // AI app connections (Traseallo MCP, docs/mcp-2026-11-27) end with the sessions. Loaded on its own: no src/mcp, no change
+  await import('../mcp/store.js').then((m) => m.revokeUserGrants(userId, reason)).catch(() => {});
 }
 
 /** The session ids in a request's tokens (cookie and Authorization), for logout */

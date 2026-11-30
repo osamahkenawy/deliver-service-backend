@@ -118,6 +118,13 @@ const superAdminAiRouter = express.Router();
 import('./routes/ai.js')
   .then((m) => { aiRoutes.use(m.default); superAdminAiRouter.use(m.superAdminAiRouter); })
   .catch((e) => console.error('[ai] Traseallo AI routes not loaded:', e.message));
+// Traseallo MCP: Claude and other AI apps (docs/mcp-2026-11-27). Loaded on its own like Traseallo AI. The public part
+// answers only on MCP_PUBLIC_URL's host (mcp.traseallo.com) and only with MCP_ENABLED=1, so other hosts see no change.
+const mcpPublicRoutes = express.Router();
+const mcpConnectRoutes = express.Router();
+import('./mcp/index.js')
+  .then((m) => { mcpPublicRoutes.use(m.publicRouter); mcpConnectRoutes.use(m.connectRouter); })
+  .catch((e) => console.error('[mcp] Traseallo MCP routes not loaded:', e.message));
 import { ensureMerchantCaseSchema } from './lib/merchant-case-schema.js';
 import { ensureDriverSettlementSchema } from './lib/driver-settlements.js';
 import { ensureInvoiceLedgerSchema } from './lib/invoice-payments.js';
@@ -324,6 +331,8 @@ app.get('/api/v1/docs', (req, res, next) => {
   apiV1Routes(req, res, next);
 });
 app.use('/api/v1', apiV1Limiter, apiKeyAuth, apiV1Routes);
+// Traseallo MCP sign in and /mcp (mcp.traseallo.com only): before the company routes, like API v1
+app.use(mcpPublicRoutes);
 
 const tooManyRequestsHandler = (req, res) => {
   const resetMs = req.rateLimit?.resetTime
@@ -510,6 +519,7 @@ app.use('/api/run-sheets', requireRole('admin', 'dispatcher'), runSheetRoutes);
 // Support tickets to Traseallo: every staff user of the company (drivers and merchants have their own channels)
 app.use('/api/support', requireRole('admin', 'dispatcher'), supportTicketRoutes);
 app.use('/api/ai', requireRole('admin', 'dispatcher'), aiRoutes);
+app.use('/api/mcp-connect', mcpConnectRoutes); // the Allow screen and Connected AI apps (its own sign in and role checks)
 // Merchant Cases, the team's side (release 1.8f-f): Merchants or Cashflow roles (roleAreaGate, then the router's own check)
 app.use('/api/merchant-cases', requireRole('admin', 'dispatcher'), merchantCaseRoutes);
 app.use('/api/status-labels', (req, res, next) => (req.user ? next() : res.status(401).json({ success: false, message: 'Authentication required' })), statusLabelsRoutes);
